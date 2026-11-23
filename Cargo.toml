@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/aurora", "crates/dragonage", "crates/nwscript", "crates/render", "crates/flash", "crates/media", "crates/tools", "crates/viewer", "crates/origins-engine", "crates/launcher"]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+byteorder = "1"
+flate2 = "1"
+blowfish = "0.9"
+encoding_rs = "0.8"
+quick-xml = "0.37"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

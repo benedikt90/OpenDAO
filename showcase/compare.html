@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Registered Rust comparison</title>
+<style>
+body { margin:0; background:#15171a; color:#eee; font:16px system-ui,sans-serif }
+header { position:sticky; left:0; top:0; z-index:2; width:max-content; max-width:100%; padding:.6rem; background:#15171aee }
+a {color:#a9cef6} button {font:inherit;margin:0 .5rem} #frame {position:relative;width:2560px;height:1440px} #frame img {position:absolute;inset:0;width:2560px;height:1440px} #on {visibility:hidden}
+</style>
+<header><a href="index.html">Gallery</a><button id="toggle">Show enhancements on</button><span id="state">Enhancements off</span> · Space toggles; scroll to inspect at full resolution.</header>
+<div id="frame"><img id="off" alt="Rust enhancements off"><img id="on" alt="Rust enhancements on"></div>
+<script>
+const names=['indoor-tavern','indoor-palace','outdoor-dalish','outdoor-flemeth','dialogue-eamon','dialogue-loghain','combat-slavers','combat-docks-staged'];
+const scene=new URLSearchParams(location.search).get('scene');
+if (!names.includes(scene)) { document.querySelector('header').append(' Invalid scene.'); }
+else { document.querySelector('#off').src=scene+'/rust-off.png'; document.querySelector('#on').src=scene+'/rust-on.png'; }
+let enabled=false;
+function toggle(){ enabled=!enabled; document.querySelector('#on').style.visibility=enabled?'visible':'hidden'; document.querySelector('#state').textContent=enabled?'Enhancements on':'Enhancements off'; document.querySelector('#toggle').textContent=enabled?'Show enhancements off':'Show enhancements on'; }
+document.querySelector('#toggle').addEventListener('click',toggle);
+document.addEventListener('keydown',e=>{if(e.code==='Space' && e.target.tagName!=='BUTTON'){e.preventDefault();toggle();}});
+</script></html>
