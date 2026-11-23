@@ -1,71 +1,79 @@
 # OpenDAO
 
-OpenDAO is an experimental, GPL-3.0-or-later Rust engine for Dragon Age: Origins. It reads an existing installation's game data; it does not include the game. The project implements parts of the campaign, menus, saves, rendering, audio, and scripting, but game behavior and visual fidelity remain incomplete. Keep backups of saves, especially before using them in either engine. Dragon Age II support is limited to installation inspection.
+OpenDAO is an experimental open-source Rust engine for **Dragon Age: Origins**. It uses the game data from your existing installation and adds optional rendering enhancements, improved close-up lighting, and a desktop launcher. The enhancements work with the shipped assets without requiring texture packs or edits to game files.
+
+[Build and run](#build-and-run) · [Full 2K gallery](showcase/index.html) · [Frame timings](showcase/performance/index.html)
+
+## See the difference
+
+Both sides use OpenDAO with the same camera and base graphics settings. The right-hand images enable the optional showcase effects together. Click any image to see the full 2560 × 1440 capture.
+
+### Gnawed Noble Tavern
+
+Look at the front of the bar, the floor around the Warden, and the green bottle on the counter. The enhanced view changes how nearby lights and shadows fall across the room and gives the bottle tinted transparency.
+
+| Enhancements off | Enhancements on |
+| --- | --- |
+| [![Gnawed Noble Tavern with enhancements off](showcase/indoor-tavern/rust-off.png)](showcase/indoor-tavern/rust-off.png) | [![Gnawed Noble Tavern with enhancements on](showcase/indoor-tavern/rust-on.png)](showcase/indoor-tavern/rust-on.png) |
+
+### Eamon’s dialogue
+
+Look at the light across the speakers’ clothes and the stone arch behind them. The enhanced preset changes how the room and characters are lit. Dialogue gaze and skin scattering are active in both views.
+
+| Enhancements off | Enhancements on |
+| --- | --- |
+| [![Eamon’s dialogue with enhancements off](showcase/dialogue-eamon/rust-off.png)](showcase/dialogue-eamon/rust-off.png) | [![Eamon’s dialogue with enhancements on](showcase/dialogue-eamon/rust-on.png)](showcase/dialogue-eamon/rust-on.png) |
+
+The full gallery covers eight scenes across interiors, outdoors, dialogue, and combat. It includes the original game running through Wine at high settings alongside both Rust presets. The captures come from an earlier working revision, and the notes explain where camera framing, poses, and timing differ between engines. [Full gallery](showcase/index.html) · [Capture notes](showcase/README.md)
+
+## What OpenDAO adds
+
+- **Dynamic lighting and shadows.** Selected local lights can cast soft shadows that follow the poses of the player and other characters. Contact shadows help ground nearby objects. Blending between lighting probes can smooth lighting transitions as characters move.
+- **More expressive close-ups.** Skin scattering softens facial lighting during dialogue. When a scene has no authored gaze, eligible speakers can look toward their conversation partner’s eyes. Optional effects add subtle shadows around the eyes and jaw, eye highlights, expression-driven wrinkle shading, and gradual focus changes in eligible shots.
+- **More from the existing materials.** Backlit foliage can transmit sunlight, and coverage-preserving mipmaps help fine leaves retain their shape at a distance. Selected stone, wood, and floors can gain shallow relief inferred from existing textures. The relief changes the apparent depth of the surface while preserving its mesh and silhouette.
+- **A native desktop launcher.** Choose an installation, campaign, save slot, and graphics configuration. The **Engine options** tab explains 174 registered rendering, advanced, diagnostic, and benchmark controls. Settings are saved locally.
 
 ## Build and run
 
-The engine executable and Cargo package retain the name `origins-engine`; existing commands, configuration, and save locations are unchanged by the OpenDAO name.
+You’ll need an installed copy of **Dragon Age: Origins**, a current stable Rust toolchain, and **Python 3 with Tkinter** for the launcher. Cargo downloads the locked dependencies on the first build. Linux builds may also need ALSA development headers. This release was tested on macOS with Metal. Windows and Linux have seen less validation.
 
-Install a current stable Rust toolchain, then build the launcher and engine from this directory:
+From the release folder:
 
 ```sh
 cargo build --release --locked -p opendao-launcher -p origins-engine
-./target/release/opendao-launcher
 ```
 
-On Windows, run `target\release\opendao-launcher.exe`. The launcher opens a native window using Python 3 with Tkinter; both must be installed. Select the installed game folder and choose **Launch game**. The **Game** tab also offers a save folder and video skipping; **More options** contains campaign, save slot, area, camera, HUD, graphics and audio configuration, and additional arguments. Choose **Save settings** to retain selections without launching. The launcher looks for `origins-engine` beside itself; its player executable field can point elsewhere. If the game folder is blank, the engine can use `DAO_PATH`. Keep both executables together when copying a build to another location. The launcher and engine do not include game data.
+Run `./target/release/opendao-launcher` on macOS or Linux, or `.\target\release\opendao-launcher.exe` on Windows. Select your **Game folder** and click **Launch game**. Choose **Save settings** to keep your selections without starting the engine.
 
-Launcher settings are stored separately from the engine: `~/Library/Application Support/OpenDAO/launcher.conf` on macOS, `%APPDATA%/OpenDAO/launcher.conf` on Windows, and `$XDG_CONFIG_HOME/OpenDAO/launcher.conf` (or `~/.config/OpenDAO/launcher.conf`) on Linux. A malformed settings file is reported and left intact.
-
-To run the engine directly instead:
+You can also run the engine directly without Python:
 
 ```sh
-cargo build --release --locked -p origins-engine
-./target/release/origins-engine /path/to/DragonAgeOrigins
-# or: DAO_PATH=/path/to/DragonAgeOrigins ./target/release/origins-engine
+./target/release/origins-engine "/path/to/DragonAgeOrigins"
 ./target/release/origins-engine --help
 ```
 
-Windows uses `target\release\origins-engine.exe`. The game directory must contain the installed resource files. A working graphics driver and audio device are needed for interactive play. Platform-specific build dependencies may be required (on Linux, ALSA development headers and libraries are typically needed). The player has been developed and exercised on macOS with Metal; other platforms and drivers are not equally validated. Cargo downloads its locked dependencies from crates.io on the first build; subsequent offline builds require those dependencies already in the local Cargo cache.
+## Performance
 
-The program opens the start menu without additional options. `--skip-videos` skips introductory movies; `--area RESREF --screenshot out.png` renders an area offscreen. `--help` lists additional options. `DAO_SAVES` points to a folder containing `Slot_*` directories for `--load`. Runtime diagnostic and rendering environment variables use the `ORIGINS_` prefix.
+Soft local-light shadows were the largest measured enhancement cost in the two scenes above. On an Apple M1 Max at 2560 × 1440 with the showcase effects enabled, optimizing the shadow filter reduced frame time from **25.82 to 24.91 ms** in Eamon’s dialogue and from **17.59 to 17.24 ms** in the tavern. Each figure averages four run medians. Both builds used the same shadow samples and quality setting, and the sampled high-quality image states matched.
 
-### Launcher engine controls
+Separately, reusing parsed character appearances cut median CPU frame time from **41.70 to 19.46 ms** at Denerim City Gates and from **39.56 to 25.36 ms** at the Landsmeet in paired replays. The bundled results cover specific scenes and hardware. Wine and OpenDAO use different timing instrumentation. [Frame timings and methodology](showcase/performance/index.html)
 
-The launcher's **Engine options** tab exposes engine environment overrides grouped by rendering,
-advanced controls, and diagnostics. Each control starts at **Default**: the launcher leaves the
-existing environment untouched, so the engine uses an inherited value if present, otherwise its
-own default. Explicit settings apply only to the launched process. For controls that are enabled
-by the mere presence of a variable, **Off** removes that variable from the launched process;
-other switches send `0` or `1`. Numeric, text, and path controls accept the formats described in
-the launcher. Some effects also depend on other controls or in-game graphics options.
+## Compatibility and testing
 
-The registry is maintained in `crates/launcher/src/features.rs`. Run
-`python3 crates/launcher/scripts/audit_features.py` from this directory to check the engine's environment
-literals against it. The audit explicitly excludes installation, save, settings, and screenshot
-paths managed elsewhere, as well as literals used only by tests, resource identifiers, and
-specialized offline harnesses; its exclusion list records their names. Benchmark-only controls require a player built with the `bench_skin` feature and an offscreen `--screenshot` run; stock builds ignore them. Standard operating-system environment variables are outside the engine feature registry.
+OpenDAO loads installed areas and retail saves and runs portions of the campaign, including menus, dialogue, combat, and scripted progression. Campaign branches, add-ins, combat effects, and save-state handling still have gaps. Keep a backup of any save you open in OpenDAO. The source release contains no game data or saves.
 
-## Migrating from the earlier Rust port
-
-The executable and Cargo package are now named `origins-engine`. Rename any `XOREOS_` environment switches to `ORIGINS_` (the suffix is unchanged). Default saves now live under `origins_engine/Dragon Age`: on macOS in `~/Library/Application Support`, on Windows under `%APPDATA%`, and on other systems under `$XDG_DATA_HOME` or `~/.local/share`. To bring existing saves forward, close the old player, ensure any interrupted save operation has been recovered, back up its `xoreos/Dragon Age` directory, and copy its contents into `origins_engine/Dragon Age` under the same platform data root. Saves explicitly selected via `DAO_SAVES` do not need moving. This rename also changes internal transaction-file names, so resolve interrupted writes with the old player first.
-
-## Showcase and limitations
-
-The [comparison gallery](showcase/README.md) shows eight selected cases and explains how the images were made and where comparisons are approximate. Screenshots contain game visuals and are included for illustration; the game files themselves are not included. This is work in progress: scripts, progression, saves, effects and rendering have known gaps, and a successful scenario does not establish complete campaign compatibility.
-
-To run the workspace tests, use a larger test-thread stack:
+To run the workspace tests on macOS or Linux:
 
 ```sh
 RUST_MIN_STACK=33554432 cargo test --locked --workspace
 ```
 
-The Flash budget test hit the default stack limit on macOS. Some ignored tests require external inputs, including game installations or saves.
-
-The `gaps` directory contains two small test fixtures required to compile tests. Some optional developer diagnostics and ignored integration tests refer to historical development evidence or privately supplied game installations and saves; those inputs are not included in this release.
+The larger test-thread stack is needed for a Flash test on macOS. Some ignored integration tests require separately supplied game data or saves.
 
 ## Credits and license
 
-This Rust engine was developed with the [xoreos project](https://github.com/xoreos/xoreos) as a reference. Its upstream authors and contributors are credited in [UPSTREAM-AUTHORS](UPSTREAM-AUTHORS). [Dragon Age Save Editor](https://github.com/AlekseiTovkachev/dragon-age-save-editor), by Aleksei Tovkachev and contributors, was used as a development reference for save-field names and numbers, which were checked against real files; project notes record that its code and tables were not copied. Dragon Age and its assets belong to their respective owners. This project is unaffiliated with those owners.
+OpenDAO is licensed under the **GNU GPL version 3 or later**. Third-party dependencies retain their own licenses. [License](LICENSE)
 
-The Rust workspace is licensed under the GNU GPL version 3 or later; see [LICENSE](LICENSE). The historical custom resource type ID 40000 is not mapped to its former extension in this release; raw numeric resource type access remains available. The embedded GFF schema tables describe file structure and do not contain save-game payloads. Third-party Rust dependencies retain their own licenses; Cargo downloads their source and license notices from crates.io.
+The Rust engine was developed with **xoreos** as a reference. **Dragon Age Save Editor**, by Aleksei Tovkachev and contributors, served as a reference for save-field names and identifiers. [xoreos](https://github.com/xoreos/xoreos) · [Upstream authors](UPSTREAM-AUTHORS) · [Dragon Age Save Editor](https://github.com/AlekseiTovkachev/dragon-age-save-editor)
+
+Dragon Age and its assets belong to their respective owners. OpenDAO is an independent project.
