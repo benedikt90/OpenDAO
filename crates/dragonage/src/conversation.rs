@@ -66,6 +66,7 @@ pub const PLAYER: &str = "PLAYER";
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineStage {
     pub name: String,
+    pub blendtree: String,
     pub actors: Vec<Actor>,
 }
 
@@ -245,10 +246,7 @@ fn parse_line(s: &Struct<'_>) -> Result<Line> {
             Some(entry) if entry.field(CUT_RUN_TIME)?.is_some() => {
                 let cut = Cutscene::from_struct(&entry)?;
                 cut_seconds = cut.duration;
-                let mut shots = cut.line_shots();
-                if shots.is_empty() {
-                    shots.push((0.0, cut.line_shot()));
-                }
+                let shots = cut.line_shots();
                 if stage_at_location == 0 && cut_resref.is_empty() {
                     let name = if stage_name.is_empty() {
                         &cut.stage
@@ -279,6 +277,7 @@ fn parse_line(s: &Struct<'_>) -> Result<Line> {
                         {
                             placed_stage = Some(LineStage {
                                 name: stage_resref(name),
+                                blendtree: cut.blendtree,
                                 actors,
                             });
                         }

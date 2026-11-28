@@ -17,7 +17,6 @@
 use std::cmp::Ordering;
 
 use aurora::gff3::Struct as Gff3Struct;
-use aurora::locstring::{Gender, Language};
 use nwscript::{Engine, Error, FunctionContext, ObjectId, Variable};
 
 use super::funcs_math::normalized;
@@ -264,12 +263,11 @@ pub(crate) fn blueprint_text(world: &World, id: ObjectId, label: &str) -> String
     blueprint_read(world, id, |top| top.get_string(label).ok().flatten()).unwrap_or_default()
 }
 
-/// A localized string field of the blueprint, in English male form, empty if absent.
-fn blueprint_loc_text(world: &World, id: ObjectId, label: &str) -> String {
+/// The placeable's authored examination text.
+pub(crate) fn placeable_popup_text(world: &World, id: ObjectId) -> String {
     blueprint_read(world, id, |top| {
-        let text = crate::object::locstring(top, label);
-        text.get(Language::English as u32, Gender::Male)
-            .map(str::to_owned)
+        let text = crate::object::locstring(top, "LocPopupText");
+        Some(crate::hud_backend::loc_text(&world.resources, &text))
     })
     .unwrap_or_default()
 }
@@ -282,7 +280,7 @@ pub(crate) fn is_plot_of(world: &World, id: ObjectId) -> bool {
         .unwrap_or_else(|| blueprint_int(world, id, "Plot") != 0)
 }
 
-fn placeable_state_of(world: &World, id: ObjectId) -> i32 {
+pub(crate) fn placeable_state_of(world: &World, id: ObjectId) -> i32 {
     world
         .object(id)
         .and_then(|o| o.overrides.placeable_state)
@@ -1102,9 +1100,7 @@ fn get_placeable_popup_text(world: &mut World, ctx: &mut FunctionContext<'_>) ->
     let world: &World = world;
     let text = object_param(world, ctx, 0)
         .filter(|&id| is_placeable(world, id))
-        .map_or_else(String::new, |id| {
-            blueprint_loc_text(world, id, "LocPopupText")
-        });
+        .map_or_else(String::new, |id| placeable_popup_text(world, id));
     ctx.ret = Variable::String(text);
     Ok(())
 }

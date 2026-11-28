@@ -32,6 +32,8 @@ pub struct VisualRequest {
     pub target: ObjectId,
     pub vfx: i32,
     pub duration: f32,
+    /// Engine duration type supplied by ApplyEffectVisualEffect, or 0 for other requests.
+    pub duration_type: i32,
     /// Whether the visual is a worn item's (started by [`World::push_worn_visual`]): a stop of that item ends it.
     pub worn: bool,
 }
@@ -121,6 +123,16 @@ impl World {
     /// Queue a visual the scripts applied: `vfx` on `target` for `duration` seconds. A visual the running cast plays
     /// on its own is not queued (see [`World::cast_plays_visual`]).
     pub(crate) fn push_visual_request(&mut self, target: ObjectId, vfx: i32, duration: f32) {
+        self.push_visual_request_typed(target, vfx, duration, 0);
+    }
+
+    pub(crate) fn push_visual_request_typed(
+        &mut self,
+        target: ObjectId,
+        vfx: i32,
+        duration: f32,
+        duration_type: i32,
+    ) {
         if vfx == 0 || self.cast_plays_visual(target, vfx) {
             return;
         }
@@ -137,6 +149,7 @@ impl World {
                 target,
                 vfx,
                 duration,
+                duration_type,
                 worn: false,
             });
         }
@@ -189,6 +202,7 @@ impl World {
             target,
             vfx,
             duration,
+            duration_type: 0,
             worn: false,
         });
     }
@@ -199,6 +213,7 @@ impl World {
             target,
             vfx,
             duration,
+            duration_type: 0,
             worn: true,
         });
     }
@@ -234,12 +249,14 @@ mod tests {
             target: ObjectId(1),
             vfx: 90201,
             duration: 0.0,
+            duration_type: 0,
             worn: false,
         };
         let b = VisualRequest {
             target: ObjectId(2),
             vfx: 90202,
             duration: 1.5,
+            duration_type: 0,
             worn: false,
         };
         queue.push(a);

@@ -78,8 +78,8 @@ pub struct SptLevel {
     /// Tag 6010 and 6011: where along the parent the children start and stop, 0 to 1.
     pub first: f32,
     pub last: f32,
-    /// Tag 6012: how many children the level carries (the oak's trunk 150, a conifer's 120, a fern's 600).
-    pub count: f32,
+    /// Tag 6012: the estimated child count, or None when the tag is absent.
+    pub count: Option<f32>,
     /// The third number of the level's first spline: 40 and 53 degrees for the oak's, 17 for a drooping tree's,
     /// 0 for a conifer's whorls. Taken as the child's angle off the parent.
     pub angle: f32,
@@ -270,7 +270,7 @@ fn parse_levels(data: &[u8]) -> Vec<SptLevel> {
             cross_segments: 1,
             first: 0.0,
             last: 1.0,
-            count: 0.0,
+            count: None,
             angle: 0.0,
             length_scale: None,
             length_knots: Vec::new(),
@@ -340,7 +340,7 @@ fn parse_levels(data: &[u8]) -> Vec<SptLevel> {
                     match tag {
                         6010 => level.first = v,
                         6011 => level.last = v,
-                        6012 => level.count = v,
+                        6012 => level.count = (v >= 0.0).then_some(v),
                         _ => {}
                     }
                     p += 4;
@@ -587,7 +587,7 @@ mod tests {
         assert_eq!((l0.length_segments, l0.cross_segments), (25, 8));
         assert_eq!(
             (l0.first, l0.last, l0.count, l0.angle),
-            (0.05, 0.57, 150.0, 40.0)
+            (0.05, 0.57, Some(150.0), 40.0)
         );
         assert_eq!(spt.levels[1].angle, 53.0);
         assert_eq!(spt.levels[1].length_scale, Some([0.016, 0.248]));

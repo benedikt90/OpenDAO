@@ -1039,6 +1039,10 @@ fn travel_local(node: &SkeletonNode, track: &Track, t: f32, scale: Vec3) -> Opti
     if !root_stays_put(track) {
         return None;
     }
+    Some(travel_local_unchecked(node, track, t, scale))
+}
+
+fn travel_local_unchecked(node: &SkeletonNode, track: &Track, t: f32, scale: Vec3) -> Transform {
     let key = track.sample(t);
     let first = |keys_p: Option<Vec3>, keys_r: Option<Quat>| Transform {
         translation: mul3(keys_p.unwrap_or([0.0; 3]), scale),
@@ -1052,7 +1056,83 @@ fn travel_local(node: &SkeletonNode, track: &Track, t: f32, scale: Vec3) -> Opti
     let now = first(key.position, key.rotation);
     let mut local = compose(node.bind, compose(invert(rest), now));
     local.scale = node.bind.scale;
-    Some(local)
+    local
+}
+
+/// Recover the in-place motion of a gait that the generic travel check would discard.
+/// The controller advances the entity. The pose keeps the root's cyclic sway and height
+/// after removing the net translation and turn across the clip.
+pub fn locomotion_root_pose(
+    skeleton: &Skeleton,
+    clip: &AnimData,
+    time: f32,
+    weight: f32,
+) -> Option<RootPose> {
+    let node = skeleton.nodes.iter().position(|node| node.name.eq_ignore_ascii_case("root"))?;
+    let track = clip.track("root")?;
+    if skeleton.nodes[node].bone.is_some() || root_stays_put(track) || clip.duration <= 0.0 {
+        return None;
+    }
+    let scale = clip.translation_scale(skeleton);
+    let transform = |time| {
+        let key = track.sample(time);
+        Transform {
+            translation: mul3(key.position.unwrap_or([0.0; 3]), scale),
+            rotation: key.rotation.unwrap_or(IDENTITY_QUATERNION),
+            scale: [1.0; 3],
+        }
+    };
+    let first = transform(0.0);
+    let last = transform(clip.duration);
+    let phase = (time / clip.duration).clamp(0.0, 1.0);
+    let reference = Transform {
+        translation: lerp3(first.translation, last.translation, phase),
+        rotation: quat_slerp(first.rotation, last.rotation, phase),
+        ..first
+    };
+    let bind = skeleton.nodes[node].bind;
+    let mut local = compose(bind, compose(invert(reference), transform(time)));
+    local.scale = bind.scale;
+    Some(RootPose { node, local, weight })
+}
+
+/// An authored cutscene clip can move its root without a separate movement spline. Unlike game
+/// locomotion, that motion belongs in the scene pose, relative to the track's start offset.
+pub fn cutscene_root_pose(
+    skeleton: &Skeleton,
+    clip: &AnimData,
+    t: f32,
+    start: f32,
+    weight: f32,
+) -> Option<RootPose> {
+    let node = skeleton
+        .nodes
+        .iter()
+        .position(|n| n.name.eq_ignore_ascii_case("root"))?;
+    let track = clip.track("root")?;
+    if root_stays_put(track) {
+        return None;
+    }
+    let scale = clip.translation_scale(skeleton);
+    let transform = |key: Channels| Transform {
+        translation: mul3(key.position.unwrap_or([0.0; 3]), scale),
+        rotation: key.rotation.unwrap_or(IDENTITY_QUATERNION),
+        scale: [1.0; 3],
+    };
+    let bind = skeleton.nodes[node].bind;
+    let mut local = compose(
+        bind,
+        compose(
+            invert(transform(track.sample(start))),
+            transform(track.sample(t)),
+        ),
+    );
+    local.scale = bind.scale;
+    Some(RootPose {
+        node,
+        local,
+        weight,
+    })
 }
 
 /// A controller node's local transform: the track's rotation, and the bind moved by how far the
@@ -1198,6 +1278,7 @@ pub fn skin_palette_from_tracks(
         layers,
         found,
         additive_from,
+        None,
         root,
         |_, local| local,
     )
@@ -1210,9 +1291,11 @@ fn skin_palette_from_tracks_with(
     layers: &[(&AnimData, f32, f32)],
     found: &[Vec<Option<&Track>>],
     additive_from: usize,
+    cutscene_body_from: Option<usize>,
     root: Option<&RootPose>,
     tweak: impl Fn(usize, Transform) -> Transform,
 ) -> Vec<Mat4> {
+    let fallback_end = cutscene_body_from.unwrap_or(additive_from);
     let mut world: Vec<Mat4> = Vec::with_capacity(skeleton.nodes.len());
     for (i, node) in skeleton.nodes.iter().enumerate() {
         let mut local = match layers.first() {
@@ -1225,33 +1308,11 @@ fn skin_palette_from_tracks_with(
             ),
             None => node.bind,
         };
-        for (layer, &(clip, t, weight)) in layers.iter().enumerate().skip(1) {
+        for (layer, &(clip, t, weight)) in layers.iter().enumerate().take(fallback_end).skip(1) {
             let Some(track) = found[layer][i] else {
                 continue;
             };
-            if weight <= 0.0 {
-                continue;
-            }
-            let w = weight.min(1.0);
-            if layer >= additive_from {
-                if motion[i] != Motion::Bone {
-                    continue;
-                }
-                let delta = track.sample(t);
-                if let Some(p) = delta.position {
-                    local.translation = add3(
-                        local.translation,
-                        scale3(mul3(p, clip.translation_scale(skeleton)), w),
-                    );
-                }
-                if let Some(q) = delta.rotation {
-                    local.rotation =
-                        quat_mul(local.rotation, quat_slerp(IDENTITY_QUATERNION, q, w));
-                }
-                continue;
-            }
-            // A layer that moves the root away leaves the root to the layers below it
-            if motion[i] == Motion::Travel && !root_stays_put(track) {
+            if weight <= 0.0 || (motion[i] == Motion::Travel && !root_stays_put(track)) {
                 continue;
             }
             let b = animated_from(
@@ -1261,11 +1322,52 @@ fn skin_palette_from_tracks_with(
                 t,
                 clip.translation_scale(skeleton),
             );
+            let w = weight.min(1.0);
             local = Transform {
                 translation: lerp3(local.translation, b.translation, w),
                 rotation: quat_slerp(local.rotation, b.rotation, w),
                 scale: lerp3(local.scale, b.scale, w),
             };
+        }
+        if let Some(body_from) = cutscene_body_from {
+            let body = body_from..additive_from;
+            local = cutscene_body_channels(
+                node,
+                motion[i],
+                local,
+                layers[body.clone()]
+                    .iter()
+                    .zip(&found[body])
+                    .filter_map(|(&(clip, t, weight), tracks)| {
+                        Some((tracks[i]?, t, weight, clip.translation_scale(skeleton)))
+                    }),
+            );
+        }
+        if motion[i] == Motion::Bone {
+            for (layer, &(clip, t, weight)) in layers.iter().enumerate().skip(additive_from.max(1)) {
+                let Some(track) = found[layer][i] else {
+                    continue;
+                };
+                if weight <= 0.0 {
+                    continue;
+                }
+                let w = weight.min(1.0);
+                let delta = track.sample(t);
+                if let Some(p) = delta.position {
+                    local.translation = add3(
+                        local.translation,
+                        scale3(mul3(p, clip.translation_scale(skeleton)), w),
+                    );
+                }
+                if let Some(q) = delta.rotation {
+                    let turn = quat_slerp(IDENTITY_QUATERNION, q, w);
+                    local.rotation = if cutscene_body_from.is_some() {
+                        quat_mul(turn, local.rotation)
+                    } else {
+                        quat_mul(local.rotation, turn)
+                    };
+                }
+            }
         }
         if let Some(rp) = root.filter(|rp| rp.node == i && rp.weight > 0.0) {
             let w = rp.weight.min(1.0);
@@ -1288,6 +1390,72 @@ fn skin_palette_from_tracks_with(
         .zip(&skeleton.inverse_bind)
         .map(|(&n, inv)| mat4_mul(&world[n], inv))
         .collect()
+}
+
+/// Retail accumulates each keyed channel separately. An unkeyed channel leaves the
+/// other clips' weights alone. Only the remaining weight comes from the base pose.
+fn cutscene_body_channels<'a>(
+    node: &SkeletonNode,
+    motion: Motion,
+    base: Transform,
+    tracks: impl Iterator<Item = (&'a Track, f32, f32, Vec3)>,
+) -> Transform {
+    fn blend_key<T: Copy>(
+        result: &mut T,
+        total: &mut f32,
+        key: Option<T>,
+        weight: f32,
+        blend: impl Fn(T, T, f32) -> T,
+    ) {
+        if let Some(key) = key {
+            *total += weight;
+            *result = blend(*result, key, weight / *total);
+        }
+    }
+
+    let mut result = base;
+    let [mut position_weight, mut rotation_weight, mut scale_weight] = [0.0; 3];
+    for (track, t, weight, scale) in tracks {
+        if weight <= 0.0 || (motion == Motion::Travel && !root_stays_put(track)) {
+            continue;
+        }
+        let local = animated_from(node, Some(track), motion, t, scale);
+        let position = motion != Motion::Controller && !track.positions.is_empty();
+        blend_key(
+            &mut result.translation,
+            &mut position_weight,
+            position.then_some(local.translation),
+            weight,
+            lerp3,
+        );
+        blend_key(
+            &mut result.rotation,
+            &mut rotation_weight,
+            (!track.rotations.is_empty()).then_some(local.rotation),
+            weight,
+            quat_slerp,
+        );
+        blend_key(
+            &mut result.scale,
+            &mut scale_weight,
+            (!track.scales.is_empty()).then_some(local.scale),
+            weight,
+            lerp3,
+        );
+    }
+    Transform {
+        translation: lerp3(
+            result.translation,
+            base.translation,
+            (1.0 - position_weight).max(0.0),
+        ),
+        rotation: quat_slerp(
+            result.rotation,
+            base.rotation,
+            (1.0 - rotation_weight).max(0.0),
+        ),
+        scale: lerp3(result.scale, base.scale, (1.0 - scale_weight).max(0.0)),
+    }
 }
 
 /// [`skin_palette_layers_additive`] with a [`SkinPlan`] for each layer, `plans[layer]` built from
@@ -1314,8 +1482,44 @@ pub fn skin_palette_layers_planned_with(
     root: Option<&RootPose>,
     tweak: impl Fn(usize, Transform) -> Transform,
 ) -> Vec<Mat4> {
+    let found = planned_layer_tracks(skeleton, plans, layers);
+    let motion = plans.first().map_or(&[][..], |plan| plan.motion());
+    skin_palette_from_tracks_with(skeleton, motion, layers, &found, additive_from, None, root, tweak)
+}
+
+/// Poses a CUT blend tree. The layers below `body_from` are the fallback pose.
+/// From `body_from` to `additive_from`, absolute clips share the keyed channels by
+/// their authored weights (DAOrigins.exe 0x544510 and 0x545020); offsets follow.
+pub fn skin_palette_cutscene_planned_with(
+    skeleton: &Skeleton,
+    plans: &[&SkinPlan],
+    layers: &[(&AnimData, f32, f32)],
+    body_from: usize,
+    additive_from: usize,
+    root: Option<&RootPose>,
+    tweak: impl Fn(usize, Transform) -> Transform,
+) -> Vec<Mat4> {
+    let found = planned_layer_tracks(skeleton, plans, layers);
+    let motion = plans.first().map_or(&[][..], |plan| plan.motion());
+    skin_palette_from_tracks_with(
+        skeleton,
+        motion,
+        layers,
+        &found,
+        additive_from,
+        Some(body_from),
+        root,
+        tweak,
+    )
+}
+
+fn planned_layer_tracks<'a>(
+    skeleton: &Skeleton,
+    plans: &[&SkinPlan],
+    layers: &[(&'a AnimData, f32, f32)],
+) -> Vec<Vec<Option<&'a Track>>> {
     assert_eq!(plans.len(), layers.len(), "one skin plan per layer");
-    let found: Vec<Vec<Option<&Track>>> = layers
+    layers
         .iter()
         .zip(plans)
         .map(|(&(clip, _, _), plan)| {
@@ -1328,9 +1532,7 @@ pub fn skin_palette_layers_planned_with(
                 .map(|track| track.map(|i| &clip.tracks[i]))
                 .collect()
         })
-        .collect();
-    let motion = plans.first().map_or(&[][..], |plan| plan.motion());
-    skin_palette_from_tracks_with(skeleton, motion, layers, &found, additive_from, root, tweak)
+        .collect()
 }
 
 /// A root-motion node posed by a clip (see [`death_root_pose`]): the node's index in the skeleton,
@@ -1393,6 +1595,22 @@ fn invert(a: Transform) -> Transform {
         translation: [-t[0], -t[1], -t[2]],
         rotation: inv_rot,
         scale: [1.0; 3],
+    }
+}
+
+/// Restore the absolute root of an in-place cutscene clip. Its starting offset can place a
+/// seated actor relative to another actor or a prop, including a horizontal displacement.
+pub fn cutscene_stationary_root_pose(
+    skeleton: &Skeleton,
+    idle: &AnimData,
+    clip: &AnimData,
+    t: f32,
+    weight: f32,
+) -> Option<RootPose> {
+    if root_stays_put(clip.track("root")?) {
+        death_root_pose(skeleton, idle, clip, t, weight)
+    } else {
+        None
     }
 }
 
@@ -1812,6 +2030,42 @@ mod tests {
         assert!(std::ptr::eq(anim.track("DUP").unwrap(), &anim.tracks[1]));
         assert!(anim.track("caf\u{e9}").is_none());
         assert!(anim.track("").is_none());
+    }
+
+    #[test]
+    fn cutscene_weights_reserve_missing_components_for_the_base_pose() {
+        let node = SkeletonNode {
+            name: "wrist".into(),
+            parent: None,
+            bone: Some(0),
+            crust_part: None,
+            bind: Transform::default(),
+        };
+        let angle = 1.2_f32;
+        let rotation = Track {
+            rotations: vec![(0.0, [0.0, 0.0, (angle / 2.0).sin(), (angle / 2.0).cos()])],
+            ..Track::default()
+        };
+        let shift = Track {
+            positions: vec![(0.0, [2.0, 0.0, 0.0])],
+            ..Track::default()
+        };
+        let base = Transform {
+            translation: [6.0, 0.0, 0.0],
+            ..Transform::default()
+        };
+        let blended = cutscene_body_channels(
+            &node,
+            Motion::Bone,
+            base,
+            [
+                (&rotation, 0.0, 0.5, UNIT_SCALE),
+                (&shift, 0.0, 0.5, UNIT_SCALE),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(blended.translation, [4.0, 0.0, 0.0]);
+        assert!((blended.rotation[2] - (angle / 4.0).sin()).abs() < 1e-6);
     }
 
     #[test]
@@ -2653,6 +2907,76 @@ mod tests {
         assert!(stationary_root_pose(&sk, &idle, &turning, 0.5, 1.0).is_none());
         let scene = root_clip(1.0, &[(0.0, [2.0, 0.0, -0.45], IDENTITY_QUATERNION)]);
         assert!(stationary_root_pose(&sk, &idle, &scene, 0.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn cutscene_root_uses_its_authored_start_offset_as_reference() {
+        let skeleton = rooted_skeleton();
+        let clip = root_clip(
+            2.0,
+            &[
+                (0.0, [0.0, 0.0, 0.0], IDENTITY_QUATERNION),
+                (1.0, [1.0, 0.0, 0.0], IDENTITY_QUATERNION),
+                (2.0, [2.0, 0.0, 0.0], IDENTITY_QUATERNION),
+            ],
+        );
+        let node = skeleton
+            .nodes
+            .iter()
+            .position(|n| n.name.eq_ignore_ascii_case("root"))
+            .unwrap();
+        let start = cutscene_root_pose(&skeleton, &clip, 1.0, 1.0, 1.0).unwrap();
+        assert_eq!(start.local, skeleton.nodes[node].bind);
+        let moved = cutscene_root_pose(&skeleton, &clip, 2.0, 1.0, 1.0).unwrap();
+        let a = moved.local.translation;
+        let b = start.local.translation;
+        let distance =
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        assert!((distance - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gait_keeps_cyclic_hip_motion_as_the_entity_travels() {
+        let skeleton = Skeleton {
+            animation_scale: [1.0; 3],
+            nodes: vec![SkeletonNode {
+                name: "root".to_string(),
+                parent: None,
+                bone: None,
+                crust_part: None,
+                bind: Transform::default(),
+            }],
+            bone_nodes: Vec::new(),
+            inverse_bind: Vec::new(),
+        };
+        let clip = AnimData {
+            name: "gait".to_string(),
+            duration: 1.0,
+            tracks: vec![Track {
+                bone: "root".to_string(),
+                positions: vec![
+                    (0.0, [0.0, 0.0, 0.0]),
+                    (0.5, [0.04, 0.75, 0.08]),
+                    (1.0, [0.0, 1.5, 0.0]),
+                ],
+                rotations: vec![
+                    (0.0, IDENTITY_QUATERNION),
+                    (0.5, quat_about_z(0.6)),
+                    (1.0, IDENTITY_QUATERNION),
+                ],
+                ..Track::default()
+            }],
+            skipped: Vec::new(),
+            index: TrackIndex::default(),
+            ignore_scale: false,
+        };
+        let middle = locomotion_root_pose(&skeleton, &clip, 0.5, 1.0).unwrap();
+        assert_eq!(middle.local.translation, [0.04, 0.0, 0.08]);
+        assert!(approx_quat(middle.local.rotation, quat_about_z(0.6), 1e-5));
+        for t in [0.0, 1.0] {
+            let pose = locomotion_root_pose(&skeleton, &clip, t, 1.0).unwrap();
+            assert_eq!(pose.local, Transform::default());
+        }
     }
 
     #[test]

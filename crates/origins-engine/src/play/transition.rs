@@ -76,12 +76,14 @@ fn set_stored(world: &mut dragonage::world::World, area: &str, waypoint: &str) {
 impl Play {
     /// Take over a built area: its tracked objects, its sky, and the hero at the waypoint `tag`
     /// (or the start point). The scene itself is handed to the window by [`Host::take_scene`].
-    pub(super) fn adopt(&mut self, area_scene: AreaScene, waypoint: Option<&str>) {
+    pub(super) fn adopt(&mut self, area_scene: AreaScene, waypoint: Option<&str>, same_area: bool) {
         let AreaScene {
             built,
             instances,
             room_draws,
+            cutscene_props,
         } = area_scene;
+        self.cutscene_props = cutscene_props;
         self.room_draws = room_draws;
         self.room_fog.clear();
         self.acting.clear();
@@ -90,6 +92,10 @@ impl Play {
         // The track plans of the area being left (see `Play::plan_of`)
         self.layer_plans.clear();
         self.aim_draw = None;
+        if let Some(talk) = &mut self.talk {
+            // A held cut's pose indices refer to the scene it was drawn in.
+            talk.held_cut = None;
+        }
         self.tracked = self.track(&instances, &built.scene);
         self.pose_dead_on_load();
         self.pose_placeables_in_state();
@@ -126,7 +132,11 @@ impl Play {
         // A hover pick in flight was of the old area's objects (`tracked` is rebuilt for the new one)
         self.hover_forget();
         self.gpu_setup = true;
-        self.vfx.enter_area(&built.scene);
+        if same_area {
+            self.vfx.rebuild_area_scene(&built.scene);
+        } else {
+            self.vfx.enter_area(&built.scene);
+        }
         self.pending_scene = Some(built.scene);
         for warning in &built.warnings {
             eprintln!("warning: {warning}");
@@ -260,10 +270,13 @@ impl Play {
             (area, waypoint)
         };
         self.log(format_args!("transition to area {area}"));
+        let already_loading = self.loading;
         self.pending_switch = Some((area.to_string(), waypoint.to_string()));
         self.switch_hold = LOADING_HOLD_FRAMES;
         self.loading = true;
-        if self.trail.is_none() {
+        // Scripts can request the same transition twice before the next frame. Keep one
+        // loading movie: opening two leaves the first covering the destination scene.
+        if self.trail.is_none() && !already_loading {
             self.open_loading();
         }
     }
@@ -869,6 +882,7 @@ impl Play {
             hero.as_ref(),
             &creatures,
             &appearances,
+            Some(&self.world),
         ) {
             Ok(built) => built,
             Err(e) => {
@@ -886,7 +900,7 @@ impl Play {
             &mut self.hud_feed,
         );
         if let Some(hud) = self.hud.as_mut() {
-            hud.set_viewport(self.size);
+            hud.set_viewport_scale(self.size, self.hud_scale);
         }
         // The floaties were on the old HUD's layer
         self.floaties = Floaties::default();
@@ -907,7 +921,7 @@ impl Play {
             built.built.scene.poses.len(),
             started.elapsed().as_secs_f64() * 1000.0,
         ));
-        self.adopt(built, Some(waypoint));
+        self.adopt(built, Some(waypoint), false);
         self.world.gather_followers();
         self.log(format_args!("entered area {are}"));
         if let Some(trail) = self.trail.as_mut() {
@@ -969,18 +983,22 @@ impl Play {
         let hero = self.hero_model();
         let (followers, creatures) = self.party_creatures();
         let appearances = self.appearances_of(&followers);
-        match area_scene::build_instances_as(
+        let props = self.world.game().cutscene.as_ref()
+            .into_iter().flat_map(|p| crate::cutscene_play::static_props(&p.cutscene));
+        match area_scene::build_instances_with_props(
             &self.rm,
             &self.area,
             hero.as_ref(),
             &creatures,
             &appearances,
+            Some(&self.world),
+            props,
         ) {
             Ok(built) => {
                 self.followers = followers;
                 self.shown_appearances = appearances;
                 self.shown_worn = Some(self.worn_of_party());
-                self.adopt(built, None);
+                self.adopt(built, None, true);
                 // The models of the creatures made at run time are drawn with the followers' but are no party members
                 let runtime = self.world.spawned_creatures_in_area();
                 let party = self

@@ -16,7 +16,7 @@
 //! multiplier (`FUN_00550860`, `FUN_005607c0`; the scale is the quad's half extent). A particle of an emitter with inheritance follows
 //! the emitter when it moves.
 //!
-//! Not modelled: follow-path, link, collision, wind and the spawn volume, and
+//! Not modelled: follow-path, collision, wind and the spawn volume, and
 //! the age map's interpolation is linear (as the engine's is).
 //!
 //! [`Layers`] is what a frame adds to a scene: the particle batches and the point lights of the
@@ -314,6 +314,10 @@ pub struct Emitter {
     /// The bursts a burst emitter (`params.burst`) has been told to make and has not made yet ([`Emitter::fire_burst`]).
     bursts_due: u32,
     rng: Rng,
+    /// Linked contact sheets advance once per emitter, independently of each particle's age.
+    linked_frame: f32,
+    /// Number of particles emitted since start, used to keep UV repeats fixed to their links.
+    linked_births: usize,
     /// The distance fade of the emitter, 1 (shown) to 0 (hidden): the engine's `+0x4F4`, a factor
     /// on every particle's alpha (`FUN_00550860`). See [`Emitter::fade_by_distance`].
     fade: f32,
@@ -328,6 +332,13 @@ impl Emitter {
         blend: ParticleBlend,
         seed: u32,
     ) -> Emitter {
+        let mut rng = Rng(seed.max(1));
+        let linked_frame = if params.link_particles && params.flipbook_random_start {
+            (params.flipbook_rows.max(1) * params.flipbook_columns.max(1)) as f32
+                * (rng.signed() * 0.5 + 0.5)
+        } else {
+            0.0
+        };
         Emitter {
             params,
             transform,
@@ -344,7 +355,9 @@ impl Emitter {
             particles: Vec::new(),
             due: 0.0,
             bursts_due: 0,
-            rng: Rng(seed.max(1)),
+            rng,
+            linked_frame,
+            linked_births: 0,
             fade: 1.0,
         }
     }
@@ -407,6 +420,11 @@ impl Emitter {
 
     /// Advance by `dt` seconds with the emitter at `transform`.
     pub fn update(&mut self, dt: f32, transform: Mat4) {
+        if self.params.link_particles {
+            let frames = (self.params.flipbook_rows.max(1)
+                * self.params.flipbook_columns.max(1)) as f32;
+            self.linked_frame = (self.linked_frame + dt * self.params.flipbook_fps).rem_euclid(frames);
+        }
         // An emitter with inheritance carries its live particles when it moves
         let carry = ((self.params.inheritance != 0 || self.params.follow_path)
             && self.transform.determinant().abs() > 1e-9)
@@ -525,6 +543,9 @@ impl Emitter {
     fn spawn(&mut self) {
         let [axis_x, axis_y, axis_z] = self.axes();
         let p = &self.params;
+        if p.link_particles {
+            self.linked_births = self.linked_births.wrapping_add(1);
+        }
         let r = &mut self.rng;
         // The direction turns about the emitter's X axis by a random angle within the X spread,
         // then about its Y axis within the Y spread (degrees).
@@ -567,15 +588,21 @@ impl Emitter {
         // (`FUN_0057bdf0`, called at the end of the orientation `FUN_0057c7b0`) and the scale
         // multiplied by the object's GOB scale (`FUN_0054f7b0`, 1 for an effect): so the scale
         // is the half extent, and a quad is twice `scale` wide (decoded in pass 233; pass 279 halves it, see `QUAD_HALF`).
+        // Linked strips instead use the authored age-map extent directly
+        // (FUN_005850e0), without applying the owner's scale a second time.
         let (half_x, half_y) = if m.age_map.is_empty() {
-            (scale[0] * 0.5, scale[1] * 0.5)
+            (scale[0] * 0.5 * self.size_scale, scale[1] * 0.5 * self.size_scale)
         } else {
+            let scale_factor = if m.link_particles && self.mesh.is_none() {
+                1.0
+            } else {
+                QUAD_HALF * self.size_scale
+            };
             (
-                scale[0] * m.scale_multiplier[0] * p.size * QUAD_HALF,
-                scale[1] * m.scale_multiplier[1] * p.size * QUAD_HALF,
+                scale[0] * m.scale_multiplier[0] * p.size * scale_factor,
+                scale[1] * m.scale_multiplier[1] * p.size * scale_factor,
             )
         };
-        let (half_x, half_y) = (half_x * self.size_scale, half_y * self.size_scale);
         // The multiplier, then the colour saturated to [0, 1] before it is packed into the
         // vertex (`FUN_0053dd70` clamps the four components in `FUN_00550860`). A stun crust's
         // alpha of 10 is therefore 1, not 10: a blended quad with an alpha above 1 would
@@ -592,69 +619,105 @@ impl Emitter {
         (t, half_x, half_y, color)
     }
 
-    /// The linked particles (`LinkParticlesTogether`) as one ribbon, oldest to youngest: each pair of neighbours makes a
-    /// quad whose width at either end is that particle's half extent across the view, and whose texture runs along the
-    /// strip once (GUESSED: the exe's ribbon builder is not read). A contact sheet uses
-    /// one frame for the whole strip, with texture V along it; frame choice and axes are
-    /// approximations until the original linked-particle builder is decoded.
-    fn ribbon(&self, right: Vec3, up: Vec3, out: &mut Vec<ParticleVertex>) {
-        if self.fade <= 0.0 || self.particles.len() < 2 {
-            return;
-        }
-        let forward = right.cross(up);
+    /// The retail linked-particle draw (FUN_005850e0). Width follows the
+    /// particles' oriented Y axes, blended at joins, and the newest link
+    /// connects back to the emitter. V runs along the strip.
+    fn ribbon(&self, right: Vec3, up: Vec3, eye: Option<Vec3>, out: &mut Vec<ParticleVertex>) {
+        let Some((first, _)) = self.particles.split_first() else { return };
         let count = self.particles.len();
-        let first = &self.particles[0];
-        let (t, _, _, _) = self.look(first);
-        let (col, row) = flipbook_cell(&self.params, first.start_frame, first.age, t);
-        let cols = self.params.flipbook_columns.max(1) as f32;
-        let rows = self.params.flipbook_rows.max(1) as f32;
-        let sheet = cols > 1.0 || rows > 1.0;
-        // The side of each particle: across the strip's direction in the view plane
-        let mut ends = Vec::with_capacity(count);
-        for (i, p) in self.particles.iter().enumerate() {
-            let before = &self.particles[i.saturating_sub(1)];
-            let after = &self.particles[(i + 1).min(count - 1)];
-            let along = after.position - before.position;
-            let side = forward.cross(along).try_normalize().unwrap_or(right);
-            let (_, half_x, _, color) = self.look(p);
-            let u = i as f32 / (count - 1) as f32;
-            ends.push((p.position, side * half_x, u, color));
-        }
-        for pair in ends.windows(2) {
-            let (a, b) = (&pair[0], &pair[1]);
+        let cols = self.params.flipbook_columns.max(1);
+        let rows = self.params.flipbook_rows.max(1);
+        let frame = (self.linked_frame as u32) % (cols * rows);
+        let (col, row) = (frame % cols, frame / cols);
+        let period = self.params.linked_uv_distribution as usize;
+        let (period, start) = if period == 0 {
+            (count, 0)
+        } else {
+            // The advancing birth index keeps an authored UV repeat in place
+            // as old particles expire.
+            (period, (self.linked_births % period + period - count % period) % period)
+        };
+        let width_axis = |particle: &Particle| {
+            let (a, b) = self.quad_axes(particle, right, up, eye);
+            if self.params.orientation == 0 { a } else { b }
+        };
+        let (_, _, mut width, mut color) = self.look(first);
+        let mut previous_axis = width_axis(first);
+        let mut center = first.position;
+        let mut side = previous_axis * width;
+        for i in 0..count {
+            let (next_center, next_side, next_color) = if let Some(particle) = self.particles.get(i + 1) {
+                let axis = width_axis(particle);
+                let joined = (previous_axis + axis).try_normalize().unwrap_or(axis);
+                previous_axis = axis;
+                let (_, _, next_width, next_color) = self.look(particle);
+                let end = (particle.position, joined * width, next_color);
+                width = next_width;
+                end
+            } else {
+                (self.transform.w_axis.truncate(), previous_axis * width, color)
+            };
+            let v0 = ((start + i) % period) as f32 / period as f32;
+            let v1 = v0 + 1.0 / period as f32;
             let quad = [
-                (a.0 - a.1, [a.2, 1.0], a.3),
-                (a.0 + a.1, [a.2, 0.0], a.3),
-                (b.0 + b.1, [b.2, 0.0], b.3),
-                (b.0 - b.1, [b.2, 1.0], b.3),
+                (center + side, [1.0, v0], color),
+                (center - side, [0.0, v0], color),
+                (next_center - next_side, [0.0, v1], next_color),
+                (next_center + next_side, [1.0, v1], next_color),
             ];
-            for i in [0, 1, 2, 0, 2, 3] {
+            for index in [0, 1, 2, 0, 2, 3] {
+                let (position, uv, color) = quad[index];
                 out.push(ParticleVertex {
-                    position: quad[i].0.to_array(),
-                    uv: if sheet {
-                        [(1.0 - quad[i].1[1] + col as f32) / cols,
-                         (quad[i].1[0] + row as f32) / rows]
-                    } else {
-                        quad[i].1
-                    },
-                    color: quad[i].2,
+                    position: position.to_array(),
+                    uv: [(uv[0] + col as f32) / cols as f32, (uv[1] + row as f32) / rows as f32],
+                    color,
                 });
             }
+            center = next_center;
+            side = next_side;
+            color = next_color;
         }
+    }
+
+    fn quad_axes(&self, p: &Particle, right: Vec3, up: Vec3, eye: Option<Vec3>) -> (Vec3, Vec3) {
+        if self.params.orientation == 3 {
+            let Some(axis) = p.velocity.try_normalize() else { return (right, up) };
+            // Keep the length along world velocity. The width faces the eye at
+            // each particle, including particles away from the view's centre.
+            let normal = eye.map_or_else(|| right.cross(up), |eye| eye - p.position);
+            return (axis, normal.cross(axis).try_normalize().unwrap_or(right));
+        }
+        let (sin, cos) = p.angle.sin_cos();
+        (right * cos + up * sin, up * cos - right * sin)
     }
 
     /// Append the particles' quads to `out`, as seen from the camera's `right` and `up` vectors.
     pub fn quads(&self, right: Vec3, up: Vec3, out: &mut Vec<ParticleVertex>) {
+        self.quads_shifted(right, up, None, out);
+    }
+
+    fn quads_shifted(
+        &self,
+        right: Vec3,
+        up: Vec3,
+        eye: Option<Vec3>,
+        out: &mut Vec<ParticleVertex>,
+    ) {
         let start = out.len();
-        self.quads_unshifted(right, up, out);
+        self.quads_unshifted(right, up, eye, out);
         for vertex in &mut out[start..] {
             vertex.uv[0] += self.uv_offset[0];
             vertex.uv[1] += self.uv_offset[1];
         }
     }
 
-    fn quads_unshifted(&self, right: Vec3, up: Vec3, out: &mut Vec<ParticleVertex>) {
-        let forward = right.cross(up);
+    fn quads_unshifted(
+        &self,
+        right: Vec3,
+        up: Vec3,
+        eye: Option<Vec3>,
+        out: &mut Vec<ParticleVertex>,
+    ) {
         const CORNERS: [([f32; 2], [f32; 2]); 6] = [
             ([-1.0, -1.0], [0.0, 1.0]),
             ([1.0, -1.0], [1.0, 1.0]),
@@ -669,10 +732,6 @@ impl Emitter {
         );
         let m = &self.params;
         if self.fade <= 0.0 {
-            return;
-        }
-        if m.link_particles {
-            self.ribbon(right, up, out);
             return;
         }
         if let Some(mesh) = &self.mesh {
@@ -692,6 +751,10 @@ impl Emitter {
             }
             return;
         }
+        if m.link_particles {
+            self.ribbon(right, up, eye, out);
+            return;
+        }
         for p in &self.particles {
             let (t, half_x, half_y, color) = self.look(p);
             // Retail orientation 0 puts the age map's X extent along the vertical
@@ -703,20 +766,19 @@ impl Emitter {
             } else {
                 (half_x, half_y)
             };
-            // The quad's axes: the camera's, turned by the particle's angle, or (orientation 3) the
-            // velocity's direction across the view and its perpendicular
-            let (axis_a, axis_b) = if m.orientation == 3 {
-                let along = p.velocity - p.velocity.dot(forward) * forward;
-                match along.try_normalize() {
-                    Some(a) => (a, forward.cross(a)),
-                    None => (right, up),
-                }
-            } else {
-                let (sin, cos) = p.angle.sin_cos();
-                (right * cos + up * sin, up * cos - right * sin)
-            };
+            // Velocity-aligned billboards keep their length on the world-space emission axis.
+            // Only the width turns toward the camera. Projecting both axes into the camera plane
+            // changes the endpoints when the view turns and removes perspective foreshortening.
+            let (axis_a, axis_b) = self.quad_axes(p, right, up, eye);
             let (col, row) = flipbook_cell(m, p.start_frame, p.age, t);
             for (offset, uv) in CORNERS {
+                // With a marked texture in Wine, U increases along the opposite
+                // side of the eye-facing width and V runs down the velocity axis.
+                let uv = if m.orientation == 3 {
+                    [uv[1], 1.0 - uv[0]]
+                } else {
+                    uv
+                };
                 let position =
                     p.position + axis_a * (offset[0] * half_x) + axis_b * (offset[1] * half_y);
                 out.push(ParticleVertex {
@@ -797,12 +859,12 @@ pub fn sample_age_map(keys: &[AgeKey], t: f32, scale_range: f32) -> ([f32; 2], [
     )
 }
 
-/// Group the emitters' particles into batches by texture and blend, with the camera's basis.
+/// Group the emitters' particles into batches by texture and blend.
 pub fn batch<'a>(
     emitters: impl IntoIterator<Item = &'a Emitter>,
-    right: Vec3,
-    up: Vec3,
+    camera: &crate::camera::Camera,
 ) -> Vec<ParticleBatch> {
+    let (right, up) = billboard_basis(camera.forward());
     let mut batches: Vec<ParticleBatch> = Vec::new();
     for emitter in emitters.into_iter().filter(|e| !e.is_empty()) {
         let index = batches
@@ -816,7 +878,7 @@ pub fn batch<'a>(
             });
             batches.len() - 1
         });
-        emitter.quads(right, up, &mut batches[index].vertices);
+        emitter.quads_shifted(right, up, Some(camera.eye), &mut batches[index].vertices);
     }
     batches
 }
@@ -1160,36 +1222,27 @@ impl Renderer {
         if let Some(&index) = self.effect_textures.by_name.borrow().get(&texture.name) {
             return index;
         }
-        let size = wgpu::Extent3d {
-            width: texture.width,
-            height: texture.height,
-            depth_or_array_layers: 1,
+        // Keep the texture's authored minification levels. Procedural sprites and
+        // decoded atlases without authored levels retain their original single level.
+        let lower = if texture
+            .compressed
+            .as_ref()
+            .is_some_and(|data| data.mips.len() > 1)
+        {
+            crate::gpu::texture_levels(texture, false)
+        } else {
+            Vec::new()
         };
-        let gpu_texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(&texture.name),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &gpu_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &texture.pixels(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * texture.width),
-                rows_per_image: Some(texture.height),
-            },
-            size,
-        );
+        let base = texture.pixels();
+        let mips: Vec<_> = std::iter::once((texture.width, texture.height, base.as_ref()))
+            .chain(
+                lower
+                    .iter()
+                    .map(|(width, height, rgba)| (*width, *height, rgba.as_slice())),
+            )
+            .collect();
+        let bytes = mips.iter().map(|(_, _, rgba)| rgba.len() as u64).sum::<u64>();
+        let gpu_texture = crate::gpu::upload_rgba(&gpu.device, &gpu.queue, texture, mips);
         let view = gpu_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("particle texture"),
@@ -1205,10 +1258,9 @@ impl Renderer {
                 },
             ],
         });
-        self.effect_textures.bytes.set(
-            self.effect_textures.bytes.get()
-                + u64::from(texture.width) * u64::from(texture.height) * 4,
-        );
+        self.effect_textures
+            .bytes
+            .set(self.effect_textures.bytes.get() + bytes);
         let mut groups = self.effect_textures.groups.borrow_mut();
         groups.push(group);
         let index = groups.len() - 1;
@@ -1449,6 +1501,7 @@ mod tests {
             splat: [0.0; 2],
             splat_colour: [1.0; 4],
             link_particles: false,
+            linked_uv_distribution: 0,
             follow_path: false,
             physics: false,
             bounciness: 0.0,
@@ -1515,44 +1568,57 @@ mod tests {
         assert!(e.is_idle());
     }
 
-    /// A linked emitter draws one ribbon through its particles, a quad per neighbour pair; a physics emitter's particle
-    /// falls to the floor and rebounds from it instead of sinking.
+    /// The linked path uses age Y as its width and closes the strip at the emitter.
     #[test]
-    fn linked_particles_make_a_ribbon_and_physics_particles_bounce() {
+    fn linked_particles_make_one_strip_from_the_oldest_particle_to_the_emitter() {
         let mut p = params();
         p.initial_speed = 1.0;
         p.life = 5.0;
         p.birth_rate = 10.0;
         p.link_particles = true;
-        let mut e = Emitter::new(p, Mat4::IDENTITY, 0, ParticleBlend::Alpha, 3);
+        p.orientation = 3;
+        p.age_map = vec![AgeKey {
+            percent: 0.0,
+            scale: [2.0, 0.25],
+            color: [1.0; 4],
+        }];
+        let transform = Mat4::from_translation(Vec3::X);
+        let mut e = Emitter::new(p, transform, 0, ParticleBlend::Alpha, 3);
+        e.size_scale = 2.25;
         for _ in 0..4 {
-            e.update(0.1, Mat4::IDENTITY);
+            e.update(0.1, transform);
         }
         let n = e.len();
         assert!(n >= 3, "{n} particles");
         let (right, up) = billboard_basis(Vec3::Y);
         let mut out = Vec::new();
         e.quads(right, up, &mut out);
-        assert_eq!(out.len(), (n - 1) * 6);
-        assert_eq!(out[0].uv, [0.0, 1.0]);
+        assert_eq!(out.len(), n * 6);
+        assert_eq!(out[0].uv, [1.0, 0.0]);
         assert_eq!(out[1].uv, [0.0, 0.0]);
-        assert_eq!(out[out.len() - 2].uv, [1.0, 0.0]);
+        assert_eq!(out[out.len() - 2].uv, [0.0, 1.0]);
+        let point = |i: usize| Vec3::from(out[i].position);
+        let width = point(1) - point(0);
+        assert!((width.length() - 0.5).abs() < 1e-6, "{width:?}");
+        assert!(((point(out.len() - 2) + point(out.len() - 1)) * 0.5).abs_diff_eq(Vec3::X, 1e-6));
 
         // A linked contact sheet spans one cell instead of displaying the whole atlas.
         e.params.flipbook_rows = 4;
         e.params.flipbook_columns = 8;
         e.params.flipbook_fps = 24.0;
+        e.update(0.5, transform);
         out.clear();
         e.quads(right, up, &mut out);
-        assert_eq!(out.len(), (n - 1) * 6);
-        let first = &e.particles[0];
-        let (t, _, _, _) = e.look(first);
-        let (col, row) = flipbook_cell(&e.params, first.start_frame, first.age, t);
+        assert_eq!(out.len(), e.len() * 6);
+        let (col, row) = (4, 1); // 12 frames of emitter time.
         for vertex in &out {
             assert!(vertex.uv[0] >= col as f32 / 8.0 && vertex.uv[0] <= (col + 1) as f32 / 8.0);
             assert!(vertex.uv[1] >= row as f32 / 4.0 && vertex.uv[1] <= (row + 1) as f32 / 4.0);
         }
+    }
 
+    #[test]
+    fn physics_particles_bounce() {
         let mut p = params();
         p.physics = true;
         p.initial_speed = 0.0;
@@ -1831,19 +1897,39 @@ mod tests {
         }];
         let mut e = Emitter::new(p, Mat4::IDENTITY, 0, ParticleBlend::Alpha, 5);
         e.update(0.1, Mat4::IDENTITY);
+        for view in [Vec3::Y, Vec3::new(1.0, 2.0, 3.0).normalize(), Vec3::Z] {
+            let (right, up) = billboard_basis(view);
+            let mut out = Vec::new();
+            e.quads(right, up, &mut out);
+            let at = |i: usize| Vec3::from(out[i].position);
+            let length = at(1) - at(0);
+            let width = at(2) - at(1);
+            assert!((length - Vec3::Z).length() < 1e-3, "{length:?}");
+            assert!((width.length() - 0.5).abs() < 1e-3, "{width:?}");
+            assert!(width.z.abs() < 1e-3, "{width:?}");
+            assert_eq!(out[0].uv, [1.0, 1.0]);
+            assert_eq!(out[1].uv, [1.0, 0.0]);
+            assert_eq!(out[2].uv, [0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn a_velocity_billboard_faces_the_eye_even_when_the_particle_is_off_centre() {
+        let mut params = params();
+        params.orientation = 3;
+        params.initial_speed = 1.0;
+        let mut emitter = Emitter::new(params, Mat4::IDENTITY, 0, ParticleBlend::Alpha, 5);
+        emitter.update(0.1, Mat4::IDENTITY);
         let (right, up) = billboard_basis(Vec3::Y);
-        let mut out = Vec::new();
-        e.quads(right, up, &mut out);
-        let extent = |axis: Vec3| {
-            let v: Vec<f32> = out
-                .iter()
-                .map(|v| Vec3::from(v.position).dot(axis))
-                .collect();
-            v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min)
-        };
-        // The flame rises along Z: its length is the age map's x scale, its width the y scale
-        assert!((extent(Vec3::Z) - 1.0).abs() < 1e-3, "{}", extent(Vec3::Z));
-        assert!((extent(Vec3::X) - 0.5).abs() < 1e-3, "{}", extent(Vec3::X));
+        let eye = Vec3::new(4.0, -10.0, 5.0);
+        let mut vertices = Vec::new();
+        emitter.quads_shifted(right, up, Some(eye), &mut vertices);
+        let point = |i: usize| Vec3::from(vertices[i].position);
+        let width = (point(2) - point(1)).normalize();
+        let length = (point(1) - point(0)).normalize();
+        assert!(length.abs_diff_eq(Vec3::Z, 1e-5));
+        assert!(width.dot(eye - emitter.origin().unwrap()).abs() < 1e-5);
+        assert!(width.y.abs() > 0.1);
     }
 
     #[test]

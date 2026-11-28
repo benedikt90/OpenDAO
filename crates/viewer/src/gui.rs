@@ -9,10 +9,8 @@
 //!   lines), in the field's colour. The draw item does not carry the alignment, so text is drawn
 //!   left-aligned. A field with no font is skipped.
 //! - bitmaps placed as external images: a textured quad at the image's declared size.
-//! - masks (`setMask`, and the static masks of a movie): the mask's shapes are written into the
-//!   stencil buffer under a fresh reference, and the masked item draws only where the stencil
-//!   holds it. A mask applies to one item, the innermost one (a clip inside a masked clip under
-//!   another mask is clipped by its own mask only).
+//! - masks (`setMask`, and the static masks of a movie): a stack in the stencil buffer clips
+//!   each item to the intersection of its own mask and the ones it inherits.
 //! - blend modes: normal, multiply, screen, add and subtract. Other modes draw as normal.
 //!
 //! Not drawn: filters (blur, glow, drop shadow, ...), which the draw item does not carry.
@@ -49,7 +47,8 @@ const STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusSten
 /// Stencil modes of a draw.
 const STENCIL_NONE: u8 = 0;
 const STENCIL_TEST: u8 = 1;
-const STENCIL_WRITE: u8 = 2;
+const STENCIL_PUSH: u8 = 2;
+const STENCIL_POP: u8 = 3;
 /// Paint modes, as `gui.wgsl` reads them.
 const MODE_SOLID: f32 = 0.0;
 const MODE_LINEAR: f32 = 1.0;
@@ -296,8 +295,6 @@ type ImageUse = (String, Option<(String, Placement)>, u64);
 struct ItemBuild {
     /// The item the draws were built from.
     item: DrawItem,
-    /// Whether the item has a mask. Its stencil numbers depend on the masks before it, so it is built again.
-    masked: bool,
     draws: Vec<Draw>,
     /// The images read for the item (see [`ImageUse`]).
     images: Vec<ImageUse>,
@@ -710,39 +707,48 @@ impl GuiRenderer {
 
         let mut before = before.into_iter();
         let mut items: Vec<ItemBuild> = Vec::with_capacity(list.len());
-        let mut next_mask = 1u32;
+        let mut current_masks: &[Rc<[DrawItem]>] = &[];
         for item in list {
             let old = before.next();
-            if let Some(old) =
-                old.filter(|old| !old.masked && old.item == *item && old.holds(&mut *ctx.images))
-            {
+            if let Some(old) = old.filter(|old| {
+                item.masks.is_empty() && old.item == *item && old.holds(&mut *ctx.images)
+            }) {
                 items.push(old);
                 continue;
             }
             let mut draws = Vec::new();
             let mut state = item_state(item);
-            // A clip's mask: its shapes are written to the stencil under a fresh reference right
-            // before the item, and the item draws only where the stencil holds that reference
-            if let Some(shapes) = &item.mask {
-                let id = next_mask_id(&mut next_mask);
-                let writes = ItemState {
-                    blend: 0,
-                    stencil: STENCIL_WRITE,
-                    stencil_ref: id,
-                    mul: IDENTITY_MUL,
-                    add: IDENTITY_ADD,
-                };
-                for shape in shapes.iter() {
-                    self.push_item(ctx, &mut draws, shape, stage, &writes);
+            if let Ok(level) = u8::try_from(item.masks.len()) {
+                if level > 0 {
+                    // Keep the common enclosing masks. Return pixels to the previous level
+                    // before applying the next mask, so stencil values can be reused safely.
+                    let common = current_masks
+                        .iter()
+                        .zip(&item.masks)
+                        .take_while(|(old, new)| Rc::ptr_eq(old, new))
+                        .count();
+                    for (depth, shapes) in current_masks.iter().enumerate().skip(common).rev() {
+                        self.draw_mask(
+                            ctx,
+                            &mut draws,
+                            shapes,
+                            stage,
+                            STENCIL_POP,
+                            (depth + 1) as u32,
+                        );
+                    }
+                    for (depth, shapes) in item.masks.iter().enumerate().skip(common) {
+                        self.draw_mask(ctx, &mut draws, shapes, stage, STENCIL_PUSH, depth as u32);
+                    }
+                    current_masks = &item.masks;
+                    state.stencil = STENCIL_TEST;
+                    state.stencil_ref = u32::from(level);
                 }
-                state.stencil = STENCIL_TEST;
-                state.stencil_ref = id;
+                self.push_item(ctx, &mut draws, item, stage, &state);
             }
-            self.push_item(ctx, &mut draws, item, stage, &state);
             let images = ctx.seen.split_off(0);
             items.push(ItemBuild {
                 item: item.clone(),
-                masked: item.mask.is_some(),
                 draws,
                 images,
             });
@@ -751,6 +757,29 @@ impl GuiRenderer {
             out.extend(item.draws.iter().cloned());
         }
         (out, items)
+    }
+
+    /// Advance or restore this mask's stencil level. The compare against the previous level
+    /// makes overlapping shapes in one mask count exactly once.
+    fn draw_mask(
+        &mut self,
+        ctx: &mut Ctx,
+        out: &mut Vec<Draw>,
+        shapes: &[DrawItem],
+        stage: M2,
+        stencil: u8,
+        stencil_ref: u32,
+    ) {
+        let state = ItemState {
+            blend: 0,
+            stencil,
+            stencil_ref,
+            mul: IDENTITY_MUL,
+            add: IDENTITY_ADD,
+        };
+        for shape in shapes {
+            self.push_item(ctx, out, shape, stage, &state);
+        }
     }
 
     /// Draw one item of the display list, in the state `state`.
@@ -961,6 +990,16 @@ impl GuiRenderer {
             glyphs.insert(IMAGE_PLACEHOLDER as u16, Some(width / units));
         }
         let color = rgba(text.color);
+        let shadow_color = rgba(text.shadow_color);
+        // The movie gives Scaleform's text shadow its own colour. A rollover can
+        // recolour the text via a parent RGB transform, while fading the whole field.
+        let shadow_state = ItemState {
+            mul: [1.0, 1.0, 1.0, state.mul[3]],
+            add: [0.0, 0.0, 0.0, state.add[3]],
+            ..*state
+        };
+        let text_start = out.len();
+        let mut shadows = Vec::new();
         let base = stage.after(M2::from_flash(item.transform));
         let ascent = font
             .ascent
@@ -1064,9 +1103,27 @@ impl GuiRenderer {
                     ty: baseline,
                     ..M2::IDENTITY
                 };
+                for &[x, y] in text.shadow_offsets.iter() {
+                    let shadow = M2 {
+                        tx: local.tx + x * TWIPS,
+                        ty: local.ty + y * TWIPS,
+                        ..local
+                    };
+                    self.push_glyph(
+                        ctx,
+                        &mut shadows,
+                        &mesh,
+                        base.after(shadow),
+                        shadow_color,
+                        &shadow_state,
+                    );
+                }
                 self.push_glyph(ctx, out, &mesh, base.after(local), colour, state);
                 pen += advance.unwrap_or(0.0);
             }
+        }
+        if !shadows.is_empty() {
+            out.splice(text_start..text_start, shadows);
         }
     }
 
@@ -1510,9 +1567,13 @@ impl GuiRenderer {
                 0,
                 wgpu::ColorWrites::ALL,
             ),
-            STENCIL_WRITE => (
-                wgpu::CompareFunction::Always,
-                wgpu::StencilOperation::Replace,
+            STENCIL_PUSH | STENCIL_POP => (
+                wgpu::CompareFunction::Equal,
+                if stencil == STENCIL_PUSH {
+                    wgpu::StencilOperation::IncrementClamp
+                } else {
+                    wgpu::StencilOperation::DecrementClamp
+                },
                 0xff,
                 wgpu::ColorWrites::empty(),
             ),
@@ -1682,13 +1743,6 @@ fn item_state(item: &DrawItem) -> ItemState {
         mul: item.color.mul,
         add: item.color.add,
     }
-}
-
-/// The next stencil reference of a mask: 1 to 255, then from 1 again (0 is the cleared value).
-fn next_mask_id(next: &mut u32) -> u32 {
-    let id = *next;
-    *next = *next % 255 + 1;
-    id
 }
 
 /// Colour stop `r` of a gradient ramp: the records interpolated linearly, clamped at both ends.
@@ -2038,8 +2092,8 @@ pub fn offscreen_target_as(
 #[cfg(test)]
 mod tests {
     use super::{
-        next_mask_id, offscreen_target, offscreen_target_as, read_back, sweep, GuiRenderer,
-        ImageSource, Placement, KEEP_DRAWS,
+        offscreen_target, offscreen_target_as, read_back, sweep, GuiRenderer, ImageSource,
+        Placement, KEEP_DRAWS,
     };
     use flash::movie::wrap_words;
     use std::collections::HashMap;
@@ -2102,16 +2156,6 @@ mod tests {
         );
         let lines = wrap_words("aa bb cc dd ee", &glyphs, 1.0, 45.0);
         assert_eq!(lines.concat(), "aa bb cc dd ee");
-    }
-
-    #[test]
-    fn mask_references_cycle_from_one_and_never_use_the_cleared_zero() {
-        let mut next = 1u32;
-        let ids: Vec<u32> = (0..256).map(|_| next_mask_id(&mut next)).collect();
-        assert_eq!(ids[0], 1);
-        assert_eq!(ids[254], 255);
-        assert_eq!(ids[255], 1, "the references wrap after 255");
-        assert!(ids.iter().all(|&id| (1..=255).contains(&id)));
     }
 
     /// The caches keep the entries used in the last `KEEP_DRAWS` draws, and no others: a cache
@@ -2238,6 +2282,112 @@ mod tests {
 
         fn revision(&self, texture: &str) -> u64 {
             self.revisions.get(texture).copied().unwrap_or(0)
+        }
+    }
+
+    #[test]
+    fn stencil_intersects_nested_masks_and_restores_the_outer_mask() {
+        use super::{Ctx, M2};
+        use flash::avm::ClipId;
+        use flash::gfx::{Movie, Rect};
+        use flash::movie::{Affine, Content, DrawItem, LoadedImage, NoExternal, Player};
+        use std::rc::Rc;
+
+        let Ok(gpu) = crate::gpu::headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let size = (32, 16);
+        let player = Player::new(
+            Movie {
+                frame_size: Rect::default(),
+                frame_rate: 30.0,
+                frame_count: 1,
+                background_color: [0, 0, 0],
+                file_attributes: Default::default(),
+                exporter_info: None,
+                characters: HashMap::new(),
+                exports: HashMap::new(),
+                imports: HashMap::new(),
+                timeline: vec![Default::default()],
+                scaling_grids: HashMap::new(),
+                warnings: Vec::new(),
+            },
+            Box::new(NoExternal),
+        );
+        let image = |name: &str, x, y, width, height| DrawItem {
+            clip: ClipId(0),
+            transform: Affine {
+                a: 0.05,
+                b: 0.0,
+                c: 0.0,
+                d: 0.05,
+                tx: x,
+                ty: y,
+            },
+            color: Default::default(),
+            blend: 0,
+            depth: 0,
+            masks: Vec::new(),
+            grid: None,
+            content: Content::Image(LoadedImage {
+                name: name.into(),
+                width,
+                height,
+            }),
+        };
+        let outer: Rc<[DrawItem]> = Rc::from([image("red", 0.0, 0.0, 20.0, 16.0)]);
+        let inner = Rc::from([image("red", 10.0, 0.0, 18.0, 16.0)]);
+        let right = Rc::from([image("red", 24.0, 0.0, 8.0, 16.0)]);
+        let list = [
+            DrawItem {
+                masks: vec![Rc::clone(&outer), inner],
+                ..image("red", 0.0, 0.0, 32.0, 8.0)
+            },
+            DrawItem {
+                masks: vec![outer],
+                ..image("green", 0.0, 8.0, 32.0, 8.0)
+            },
+            DrawItem {
+                masks: vec![right],
+                ..image("blue", 0.0, 8.0, 32.0, 8.0)
+            },
+        ];
+        let (red, green, blue, black) = (
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [0, 0, 0, 255],
+        );
+        let mut images = Swatches::default();
+        for (name, color) in [("red", red), ("green", green), ("blue", blue)] {
+            images.colors.insert(name.into(), color);
+        }
+
+        let mut ctx = Ctx {
+            gpu: &gpu,
+            player: &player,
+            images: &mut images,
+            size,
+            seen: Vec::new(),
+            failed: false,
+        };
+        let mut gui = GuiRenderer::new(&gpu, crate::gpu::OFFSCREEN_FORMAT);
+        let (draws, _) = gui.build(&mut ctx, M2::IDENTITY, false, &list, Vec::new());
+        let target = offscreen_target(&gpu, size);
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        gui.render(&gpu, &view, size, &draws, Some([0.0, 0.0, 0.0, 1.0]));
+        let rgba = read_back(&gpu, &target, size).unwrap();
+        for (x, y, expected) in [
+            (4, 4, black),
+            (14, 4, red),
+            (22, 4, black),
+            (4, 12, green),
+            (14, 12, green),
+            (22, 12, black),
+            (26, 12, blue),
+        ] {
+            assert_eq!(rgba.get_pixel(x, y).0, expected, "pixel ({x}, {y})");
         }
     }
 

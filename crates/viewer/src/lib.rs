@@ -12,6 +12,7 @@ pub mod bloom;
 pub mod camera;
 mod contact;
 pub mod dof;
+mod fade_vision;
 pub mod gamma;
 pub mod gpu;
 pub mod gui;

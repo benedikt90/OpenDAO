@@ -231,11 +231,14 @@ fn tree(
         .map(|l| (l.first.clamp(0.0, 0.95), l.last.clamp(0.0, 1.0)))
         .filter(|(f, l)| l > f)
         .unwrap_or((0.15, 0.8));
-    let count = trunk.map_or(BRANCHES_DEFAULT, |l| {
+    let count = trunk.and_then(|l| l.count).map_or(BRANCHES_DEFAULT, |count| {
+        if count <= 0.0 {
+            return 0.0;
+        }
         // The count is distributed along the occupied fraction of the trunk.
         // Cap it to keep the approximation within the mesh budget.
         let density = if conifer { 2.0 } else { 0.25 };
-        (l.count * (last - first) * density).clamp(
+        (count * (last - first) * density).clamp(
             BRANCHES_MIN,
             if conifer {
                 CONIFER_BRANCHES_MAX
@@ -550,7 +553,7 @@ mod tests {
             cross_segments: 20,
             first,
             last,
-            count,
+            count: Some(count),
             angle,
             length_scale: None,
             length_knots: Vec::new(),
@@ -581,6 +584,23 @@ mod tests {
             assert!(v.position.iter().all(|c| c.is_finite()));
             assert!(v.position[2] > -0.5 * height && v.position[2] < 1.5 * height);
         }
+    }
+
+    #[test]
+    fn explicit_zero_branch_count_keeps_only_the_trunk() {
+        let mut spt = model(false, false);
+        spt.levels[0].count = Some(0.0);
+        let no_branches = generate(&spt, Kind::Tree, 25.0, (1024, 1024), 1);
+        assert!(no_branches.foliage.vertices.is_empty());
+        assert!(!no_branches.bark.vertices.is_empty());
+        let trunk_vertices = no_branches.bark.vertices.len();
+
+        spt.levels[0].count = None;
+        let missing = generate(&spt, Kind::Tree, 25.0, (1024, 1024), 1);
+        assert!(missing.bark.vertices.len() > trunk_vertices);
+        spt.levels[0].count = Some(10.0);
+        let positive = generate(&spt, Kind::Tree, 25.0, (1024, 1024), 1);
+        assert!(positive.bark.vertices.len() > trunk_vertices);
     }
 
     #[test]

@@ -730,12 +730,20 @@ pub fn item_fields(
         .and_then(|base| world.rules.tables().base_item(base))
         .map_or(0, |def| def.equippable_slots);
     let name = item_name(world, item);
-    let (icon, description) = world
+    let (mut icon, description) = world
         .creation
         .items
         .get(&item)
         .map(|info| (info.icon.clone(), info.description.clone()))
         .unwrap_or_default();
+    if icon.is_empty() || icon == "****" {
+        icon = base_item
+            .and_then(|base| world.rules.tables().base_item(base))
+            .map(|def| def.default_icon.as_str())
+            .filter(|icon| *icon != "****")
+            .unwrap_or_default()
+            .to_string();
+    }
     let description = localized(world, &description);
     out.push((format!("{prefix}.Icon"), text(&icon)));
     out.push((format!("{prefix}.Description"), text(&description)));
@@ -999,6 +1007,26 @@ mod tests {
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn item_uses_base_icon_when_blueprint_has_none() {
+        let mut world = test_world();
+        let hero = world.create_fake_pc();
+        let item = world.create_item(hero, "gold", "", 5).unwrap();
+        world.rules.items.get_mut(&item).unwrap().base_item = 17;
+        world.rules.tables.base_items.insert(17, BaseItemDef {
+            default_icon: "money_copper".into(),
+            ..Default::default()
+        });
+        world.creation.items.get_mut(&item).unwrap().icon.clear();
+        let mut fields = Vec::new();
+        item_fields(&mut world, "Item", item, &mut fields);
+        assert!(fields.iter().any(|(key, value)| key == "Item.Icon" && *value == text("money_copper")));
+        world.creation.items.get_mut(&item).unwrap().icon = "custom_icon".into();
+        fields.clear();
+        item_fields(&mut world, "Item", item, &mut fields);
+        assert!(fields.iter().any(|(key, value)| key == "Item.Icon" && *value == text("custom_icon")));
     }
 
     /// A world with one hero and a sword (base item 0 fits the main hand) carried by the hero.

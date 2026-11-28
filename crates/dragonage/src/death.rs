@@ -462,7 +462,18 @@ impl World {
     /// change to combat sets every party member's state to 1 (0x6996), so "any creature in combat" never let the mode
     /// drop, and a companion's state was the only thing that kept it.
     pub(crate) fn tick_game_mode(&mut self) {
-        if self.script.state.game_mode != GAME_MODE_COMBAT || self.party_perceives_a_hostile() {
+        // Dialogue and cutscenes temporarily own the mode; do not let their duration
+        // consume the combat exit delay or start a new fight underneath them.
+        if self.script.state.talking || self.game.cutscene.is_some() {
+            self.death.exit_since = None;
+            return;
+        }
+        let attacking = self.party_is_under_direct_attack();
+        if self.script.state.game_mode == GAME_MODE_EXPLORE && attacking {
+            self.change_game_mode(GAME_MODE_COMBAT);
+        }
+        if self.script.state.game_mode != GAME_MODE_COMBAT
+            || attacking || self.party_perceives_a_hostile() {
             self.death.exit_since = None;
             return;
         }
@@ -472,6 +483,23 @@ impl World {
             self.death.exit_since = None;
             self.change_game_mode(GAME_MODE_EXPLORE);
         }
+    }
+
+    /// A live hostile's current attack or targeted ability names a party member. This also
+    /// catches a foe that can hit the party but is not currently in its perception list.
+    fn party_is_under_direct_attack(&self) -> bool {
+        let party = self.party();
+        self.combat_enemies().into_iter().any(|enemy| {
+            self.current_command(enemy).is_some_and(|command| {
+                let command = command.borrow();
+                let target = match &command.body {
+                    crate::actions::Body::Attack { target } => Some(*target),
+                    crate::actions::Body::Ability(usage) => Some(usage.target),
+                    _ => None,
+                };
+                target.is_some_and(|target| party.contains(&target))
+            })
+        })
     }
 
     /// Whether some party member perceives a creature it is hostile to (IsPartyPerceivingHostiles, funcs_ai.rs).
@@ -784,6 +812,31 @@ mod tests {
             world.script.state.game_mode, 1,
             "the foe is alive and perceived"
         );
+    }
+
+    #[test]
+    fn hostile_attacks_resume_combat_after_dialogue_and_end_normally() {
+        use crate::actions::{new_command, Body, CommandType};
+        use crate::abilities::AbilityUse;
+        let (mut world, hero, _ally, foe) = party_and_foe();
+        let attack = new_command(CommandType::UseAbility, Body::Ability(AbilityUse {
+            ability: 11131, target: hero, location: None,
+        }));
+        assert!(world.add_command(foe, &attack, false, false, None));
+        world.set_talk_running(true);
+        world.tick_game_mode();
+        assert_eq!(world.script.state.game_mode, GAME_MODE_EXPLORE);
+        world.set_talk_running(false);
+        world.tick_game_mode();
+        assert_eq!(world.script.state.game_mode, GAME_MODE_COMBAT);
+        world.advance_time(5.0);
+        world.tick_game_mode();
+        assert_eq!(world.script.state.game_mode, GAME_MODE_COMBAT, "an ongoing attack keeps combat");
+        world.clear_commands(foe, true);
+        world.tick_game_mode();
+        world.advance_time(3.1);
+        world.tick_game_mode();
+        assert_eq!(world.script.state.game_mode, GAME_MODE_EXPLORE);
     }
 
     /// A change of the game mode tells the module (GAME_MODE_CHANGE, 0x641f19); the same mode tells nobody.

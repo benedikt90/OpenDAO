@@ -31,9 +31,15 @@ fn values_of(game: &GameScreens, world: &mut World, id: ObjectId) -> Vec<(String
     let class = world.creature_property(id, 27, 1) as i32;
     let owned = world.creature_ability_list(id);
     let humanoid = world.creature_is_humanoid(id);
-    for list in chains::ability_chains(world, "CharGenCreature", class, &owned, humanoid, |text| {
-        game.talk_text(text)
-    }) {
+    for list in chains::ability_chains(
+        world,
+        levelup::CREATURE,
+        class,
+        &owned,
+        humanoid,
+        Some(id),
+        |text| game.talk_text(text),
+    ) {
         values.extend(list.values);
     }
     if let Some(picture) = portrait::member_picture(world, id) {
@@ -111,15 +117,14 @@ pub fn answer(game: &mut GameScreens, world: &mut World, message: &Message) -> b
         // ["2", "100000", "0"]); the trailing 0 is not the ability. A negative ability takes it back.
         "GUICharGen.CharGenAssignAbility" => {
             if let Some(id) = game.subject() {
-                levelup::assign_ability(world, id, number(message, 1).abs(), false);
+                levelup::assign_ability(world, id, number(message, 1), false);
             }
             true
         }
-        // The specialization buttons send `(creature, ability, 1)`, the ability signed (negative: unlearn,
-        // from `UnspendSpecializationPoint`). The script decides learn or unlearn from HasAbility.
+        // The specialization buttons send `(creature, ability, 1)` with a negative ID for refunds.
         "GUILevelUp.CharGenAssignAbility" => {
             if let Some(id) = game.subject() {
-                levelup::assign_ability(world, id, number(message, 1).abs(), true);
+                levelup::assign_ability(world, id, number(message, 1), true);
             }
             true
         }

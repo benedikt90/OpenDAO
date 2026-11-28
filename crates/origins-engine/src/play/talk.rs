@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use dragonage::conversation::ConversationRunner;
+use dragonage::det::HashMap;
 use dragonage::guibackend::Message;
 use dragonage::plot::TalkText;
 use dragonage::screens_backend::floaty::{FloatyMessage, COLOUR_WHITE};
@@ -26,7 +27,7 @@ use crate::conversation_camera::{self, AreaSight, ChosenShot, Shot, HEAD_HEIGHT}
 use crate::gui_manager::{GuiManager, Requests};
 
 use super::{
-    Dialogue, Play, Scripts, Talk, CONVERSATION_GAME_MODE, DIALOGUE_SCREEN, FAR_RADIUS, FRAME_MS,
+    Dialogue, LineCutEnd, Play, Scripts, Talk, CONVERSATION_GAME_MODE, DIALOGUE_SCREEN, FAR_RADIUS, FRAME_MS,
     SELECT_RESPONSE, SKIP_DIALOG, SLIDESHOW_SCREEN,
 };
 
@@ -81,21 +82,32 @@ pub(super) struct AmbientTalk {
 impl AmbientTalk {
     fn look_pair(&self, world: &World, hero: ObjectId) -> Option<(ObjectId, ObjectId)> {
         let tag = &self.conv.nodes[self.line].listener;
-        let listener = if tag.eq_ignore_ascii_case(dragonage::conversation::PLAYER) {
-            hero
-        } else if tag.eq_ignore_ascii_case("OWNER") {
-            self.npc
-        } else {
-            let other = self
-                .parties
-                .into_iter()
-                .find(|&id| id != self.speaker)
-                .unwrap_or(ObjectId::INVALID);
-            world.line_speaker(tag, other)
-        };
-        (listener != self.speaker && listener != ObjectId::INVALID)
-            .then_some((self.speaker, listener))
+        look_pair(world, hero, self.npc, self.parties, self.speaker, tag)
     }
+}
+
+/// Resolve the line's listener from its explicit role/tag or the other dialogue participant.
+fn look_pair(
+    world: &World,
+    hero: ObjectId,
+    owner: ObjectId,
+    parties: [ObjectId; 2],
+    speaker: ObjectId,
+    tag: &str,
+) -> Option<(ObjectId, ObjectId)> {
+    let listener = if tag.eq_ignore_ascii_case(dragonage::conversation::PLAYER) {
+        hero
+    } else if tag.eq_ignore_ascii_case("OWNER") {
+        owner
+    } else if tag.is_empty() {
+        parties
+            .into_iter()
+            .find(|&id| id != speaker && id != ObjectId::INVALID)?
+    } else {
+        world.line_speaker(tag, ObjectId::INVALID)
+    };
+    (listener != speaker && speaker != ObjectId::INVALID && listener != ObjectId::INVALID)
+        .then_some((speaker, listener))
 }
 
 /// A `play reply` waiting for its menu. A reply queued while no conversation is open is meant for the next
@@ -229,20 +241,26 @@ impl Play {
         }
         // The hero's click orders end with the talk, as its commands do: a scripted attack chain or a click on a hostile
         // does not swing on through the replies (the player cannot click during a talk).
-        self.attacking = None;
-        self.attack_prefix = None;
-        // The two face each other
-        if npc != hero {
+        if parties.contains(&hero) {
+            self.attacking = None;
+            self.attack_prefix = None;
+        }
+        let partner = parties
+            .into_iter()
+            .find(|&id| id != npc && id != ObjectId::INVALID)
+            .unwrap_or(npc);
+        if npc != partner {
             let at = |w: &World, id| w.object(id).map(|o| o.position);
-            if let (Some(a), Some(b)) = (at(&self.world, hero), at(&self.world, npc)) {
+            if let (Some(a), Some(b)) = (at(&self.world, partner), at(&self.world, npc)) {
                 let toward = [b[0] - a[0], b[1] - a[1], 0.0];
-                self.world.face_direction(hero, toward);
+                self.world.face_direction(partner, toward);
                 self.world.face_direction(npc, toward.map(|c| -c));
             }
         }
         self.talk = Some(Talk {
             conv,
             npc,
+            partner,
             line,
             replies,
             held_expression: None,
@@ -256,8 +274,10 @@ impl Play {
             shot_camera: String::new(),
             authored: None,
             fixed_shot: None,
-            staged_hero: None,
+            held_cut: None,
+            staged_partner: None,
             stage_headtracks: Vec::new(),
+            stage_poses: HashMap::default(),
             later_shots: Vec::new(),
             line_clock: 0.0,
             cut_end: None,
@@ -279,7 +299,11 @@ impl Play {
         if listener.is_empty() || listener.eq_ignore_ascii_case(dragonage::conversation::PLAYER) {
             return;
         }
-        let listener = self.world.line_speaker(listener, npc);
+        let listener = if listener.eq_ignore_ascii_case("OWNER") {
+            npc
+        } else {
+            self.world.line_speaker(listener, ObjectId::INVALID)
+        };
         if listener == speaker || listener == self.hero {
             return;
         }
@@ -410,21 +434,15 @@ impl Play {
             } else {
                 self.world.line_speaker(&line.speaker, talk.npc)
             };
-            let listener = if line.is_reply {
-                talk.npc
-            } else if line.listener.is_empty()
-                || line
-                    .listener
-                    .eq_ignore_ascii_case(dragonage::conversation::PLAYER)
-            {
-                self.hero
-            } else {
-                self.world.line_speaker(&line.listener, talk.npc)
-            };
-            (speaker != listener
-                && speaker != ObjectId::INVALID
-                && listener != ObjectId::INVALID)
-                .then_some((speaker, listener))
+            let listener_tag = if line.is_reply { "OWNER" } else { &line.listener };
+            look_pair(
+                &self.world,
+                self.hero,
+                talk.npc,
+                [talk.partner, talk.npc],
+                speaker,
+                listener_tag,
+            )
         });
         let explicit: std::collections::HashSet<_> = self
             .talk
@@ -671,7 +689,12 @@ impl Play {
             return;
         };
         talk.line_clock += dt;
-        let cut_over = talk.cut_end.is_some_and(|end| talk.line_clock >= end);
+        let cut_end = talk.cut_end;
+        let cut_over = match cut_end {
+            Some(LineCutEnd::Embedded(end)) => talk.line_clock >= end,
+            Some(LineCutEnd::Playback) => self.world.game().cutscene.is_none(),
+            None => false,
+        };
         let due = due_shots(&mut talk.later_shots, talk.line_clock);
         for shot in due {
             println!(
@@ -685,15 +708,12 @@ impl Play {
                 return;
             };
             if !shot.camera.is_empty() {
-                talk.focus_pull.reset();
-                talk.focus_pull_allowed = false;
                 talk.camera = shot.camera;
                 talk.authored = authored.or(talk.authored.take());
             }
-            if shot.dof.is_some() {
-                talk.focus_pull.reset();
-                talk.dof = shot.dof;
-            }
+            talk.focus_pull.reset();
+            talk.focus_pull_allowed = false;
+            talk.dof = shot.dof;
         }
         // The cut's end (`0x7cd290`, the exe's cutscene branch of `0x68ddd0`, which stores the 1 s lock at `0x68e065`):
         // a lone empty reply is taken then. The cut's voice-over holds the end like it holds a cutscene's.
@@ -706,6 +726,11 @@ impl Play {
                     "[talk] (the line's cut is over, its one reply is empty: selected) at frame {}",
                     self.frame
                 );
+            } else if matches!(cut_end, Some(LineCutEnd::Playback)) {
+                // The GUI can reveal a caption it was holding until the owner's voice finished.
+                if let Some(dialogue) = self.dialogue.as_mut() {
+                    dialogue.screens.call_top("Conversation.OnNPCLineFinished", &[]);
+                }
             }
         }
     }
@@ -730,7 +755,10 @@ impl Play {
 
     /// Whether the conversation screen is drawn and takes the input: open, and no cutscene plays (see [`screen_shown`]).
     pub(super) fn dialogue_shown(&self) -> bool {
-        screen_shown(self.dialogue_open(), self.cutscene.is_some())
+        screen_shown(
+            self.dialogue_open(),
+            self.cutscene.is_some() || self.world.game().cutscene.is_some(),
+        )
     }
 
     /// Close the conversation screen, and the talk with it.
@@ -1038,6 +1066,13 @@ impl Play {
         if !ended || self.talk.is_none() || self.dialogue.is_none() {
             return;
         }
+        // Each statement in a named CUT has its own voice ending. The enclosing dialogue
+        // entry completes once the whole CUT finishes, including after a seek.
+        if self.talk.as_ref().is_some_and(|talk| {
+            matches!(talk.cut_end, Some(LineCutEnd::Playback))
+        }) {
+            return;
+        }
         // The exe's update (`0x68ddd0`) does not send OnNPCLineFinished for a line whose lone reply is empty: it
         // selects that reply (`0x68d020(0)`) and arms its 1 s timer (`this+0x258`: `Play::reply_lock`).
         if self.select_lone_empty_reply() {
@@ -1063,7 +1098,7 @@ impl Play {
     /// responses it sent. The talk ends when the screen closes itself.
     pub(super) fn dialogue_frame(&mut self, dt: f32) {
         // A cutscene pauses the talk: the screen is not run, and its requests and responses wait
-        if self.cutscene.is_some() {
+        if self.cutscene.is_some() || self.world.game().cutscene.is_some() {
             return;
         }
         let holds = self.voice_holds_talk();
@@ -1111,7 +1146,10 @@ impl Play {
     /// ends the talk.
     pub(super) fn say_current(&mut self) {
         if let Some(talk) = self.talk.as_mut() {
-            talk.held_expression = None;
+            if let Some(face) = talk.held_expression.take() {
+                self.world.stop_line_face(&face);
+            }
+            talk.held_cut = None;
         }
         if let Some(speaker) = self.talk.as_mut().and_then(|t| t.revert_speaker.take()) {
             self.reset_line_animation(speaker);
@@ -1124,9 +1162,26 @@ impl Play {
         };
         let node = &talk.conv.nodes[line];
         let line_talk = node.text.clone();
+        let has_authored_shot = node.shot.is_some();
         let line_dof = node.shot.as_ref().and_then(|shot| shot.dof);
         let later_shots = node.later_shots.clone();
-        let cut_end = (node.cut_seconds > 0.0 && !node.is_reply).then_some(node.cut_seconds);
+        let cut_name = node.cut_resref.rsplit_once('.')
+            .map_or(node.cut_resref.as_str(), |(stem, _)| stem);
+        let named_cut = self.world.game().cutscene.as_ref().filter(|playback| {
+            !node.is_reply && !playback.moves_actors && playback.name.eq_ignore_ascii_case(cut_name)
+        });
+        let cut_voices_line = named_cut.is_some_and(|playback| {
+            line_voice(&talk.conv, line).is_some_and(|(bank, str_ref)| {
+                playback.cutscene.voices_line(bank, str_ref)
+            })
+        });
+        let cut_end = if named_cut.is_some() {
+            Some(LineCutEnd::Playback)
+        } else if node.cut_seconds > 0.0 && !node.is_reply {
+            Some(LineCutEnd::Embedded(node.cut_seconds))
+        } else {
+            None
+        };
         let line_camera = node
             .shot
             .as_ref()
@@ -1142,7 +1197,7 @@ impl Play {
                 let stage = self.area.stages.iter().find(|stage| {
                     stage.active && stage.tag.eq_ignore_ascii_case(&placement.name)
                 })?;
-                Some((stage, &placement.actors))
+                Some((stage, placement))
             });
         let fixed_shot = placed_stage.and_then(|(stage, _)| {
             let camera = crate::cutscene_play::dialogue_stage_camera(
@@ -1165,19 +1220,19 @@ impl Play {
         });
         // A free-standing two-person stage fixes actor2 on the NPC and moves actor1 to its
         // authored mark. The camera is anchored there too, so the near shoulder stays in frame.
-        let mut staged_hero = None;
-        if placed_stage.is_none() {
+        let mut staged_partner = None;
+        if placed_stage.is_none() && talk.partner != talk.npc {
             if let Some(authored) = line_authored
                 .as_ref()
                 .filter(|a| a.stage_owner == Some(true))
             {
-                let hero = self.world.object(self.hero).map(|o| Vec3::from(o.position));
+                let partner = self.world.object(talk.partner).map(|o| Vec3::from(o.position));
                 let npc = self.world.object(talk.npc).map(|o| Vec3::from(o.position));
-                if let Some((hero, mut position)) = hero.zip(npc).and_then(|(hero, npc)| {
-                    conversation_camera::staged_actor1(authored, hero, npc).map(|p| (hero, p))
+                if let Some((partner, mut position)) = partner.zip(npc).and_then(|(partner, npc)| {
+                    conversation_camera::staged_actor1(authored, partner, npc).map(|p| (partner, p))
                 }) {
                     let clear = self.world.area_collision().is_none_or(|collision| {
-                        let start = hero + Vec3::Z;
+                        let start = partner + Vec3::Z;
                         let delta = position + Vec3::Z - start;
                         !collision
                             .ray_cast(start.to_array(), delta.to_array())
@@ -1191,26 +1246,34 @@ impl Play {
                         {
                             position.z = floor;
                         }
-                        if let Some(object) = self.world.object_mut(self.hero) {
+                        if let Some(object) = self.world.object_mut(talk.partner) {
                             object.position = position.to_array();
-                            staged_hero = Some((hero, position));
+                            staged_partner = Some((partner, position));
                         }
                     }
                 }
             }
         }
         let mut stage_headtracks = Vec::new();
-        if let Some((stage, actors)) = placed_stage {
+        let mut stage_poses = HashMap::default();
+        if let Some((stage, placement)) = placed_stage {
             let tracked = self.tracked_objects();
-            stage_headtracks =
-                crate::cutscene_play::dialogue_headtracks(&self.world, actors, &tracked, talk.npc);
+            let owner = talk.npc;
+            stage_headtracks = crate::cutscene_play::dialogue_headtracks(
+                &self.world, &placement.actors, &tracked, owner,
+            );
+            stage_poses.extend(crate::cutscene_play::dialogue_base_poses(
+                &self.world, &placement.actors, &tracked, owner,
+            ).into_iter().filter_map(|(object, state, speed)| {
+                self.anim.in_tree(&placement.blendtree, &state).map(|found| (object, (found.clip, speed)))
+            }));
             crate::cutscene_play::place_dialogue_actors(
                 &mut self.world,
                 &self.rm,
                 stage,
-                actors,
+                &placement.actors,
                 &tracked,
-                talk.npc,
+                owner,
             );
         }
         // An NPC line is spoken by the object its speaker tag names (a companion's line in a camp conversation), else by the
@@ -1250,14 +1313,19 @@ impl Play {
         };
         self.start_line_animation(speaker_npc, gesture);
         let npc = self.talk.as_ref().map_or(speaker_npc, |t| t.npc);
-        self.face_line_listener(speaker_npc, &listener, npc);
+        if no_cut {
+            self.face_line_listener(speaker_npc, &listener, npc);
+        }
         if let Some(talk) = self.talk.as_mut() {
             talk.revert_speaker = revert;
             talk.fixed_shot = fixed_shot;
             talk.stage_headtracks = stage_headtracks;
-            if let Some((before, staged)) = staged_hero {
-                let original = talk.staged_hero.map_or(before, |(original, _)| original);
-                talk.staged_hero = Some((original, staged));
+            if !is_reply {
+                talk.stage_poses = stage_poses;
+            }
+            if let Some((before, staged)) = staged_partner {
+                let original = talk.staged_partner.map_or(before, |(original, _)| original);
+                talk.staged_partner = Some((original, staged));
             }
         }
         let text = self.line_text(&line_talk);
@@ -1287,10 +1355,11 @@ impl Play {
             talk.camera = auto_camera(line_index, is_reply).to_string();
             talk.focus_pull_allowed = true;
         }
-        if let (Some(talk), Some(dof)) = (self.talk.as_mut(), line_dof) {
-            println!("[talk] line cut shot: depth of field {dof:?}");
-            talk.dof = Some(dof);
+        if let Some(talk) = self.talk.as_mut().filter(|_| has_authored_shot) {
+            println!("[talk] line cut shot: depth of field {line_dof:?}");
+            talk.dof = line_dof;
             talk.focus_pull.reset();
+            talk.focus_pull_allowed = false;
         }
         // The line's cut may cut to another camera while it plays
         if let Some(talk) = self.talk.as_mut() {
@@ -1300,8 +1369,12 @@ impl Play {
         }
         let mut started_face = false;
         if let Some(talk) = self.talk.as_ref() {
-            self.world.queue_line_voice(speaker_npc, &talk.conv, line);
-            started_face = self.world.start_line_face(speaker_npc, &talk.conv, line);
+            // A named cut can schedule the dialogue's own line later, alongside other statements.
+            // Let its track start both the sample and the face at the authored time.
+            if !cut_voices_line {
+                self.world.queue_line_voice(speaker_npc, &talk.conv, line);
+                started_face = self.world.start_line_face(speaker_npc, &talk.conv, line);
+            }
         }
         let face = if started_face {
             self.world.speaking_line(speaker_npc).cloned()
@@ -1394,13 +1467,16 @@ impl Play {
         let Some(talk) = self.talk.take() else {
             return;
         };
+        if let Some(face) = &talk.held_expression {
+            self.world.stop_line_face(face);
+        }
         if let Some(speaker) = talk.revert_speaker {
             self.reset_line_animation(speaker);
         }
-        if let Some((original, staged)) = talk.staged_hero {
-            if let Some(hero) = self.world.object_mut(self.hero) {
-                if Vec3::from(hero.position).distance(staged) < 0.05 {
-                    hero.position = original.to_array();
+        if let Some((original, staged)) = talk.staged_partner {
+            if let Some(partner) = self.world.object_mut(talk.partner) {
+                if Vec3::from(partner.position).distance(staged) < 0.05 {
+                    partner.position = original.to_array();
                 }
             }
         }
@@ -1480,11 +1556,12 @@ impl Play {
         }
     }
 
-    /// The depth of field of the talk's camera this frame: the line cut's (see [`Talk::dof`]) over the shot the
-    /// camera has now. The table's default (`DEFAULT_TALK_DOF`, GUESSED) when its lines ask for none. None when no talk runs or its camera is not on the shot yet.
+    /// The active talk camera's depth of field. Only automatically framed shots use the default.
     pub(super) fn talk_dof(&self, size: (u32, u32)) -> Option<viewer::dof::DofParams> {
         let talk = self.talk.as_ref()?;
-        let authored = talk.dof.unwrap_or(conversation_camera::DEFAULT_TALK_DOF);
+        let authored = talk.dof.or_else(|| {
+            talk.focus_pull_allowed.then_some(conversation_camera::DEFAULT_TALK_DOF)
+        })?;
         let mut dof = conversation_camera::dof(self.view?, authored, size);
         if focus_pull_enabled() && talk.dof.is_none() && talk.focus_pull_allowed {
             if let Some(focus) = talk.focus_pull.current() {
@@ -1496,12 +1573,12 @@ impl Play {
 
     /// The shot of the talk, chosen when the talk starts and again only when a speaker has moved
     /// ([`conversation_camera::MOVED`]), so the camera does not jitter between lines. None when no
-    /// creature is talking to the hero.
+    /// creature owns the conversation.
     pub(super) fn talk_shot(&mut self) -> Option<Shot> {
-        let npc = self.talk.as_ref()?.npc;
-        let lead = self.lead();
+        let talk = self.talk.as_ref()?;
+        let (partner, npc) = (talk.partner, talk.npc);
         let feet = [
-            self.world.object(lead)?.position,
+            self.world.object(partner)?.position,
             self.world
                 .object(npc)
                 .filter(|o| o.object_type == object_type::CREATURE)?

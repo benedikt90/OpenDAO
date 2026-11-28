@@ -105,7 +105,7 @@ impl Subtitles {
 
     /// Draw the movie over the frame.
     pub fn draw(
-        &self,
+        &mut self,
         gui: &mut GuiRenderer,
         gpu: &Gpu,
         target: &wgpu::TextureView,
@@ -113,6 +113,8 @@ impl Subtitles {
         images: &mut dyn ImageSource,
     ) {
         if self.open {
+            self.screens.set_viewport(size);
+            self.screens.fit_cutscene_bars(size);
             self.screens.draw(gui, gpu, target, size, images, None);
         }
     }

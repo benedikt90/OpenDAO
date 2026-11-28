@@ -264,6 +264,7 @@ fn foreground_listener_eye_contact_uses_retail_eye_bones() {
     play.talk = Some(super::super::Talk {
         conv,
         npc,
+        partner: hero,
         line: Some(line),
         replies: Vec::new(),
         held_expression: None,
@@ -275,8 +276,10 @@ fn foreground_listener_eye_contact_uses_retail_eye_bones() {
         shot_camera: String::new(),
         authored: None,
         fixed_shot: None,
-        staged_hero: None,
+        held_cut: None,
+        staged_partner: None,
         stage_headtracks: Vec::new(),
+        stage_poses: Default::default(),
         later_shots: Vec::new(),
         line_clock: 0.0,
         cut_end: None,
@@ -478,7 +481,7 @@ fn a_lines_listener_turns_to_the_speaker() {
 
 #[test]
 #[ignore = "needs DAO_PATH, Origins assets and a graphics adapter"]
-fn ending_dialogue_restores_a_temporarily_staged_hero_without_undoing_later_moves() {
+fn ending_dialogue_restores_the_staged_npc_without_undoing_later_moves() {
     let (mut play, _) = crate::frontend::tests::area_for_test("arl100ar_redcliffe_village");
     let npc = play
         .tracked
@@ -491,12 +494,43 @@ fn ending_dialogue_restores_a_temporarily_staged_hero_without_undoing_later_move
         .unwrap()
         .object;
     let hero = play.hero;
+    let partner = play
+        .tracked
+        .iter()
+        .map(|actor| actor.object)
+        .find(|&id| {
+            id != hero
+                && id != npc
+                && play
+                    .world
+                    .object(id)
+                    .is_some_and(|o| o.object_type == super::object_type::CREATURE)
+        })
+        .expect("a second NPC");
+    let hero_before = play.world.object(hero).unwrap().position;
+    let orientation = play.world.object(hero).unwrap().orientation;
+    // Exercise a free-standing stage. The merchant also has a placed stage that explicitly casts PLAYER.
+    play.area.stages.clear();
+    play.start_talk(npc, "arl100cr_despmerch", [npc, partner], false);
+    assert_eq!(play.talk.as_ref().unwrap().partner, partner);
+    assert_eq!(play.world.object(hero).unwrap().position, hero_before);
+    assert_eq!(play.world.object(hero).unwrap().orientation, orientation);
+    assert_eq!(
+        super::look_pair(&play.world, hero, npc, [npc, partner], npc, ""),
+        Some((npc, partner))
+    );
+    play.talk_shot().expect("a shot for the two NPCs");
+    let subject = play.talk.as_ref().unwrap().shot.as_ref().unwrap().heads[0];
+    let foot = glam::Vec3::from(play.world.object(partner).unwrap().position);
+    assert_eq!(subject.truncate(), foot.truncate());
+    play.end_talk();
     let conv = play.world.conversation("arl100cr_gravedigger").unwrap();
     let original = glam::Vec3::new(1.0, 2.0, 3.0);
     let staged = glam::Vec3::new(1.5, 2.0, 3.0);
     let make = || super::super::Talk {
         conv: conv.clone(),
         npc,
+        partner,
         line: Some(0),
         replies: Vec::new(),
         held_expression: None,
@@ -510,22 +544,29 @@ fn ending_dialogue_restores_a_temporarily_staged_hero_without_undoing_later_move
         shot_camera: String::new(),
         authored: None,
         fixed_shot: None,
-        staged_hero: Some((original, staged)),
+        held_cut: None,
+        staged_partner: Some((original, staged)),
         stage_headtracks: Vec::new(),
+        stage_poses: Default::default(),
         later_shots: Vec::new(),
         line_clock: 0.0,
         cut_end: None,
     };
-    play.world.object_mut(hero).unwrap().position = staged.to_array();
+    play.world.object_mut(partner).unwrap().position = staged.to_array();
     play.talk = Some(make());
     play.end_talk();
+    assert_eq!(play.world.object(hero).unwrap().position, hero_before);
     assert_eq!(
-        play.world.object(hero).unwrap().position,
+        play.world.object(partner).unwrap().position,
         original.to_array()
     );
     let moved = glam::Vec3::new(7.0, 8.0, 3.0);
-    play.world.object_mut(hero).unwrap().position = moved.to_array();
+    play.world.object_mut(partner).unwrap().position = moved.to_array();
     play.talk = Some(make());
     play.end_talk();
-    assert_eq!(play.world.object(hero).unwrap().position, moved.to_array());
+    assert_eq!(play.world.object(hero).unwrap().position, hero_before);
+    assert_eq!(
+        play.world.object(partner).unwrap().position,
+        moved.to_array()
+    );
 }

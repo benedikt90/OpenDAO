@@ -11,6 +11,7 @@ use aurora::gda::{Row, Table};
 use dragonage::chargen;
 use dragonage::world::World;
 use flash::avm::HostValue;
+use nwscript::ObjectId;
 
 /// One list of the chains: its name in the movie (`SkillChains`, `TalentChains`, `SpellChains`), the ability
 /// ids in order, and the values that publish them (the list's entries and their fields).
@@ -76,14 +77,15 @@ fn ordered_chain_rows(abilities: &Table, ids: Vec<i32>) -> Vec<(i32, Row<'_>)> {
 
 /// The chains of a creature (read by the movie under `prefix`: `CharGenCreature` or `GUI.SelectedChar`) of class `class` that has the abilities `owned`
 /// (`humanoid`: its appearance fights with `combat_humanoid`, which the weapon-style talent trees need). `talk` gives the text of a
-/// string reference (the ability's name, read as a string by the tooltip). Empty when the install has no
-/// ability table.
+/// string reference (the ability's name, read as a string by the tooltip). A `learner` is the creature
+/// spending points in character creation or level-up. Empty when the install has no ability table.
 pub fn ability_chains(
     world: &mut World,
     prefix: &str,
     class: i32,
     owned: &[i32],
     humanoid: bool,
+    learner: Option<ObjectId>,
     talk: impl Fn(u32) -> Option<String>,
 ) -> Vec<ChainList> {
     let Some(abilities) = world.twoda("abi_base") else {
@@ -107,6 +109,7 @@ pub fn ability_chains(
         chargen::spell_chain_members(&abilities, gui)
     });
     let skills = chargen::chain_members(&abilities, chargen::ABILITY_SKILL, chargen::GUI_SKILL);
+    let learning = learner.map(|id| (id, world.ability_learning_level(id)));
     [
         ("SkillChains", skills),
         ("TalentChains", talents),
@@ -169,14 +172,18 @@ pub fn ability_chains(
                 values.push((format!("{base}.{field}"), HostValue::Number(value)));
             }
             // What the engine's GetAbilityAttributes answers for the token: the use type, icon, GUI type,
-            // prerequisite ability and the display state (1 have, 2 available, 3 locked behind its prerequisite)
+            // prerequisite ability and the display state (1 have, 2 available, 3 locked by prerequisites)
             let prereq = row.int("PrereqAbility");
             let state = if owned.contains(&id) {
                 1.0
-            } else if prereq <= 0 || owned.contains(&prereq) {
-                2.0
             } else {
-                3.0
+                let available = match learning {
+                    Some((learner, level)) => {
+                        world.ability_row_prerequisites_met(learner, row, owned, level)
+                    }
+                    None => prereq <= 0 || owned.contains(&prereq),
+                };
+                if available { 2.0 } else { 3.0 }
             };
             for (field, value) in [
                 ("UseType", f64::from(row.int("UseType"))),

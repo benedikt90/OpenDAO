@@ -165,6 +165,9 @@ pub struct TextContent {
     pub size: f32,
     /// Text color, RGBA.
     pub color: [u8; 4],
+    /// Scaleform shadow copies in text-field pixels, and their RGBA colour.
+    pub shadow_offsets: Rc<[[f32; 2]]>,
+    pub shadow_color: [u8; 4],
     /// The colour of each character of `text` that an HTML `<font color>` tag sets (None: the field's `color`); empty
     /// when none does.
     pub colours: Vec<Option<[u8; 4]>>,
@@ -226,10 +229,9 @@ pub struct DrawItem {
     /// The depth of the object in its parent, as `getDepth` reports it: a timeline's SWF depth
     /// minus 16384, or the depth a script gave a clip it made.
     pub depth: i32,
-    /// The shapes of the mask that `setMask` put on the item's clip, with their own transforms
-    /// (in the same units as `transform`). A renderer draws them as a stencil, and draws the item
-    /// only where they are. None when no mask applies.
-    pub mask: Option<Rc<[DrawItem]>>,
+    /// The applicable timeline and `setMask` masks, outermost first. Each mask is a union of
+    /// its shapes in stage coordinates. The item draws only in the intersection of the masks.
+    pub masks: Vec<Rc<[DrawItem]>>,
     /// Set for a shape inside a scaled sprite that has a scaling grid: `transform` is then the sprite's
     /// translation only and [`Player::tessellate`] returns the warped mesh (see [`Grid9`]).
     pub grid: Option<Grid9>,
@@ -1659,6 +1661,9 @@ struct TextState {
     font: Option<u16>,
     size: f32,
     color: [u8; 4],
+    shadow_style: Option<Rc<str>>,
+    shadow_offsets: Rc<[[f32; 2]]>,
+    shadow_color: u32,
     /// Local bounds, in twips.
     bounds: Bounds,
     /// Paragraph alignment, as [`TextContent::align`].
@@ -1693,6 +1698,9 @@ impl TextState {
             font: e.font_id,
             size: e.font_height.map_or(12.0, |h| f32::from(h) / TWIPS as f32),
             color: e.text_color.unwrap_or([0, 0, 0, 255]),
+            shadow_style: None,
+            shadow_offsets: Rc::from([]),
+            shadow_color: 0,
             bounds: [
                 f64::from(b.x),
                 f64::from(b.y),
@@ -1712,6 +1720,22 @@ impl TextState {
             input: !e.read_only,
         }
     }
+}
+
+// Scaleform's shadowStyle uses s{x,y}{x,y}… for a sequence of offsets.
+fn shadow_offsets(style: &str) -> Rc<[[f32; 2]]> {
+    let Some(offsets) = style.trim().strip_prefix('s') else {
+        return Rc::from([]);
+    };
+    offsets
+        .split('}')
+        .filter_map(|offset| {
+            let (x, y) = offset.trim().strip_prefix('{')?.split_once(',')?;
+            let x = x.trim().parse::<f32>().ok()?;
+            let y = y.trim().parse::<f32>().ok()?;
+            (x.is_finite() && y.is_finite()).then_some([x, y])
+        })
+        .collect()
 }
 
 /// Escape the characters that HTML markup uses.
@@ -2638,6 +2662,12 @@ impl Stage {
 
     /// Advance a clip by one frame, then the clips in it, then send onEnterFrame.
     fn advance(&mut self, clip: ClipId) {
+        // Children placed by this frame must run their first-frame actions before they can
+        // advance. Snapshot the existing children before entering the parent's next frame.
+        let children: Vec<ClipId> = match self.node(clip) {
+            Some(node) => node.children.values().copied().collect(),
+            None => Vec::new(),
+        };
         if let Some((playing, current)) = self.timeline(clip).map(|t| (t.playing, t.current)) {
             let total = self.frame_count(clip);
             if playing && total > 1 {
@@ -2646,10 +2676,6 @@ impl Stage {
             }
         }
 
-        let children: Vec<ClipId> = match self.node(clip) {
-            Some(node) => node.children.values().copied().collect(),
-            None => Vec::new(),
-        };
         for child in children {
             if self.node(child).is_some_and(Node::is_clip) {
                 self.advance(child);
@@ -2751,6 +2777,9 @@ impl Stage {
                 font: None,
                 size: 12.0,
                 color: [0, 0, 0, 255],
+                shadow_style: None,
+                shadow_offsets: Rc::from([]),
+                shadow_color: 0,
                 bounds: [0.0, 0.0, width * TWIPS, height * TWIPS],
                 align: 0,
                 word_wrap: false,
@@ -3183,6 +3212,17 @@ impl Stage {
                 Kind::Text(state) => HostValue::Number(state.text.chars().count() as f64),
                 _ => HostValue::Undefined,
             },
+            ClipProperty::ShadowStyle => match &node.kind {
+                Kind::Text(state) => state
+                    .shadow_style
+                    .clone()
+                    .map_or(HostValue::Null, HostValue::String),
+                _ => HostValue::Undefined,
+            },
+            ClipProperty::ShadowColor => match &node.kind {
+                Kind::Text(state) => HostValue::Number(f64::from(state.shadow_color)),
+                _ => HostValue::Undefined,
+            },
             ClipProperty::TextColor => match &node.kind {
                 Kind::Text(state) => {
                     let [r, g, b, _] = state.color;
@@ -3243,6 +3283,31 @@ impl Stage {
                     if let Kind::Text(state) = &mut node.kind {
                         state.scroll = n.max(1.0) as u32;
                     }
+                }
+            }
+            ClipProperty::ShadowStyle => {
+                if let Some(Node {
+                    kind: Kind::Text(state),
+                    ..
+                }) = self.node_mut(id)
+                {
+                    state.shadow_style = match value {
+                        HostValue::String(style) => Some(Rc::clone(style)),
+                        _ => None,
+                    };
+                    state.shadow_offsets = state
+                        .shadow_style
+                        .as_deref()
+                        .map_or_else(|| Rc::from([]), shadow_offsets);
+                }
+            }
+            ClipProperty::ShadowColor => {
+                if let Some(Node {
+                    kind: Kind::Text(state),
+                    ..
+                }) = self.node_mut(id)
+                {
+                    state.shadow_color = number(value).unwrap_or_default() as u32 & 0xff_ffff;
                 }
             }
             ClipProperty::TextColor => {
@@ -3514,8 +3579,8 @@ impl Stage {
     /// Clips in `skip` (the masks of other clips) are left out.
     ///
     /// A child with a clip depth is a mask: its shapes are not drawn, and they mask the siblings
-    /// above it, up to its clip depth (the same depth space as its parent's children). A child
-    /// with a `setMask` mask takes that mask, and so do the clips under it.
+    /// above it, up to its clip depth (the same depth space as its parent's children). Each
+    /// child also inherits the masks of its ancestors, including masks set by `setMask`.
     fn draw(
         &self,
         parent: ClipId,
@@ -3535,14 +3600,14 @@ impl Stage {
                 color: inherit.color,
                 blend: inherit.blend,
                 depth: node.depth,
-                mask: inherit.mask.clone(),
+                masks: inherit.masks.clone(),
                 grid: None,
                 content: Content::Image(image.clone()),
             });
             return;
         }
-        // The static mask in effect: the depth it clips at, and its shapes
-        let mut active: Option<(i32, Rc<[DrawItem]>)> = None;
+        // Timeline masks can overlap at the same depth as well as in nested clips.
+        let mut active: Vec<(i32, Rc<[DrawItem]>)> = Vec::new();
         for &child_id in node.children.values() {
             if skip.contains(&child_id) {
                 continue;
@@ -3553,12 +3618,7 @@ impl Stage {
             if !child.visible {
                 continue;
             }
-            if active
-                .as_ref()
-                .is_some_and(|(until, _)| child.depth > *until)
-            {
-                active = None;
-            }
+            active.retain(|(until, _)| child.depth <= *until);
 
             let child_world = world.compose(child.matrix);
             if child.clip_depth != 0 {
@@ -3575,7 +3635,7 @@ impl Stage {
                     skip,
                     &mut shapes,
                 );
-                active = Some((timeline_depth(child.clip_depth), shapes.into()));
+                active.push((timeline_depth(child.clip_depth), shapes.into()));
                 continue;
             }
 
@@ -3590,11 +3650,14 @@ impl Stage {
             if let Some(grid) = child_inherit.grid.as_mut() {
                 grid.local = grid.local.compose(child.matrix);
             }
-            if let Some(mask) = child.mask {
-                child_inherit.mask = self.mask_items(mask, skip, inherit.nesting + 1);
-            }
-            if let Some((_, shapes)) = &active {
-                child_inherit.mask = Some(Rc::clone(shapes));
+            child_inherit
+                .masks
+                .extend(active.iter().map(|(_, shapes)| Rc::clone(shapes)));
+            if let Some(shapes) = child
+                .mask
+                .and_then(|mask| self.mask_items(mask, skip, inherit.nesting + 1))
+            {
+                child_inherit.masks.push(shapes);
             }
             self.draw_node(child_id, child, child_world, &child_inherit, skip, out);
         }
@@ -3670,7 +3733,7 @@ impl Stage {
             color: inherit.color,
             blend: inherit.blend,
             depth: node.depth,
-            mask: inherit.mask.clone(),
+            masks: inherit.masks.clone(),
             grid: None,
             content,
         };
@@ -3710,6 +3773,13 @@ impl Stage {
                         }),
                     size: state.size,
                     color: state.color,
+                    shadow_offsets: Rc::clone(&state.shadow_offsets),
+                    shadow_color: [
+                        (state.shadow_color >> 16) as u8,
+                        (state.shadow_color >> 8) as u8,
+                        state.shadow_color as u8,
+                        state.color[3],
+                    ],
                     colours: state.colours.clone(),
                     images: state
                         .html
@@ -3737,8 +3807,8 @@ struct Inherit {
     /// The colour transform and blend mode of the clips above, including their own.
     color: ColorTransform,
     blend: u8,
-    /// The items of the mask that applies (see [`DrawItem::mask`]).
-    mask: Option<Rc<[DrawItem]>>,
+    /// All masks in effect (see [`DrawItem::masks`]).
+    masks: Vec<Rc<[DrawItem]>>,
     /// How many masks are being built around this one (guards against cycles).
     nesting: u32,
     /// The nine-slice sprite being drawn, if any.

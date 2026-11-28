@@ -144,6 +144,16 @@ pub struct FaceBone {
     pub poses: Vec<NodePose>,
 }
 
+impl FaceBone {
+    /// FaceFX namespaces model bones with either `default_` or `Default_`.
+    pub fn model_name(&self) -> &str {
+        self.name
+            .split_once('_')
+            .filter(|(namespace, _)| namespace.eq_ignore_ascii_case("default"))
+            .map_or(&self.name, |(_, name)| name)
+    }
+}
+
 /// One link into a node: `source` drives the node through function `func`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Link {
@@ -764,10 +774,14 @@ pub fn line_resrefs(str_ref: u32) -> [String; 2] {
     ["_m", "_f"].map(|suffix| format!("{str_ref}{suffix}"))
 }
 
-/// The resref of the `.fxa` for an `.fxe`'s actor name: the name in lower case (the install spells
-/// a few in other cases, `Golem`, `humanFemale`; 17 files name `humamale`, which is no `.fxa`).
+/// Canonical `.fxa` resref. Some shipped line sets spell the human male rig `humamale`,
+/// including the Redcliffe ending's face track. They still use the human male graph's curves.
 pub fn actor_resref(group: &str) -> String {
-    group.to_ascii_lowercase()
+    if group.eq_ignore_ascii_case("humamale") {
+        "humanmale".to_owned()
+    } else {
+        group.to_ascii_lowercase()
+    }
 }
 
 /// A line being spoken: its animation and when it started, in world time.
@@ -822,26 +836,28 @@ impl crate::world::World {
         conv: &crate::conversation::Conversation,
         line: usize,
     ) -> bool {
-        let Some(node) = conv.nodes.get(line) else {
+        let Some((_, str_ref)) = crate::script::funcs_sound::line_voice(conv, line) else {
             return false;
         };
-        if node
-            .speaker
-            .eq_ignore_ascii_case(crate::conversation::PLAYER)
-            || node.text.strref == u32::MAX
-        {
-            return false;
-        }
-        self.start_face(source, node.text.strref)
+        self.start_face(source, str_ref)
     }
 
     /// Start the facial animation of voice line `str_ref` for `source`.
     pub fn start_face(&mut self, source: nwscript::ObjectId, str_ref: u32) -> bool {
+        // The dialogue and a statement in its cutscene can both start the same line. The voice
+        // ignores the duplicate. Keep its original facial clock and follow the same decision.
+        if self
+            .speaking_line(source)
+            .is_some_and(|line| line.str_ref == str_ref)
+        {
+            return true;
+        }
+        // Replacing a line also stops the previous pose when the new line has no FaceFX.
+        self.speaking.lines.retain(|line| line.object != source);
         let Some(set) = self.line_face_set(str_ref) else {
             return false;
         };
         let started = self.now();
-        self.speaking.lines.retain(|l| l.object != source);
         self.speaking.lines.push(SpeakingLine {
             object: source,
             str_ref,
@@ -854,13 +870,27 @@ impl crate::world::World {
     /// The facial animation set (`.fxe`) of voice line `str_ref`, if the install has one for it.
     pub fn line_face_set(&self, str_ref: u32) -> Option<AnimSet> {
         let ty = aurora::filetype::from_extension("fxe")?;
-        let data = line_resrefs(str_ref)
-            .into_iter()
-            .find_map(|name| self.resources.get(&name, ty).ok())?;
-        match parse(&data).ok()? {
-            FaceFx::Anims(set) => Some(set),
-            FaceFx::Actor(_) => None,
+        let mut names = line_resrefs(str_ref);
+        // Dialogue audio looks up the variant for the player, even when the speaker is an NPC.
+        let female = self.hero().and_then(|id| self.creature_gender(id))
+            == Some(crate::chargen::GENDER_FEMALE as i32);
+        if female {
+            names.swap(0, 1);
         }
+        names.into_iter().find_map(|name| {
+            let data = self.resources.get(&name, ty).ok()?;
+            match parse(&data).ok()? {
+                FaceFx::Anims(set) => Some(set),
+                FaceFx::Actor(_) => None,
+            }
+        })
+    }
+
+    /// Stop this face when its conversation moves on, even if its curves are still playing.
+    pub fn stop_line_face(&mut self, line: &SpeakingLine) {
+        self.speaking.lines.retain(|playing| {
+            playing.object != line.object || !std::sync::Arc::ptr_eq(&playing.anims, &line.anims)
+        });
     }
 
     /// The line `object` is speaking now, if its animation is not over. Finished lines are dropped.
@@ -1108,6 +1138,50 @@ mod tests {
         assert!(!line.finished(std::time::Duration::from_secs(12)));
         assert!(line.finished(std::time::Duration::from_secs(13)));
         assert_eq!(line.time_at(std::time::Duration::from_secs(9)), 0.0);
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn dalish_face_track_matches_the_installed_english_voice_assets() {
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").expect("DAO_PATH"));
+        let speech = dir.join("modules/single player/audio/vo/en-us");
+        let archive = aurora::erf::Archive::open_path(
+            &speech.join("facialanimations/modulefacialanimations.erf"),
+        )
+        .unwrap();
+        let entry = archive
+            .resources()
+            .iter()
+            .find(|entry| entry.name == "53190_m")
+            .unwrap();
+        let expected = archive.read(entry.index).unwrap();
+        let rm = std::sync::Arc::new(aurora::dao::index_dao(&dir).unwrap());
+        let fxe = aurora::filetype::from_extension("fxe").unwrap();
+        let fsb = aurora::filetype::from_extension("fsb").unwrap();
+        assert_eq!(rm.get("53190_m", fxe).unwrap(), expected);
+        assert!(!rm.has("53190_f", fxe));
+        assert_eq!(
+            rm.get("bed100cr_duncan", fsb).unwrap(),
+            std::fs::read(speech.join("vo/bed100cr_duncan.fsb")).unwrap(),
+        );
+
+        let mut world = crate::world::World::new(rm);
+        let player = world.create_fake_pc();
+        world.enter_module(player);
+        world.hero_look.gender = Some(crate::chargen::GENDER_FEMALE);
+        let set = world.line_face_set(53190).unwrap();
+        assert_eq!(FaceFx::Anims(set), parse(&expected).unwrap());
+
+        assert!(world.start_face(player, 53190));
+        let initial = world.speaking_line(player).unwrap().clone();
+        world.advance_time(0.5);
+        assert!(world.start_face(player, 53190));
+        assert_eq!(
+            world.speaking_line(player).unwrap().started,
+            initial.started
+        );
+        world.stop_line_face(&initial);
+        assert!(world.speaking_line(player).is_none());
     }
 
     /// The conversation lines of the install: the share that have a facial animation named after

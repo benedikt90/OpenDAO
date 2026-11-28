@@ -16,9 +16,11 @@ use aurora::gda::Table;
 use aurora::gff3::Gff3;
 use aurora::resman::ResMan;
 use dragonage::area::Area;
-use dragonage::creature::Creature;
+use dragonage::creature::{Creature, EquippedItem};
 use dragonage::placeable::Placeable;
+use dragonage::rules::items::slot::{MAIN_HAND, RANGED_AMMO};
 use dragonage::script::funcs_m2da::{sheet_in, TwoDaRegistry};
+use dragonage::world::World;
 use glam::{Mat4, Vec3};
 use render::anim_dragonage::AnimData;
 use viewer::assets::{self, BuiltScene, SceneBuilder};
@@ -183,6 +185,14 @@ pub struct AreaScene {
     pub instances: Vec<Instance>,
     /// The draws of the models of each room, by its `EnvRoomID` (the rooms the fog of war fades).
     pub room_draws: Vec<(i32, Vec<usize>)>,
+    /// Cutscene actor index and the draws of its static model in model space.
+    pub cutscene_props: Vec<CutsceneProp>,
+}
+
+pub(crate) struct CutsceneProp {
+    pub actor: usize,
+    pub draws: Vec<(usize, Mat4)>,
+    pub bowstring: Option<crate::bowstring::Bowstring>,
 }
 
 /// The blueprint of the player's hero, which the game starts with (`default_player.utc`).
@@ -233,16 +243,29 @@ pub fn build_instances(
     hero: Option<&Creature>,
     followers: &[Creature],
 ) -> Result<AreaScene> {
-    build_instances_as(rm, area, hero, followers, &Appearances::default())
+    build_instances_as(rm, area, hero, followers, &Appearances::default(), None)
 }
 
-/// [`build_instances`] with the appearances scripts gave the creatures.
+/// [`build_instances`] with the appearances and generated ammunition of a running area.
 pub fn build_instances_as(
     rm: &ResMan,
     area: &Area,
     hero: Option<&Creature>,
     followers: &[Creature],
     appearances: &Appearances,
+    world: Option<&World>,
+) -> Result<AreaScene> {
+    build_instances_with_props(rm, area, hero, followers, appearances, world, [])
+}
+
+pub(crate) fn build_instances_with_props<'a>(
+    rm: &ResMan,
+    area: &Area,
+    hero: Option<&Creature>,
+    followers: &[Creature],
+    appearances: &Appearances,
+    world: Option<&World>,
+    props: impl IntoIterator<Item = (usize, &'a str)>,
 ) -> Result<AreaScene> {
     let mut builder = SceneBuilder::new(rm);
     builder.environment(&area.environment);
@@ -319,11 +342,15 @@ pub fn build_instances_as(
 
     let mut tinted = Tinted::default();
     let mut weapons = Vec::new();
+    let default_ammunition = world.map(default_ammunition_by_creature).unwrap_or_default();
     for (index, creature) in area.creatures.iter().enumerate() {
-        let creature = with_appearance(
+        let mut creature = with_appearance(
             resolved_creature(rm, creature),
             appearances.creatures.get(&index).copied(),
         );
+        if let Some((weapon, ammunition)) = default_ammunition.get(&index) {
+            apply_default_ammunition(&mut creature, weapon, ammunition);
+        }
         if let Some(added) = add_creature(
             &mut builder,
             &mut sheets,
@@ -379,6 +406,9 @@ pub fn build_instances_as(
     // it to a slab and moves it under the pointer). It is the instance after the waypoints, with no object.
     builder.marker(Vec3::ZERO, 1.0);
 
+    let props: Vec<_> = props.into_iter().map(|(actor, model)| {
+        (actor, model, builder.model(model, Mat4::IDENTITY, None))
+    }).collect();
     let mut built = builder.build()?;
     built.scene.colour_curve = viewer::assets::area_colour_curve(rm, &area.resref);
     built.warnings.splice(0..0, warnings);
@@ -397,6 +427,12 @@ pub fn build_instances_as(
         creature_model::apply_armour_tint(&mut built.scene, draws, tint, &mut cache, rm);
     }
     creature_model::tint_weapons(&mut built.scene, &built.placed, &weapons, &mut cache, rm);
+    let bowstrings: HashMap<_, _> = weapons.iter().filter_map(|weapon| {
+        let draws = built.placed[weapon.handle].draws.clone();
+        let bind = weapon.placement * weapon.point.bind;
+        let string = crate::bowstring::Bowstring::add(&mut built.scene, &weapon.model, draws, bind)?;
+        Some((weapon.handle, string))
+    }).collect();
     creature_model::pin_weapons(&mut built.scene, &built.placed, &weapons);
 
     let mut instances: Vec<Instance> = Vec::new();
@@ -441,8 +477,10 @@ pub fn build_instances_as(
             weapon_hooks: item
                 .weapon_hooks
                 .into_iter()
-                .map(|mut hooks| {
+                .zip(&item.weapons)
+                .map(|(mut hooks, &(handle, _, _))| {
                     hooks.pose = built.placed[hooks.host].pose;
+                    hooks.bowstring = bowstrings.get(&handle).cloned();
                     hooks
                 })
                 .collect(),
@@ -460,10 +498,19 @@ pub fn build_instances_as(
             (id, draws)
         })
         .collect();
+    let cutscene_props = props.into_iter().map(|(actor, model, handle)| {
+        let range = built.placed[handle].draws.clone();
+        let draws = range.clone()
+            .map(|draw| (draw, built.scene.draws[draw].transform))
+            .collect();
+        let bowstring = crate::bowstring::Bowstring::add(&mut built.scene, model, range, Mat4::IDENTITY);
+        CutsceneProp { actor, draws, bowstring }
+    }).collect();
     Ok(AreaScene {
         built,
         instances,
         room_draws,
+        cutscene_props,
     })
 }
 
@@ -524,6 +571,99 @@ fn resolved_creature(rm: &ResMan, creature: &Creature) -> Creature {
         }
     }
     creature
+}
+
+/// The automatically equipped ammo for the active weapons of area creatures. The world has
+/// initialized their gear before the scene is built, so it already knows each ammo blueprint.
+fn default_ammunition_by_creature(world: &World) -> HashMap<usize, (String, String)> {
+    world
+        .area_instances()
+        .into_iter()
+        .filter_map(|id| {
+            let index = world.object(id)?.are_index?;
+            let ammo = world.ammunition_of(id)?.0;
+            if !world.is_default_ammunition(ammo) {
+                return None;
+            }
+            let (_, weapon) = world
+                .equipped_of(id)
+                .into_iter()
+                .find(|&(slot, _)| slot == MAIN_HAND)?;
+            let weapon = world.object(weapon)?.resref.clone();
+            let ammo = world.object(ammo)?.resref.clone();
+            Some((index, (weapon, ammo)))
+        })
+        .collect()
+}
+
+fn apply_default_ammunition(creature: &mut Creature, weapon: &str, ammunition: &str) {
+    let mut active_gear = creature
+        .equipped
+        .iter()
+        .filter(|item| creature_model::WEAPON_SET_FIRST.contains(&item.set_number));
+    // The ARE can override the blueprint's loadout. Use the world's generated ammo only when
+    // it belongs to the same active weapon the scene is drawing, with no authored ammo already.
+    if active_gear
+        .clone()
+        .find(|item| item.slot == MAIN_HAND)
+        .is_some_and(|item| item.template_resref.eq_ignore_ascii_case(weapon))
+        && !active_gear.any(|item| item.slot == RANGED_AMMO)
+    {
+        creature.equipped.push(EquippedItem {
+            slot: RANGED_AMMO,
+            template_resref: ammunition.to_owned(),
+            stealable: false,
+            droppable: false,
+            set_number: -1,
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+fn area_archers_draw_the_quiver_of_their_generated_ammunition() {
+    let install = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+    let campaigns = dragonage::campaigns::Campaigns::discover(&install);
+    let campaign = campaigns.campaign(dragonage::chargen::MODULE_ORIGINS).unwrap();
+    let (rm, names) = campaigns.mount(&install, campaign).unwrap();
+    let rm = Arc::new(rm);
+    let mut world = World::new(rm.clone());
+    world.set_resource_names(&names);
+    world.load_module(campaign).unwrap();
+    let pc = world.create_fake_pc();
+    world.enter_module(pc);
+    let node = campaign.area_node("bed100ar_forest_clearing").unwrap();
+    let area = dragonage::area::load_area(&rm, &node.area, &node.environment).unwrap();
+    world.enter_area(&area).unwrap();
+    let tamlen = world.objects_with_tag("bed100cr_tamlen")[0];
+    let index = world.object(tamlen).unwrap().are_index.unwrap();
+
+    let defaults = default_ammunition_by_creature(&world);
+    let (bow, arrows) = &defaults[&index];
+    assert_eq!(arrows, "gen_im_arrow");
+    let mut creature = resolved_creature(&rm, &area.creatures[index]);
+    assert!(!creature.equipped.iter().any(|item| item.slot == RANGED_AMMO));
+    apply_default_ammunition(&mut creature, "not_the_rendered_bow", arrows);
+    assert!(!creature.equipped.iter().any(|item| item.slot == RANGED_AMMO));
+    apply_default_ammunition(&mut creature, bow, arrows);
+    let ammo = creature.equipped.last_mut().unwrap();
+    assert_eq!(ammo.slot, RANGED_AMMO);
+    assert_eq!(&ammo.template_resref, arrows);
+    ammo.template_resref = "authored_arrows".into();
+    apply_default_ammunition(&mut creature, bow, arrows);
+    let mut active_ammo = creature.equipped.iter().filter(|item| item.slot == RANGED_AMMO);
+    assert_eq!(active_ammo.next().unwrap().template_resref, "authored_arrows");
+    assert!(active_ammo.next().is_none(), "the authored ammo keeps its slot");
+
+    let built = build_instances_as(&rm, &area, None, &[], &Appearances::default(), Some(&world))
+        .expect("Dalish scene built using the running world's equipment");
+    let model = built
+        .instances
+        .iter()
+        .find(|instance| matches!(instance.kind, InstanceKind::Creature(i) if i == index))
+        .expect("Tamlen's rendered creature");
+    assert!(model.weapon_slots.iter().any(|&(_, slot)| slot == RANGED_AMMO));
 }
 
 /// The animations creatures are posed with, read once per name. A name that does not load is

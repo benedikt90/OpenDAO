@@ -348,11 +348,23 @@ impl ImageSizes for GameImageSizes {
 }
 
 /// The game talk table as shared between the screens.
-struct SharedTalk(Rc<dyn TalkLookup>);
+struct SharedTalk {
+    source: Rc<dyn TalkLookup>,
+    resolve_controls: bool,
+}
 
 impl TalkLookup for SharedTalk {
     fn text(&self, id: u32) -> Option<String> {
-        self.0.text(id)
+        let text = self.source.text(id)?;
+        if !self.resolve_controls || !text.contains("/>") {
+            return Some(text);
+        }
+        let saved = crate::options_file::saved();
+        Some(gui_options::replace_key_tags(
+            &text,
+            |label| gui_options::primary_input(label, &saved),
+            |id| self.source.text(id),
+        ))
     }
 }
 
@@ -490,7 +502,10 @@ pub fn start_movie(
         requests: Rc::clone(requests),
         movie: name.to_string(),
     }));
-    backend.set_talk_table(Box::new(SharedTalk(Rc::clone(talk))));
+    backend.set_talk_table(Box::new(SharedTalk {
+        source: Rc::clone(talk),
+        resolve_controls: name == POPUP_LAYER,
+    }));
     backend.set_twodas(Rc::clone(twodas));
     backend.set_image_sizes(Rc::clone(sizes));
     // What the game tells every screen before it starts (the module's name, the campaigns' names)
@@ -1792,9 +1807,16 @@ impl GuiManager {
     /// scales down below 1024 × 768 and keeps one device pixel per stage pixel above it.
     /// 0x511d20 then invokes the authored layout pass on each scene.
     pub fn set_viewport(&mut self, size: (u32, u32)) {
+        self.set_viewport_scale(size, 1.0);
+    }
+
+    /// Lay out the HUD in logical pixels, scaling it up on high-resolution displays as well.
+    /// Drawing and input continue to use the same device-pixel fit.
+    pub fn set_viewport_scale(&mut self, size: (u32, u32), display_scale: f64) {
         let width = size.0.max(1) as f64;
         let height = size.1.max(1) as f64;
-        let scale = (width / 1024.0).min(height / 768.0).min(1.0);
+        let desired = display_scale.max(1.0).max(height / 1080.0);
+        let scale = (width / 1024.0).min(height / 768.0).min(desired);
         let visible = (
             (width / scale).round() as u32,
             (height / scale).round() as u32,
@@ -1838,6 +1860,39 @@ impl GuiManager {
                 screen
                     .player
                     .set_clip_property(clip, ClipProperty::Alpha, HostValue::Number(55.0));
+            }
+        }
+    }
+
+    /// The cutscene movie sizes its bars when it starts, before the viewport is known. Extend
+    /// their horizontal bounds to the viewport without scaling the subtitle text.
+    pub fn fit_cutscene_bars(&mut self, size: (u32, u32)) {
+        let Some(screen) = self.screens.iter_mut().rev().find(|s| s.name.eq_ignore_ascii_case("cutscene")) else {
+            return;
+        };
+        let fit = Fit::for_player(&screen.player, size);
+        let scale = f64::from(fit.scale).max(1e-9);
+        let x = -f64::from(fit.offset.0) / scale;
+        let width = f64::from(size.0) / scale;
+        // Cutscene.StartScene uses the cinematic aspect of 16:9. Fit the
+        // vertical bounds on resize too, since the movie starts before layout.
+        let viewport_height = f64::from(size.1) / scale;
+        let bar_height = (viewport_height - width * 9.0 / 16.0).max(0.0) / 2.0;
+        let top = -f64::from(fit.offset.1) / scale;
+        for (name, y) in [
+            ("LetterboxTop_mc", top),
+            ("LetterboxBottom_mc", top + viewport_height - bar_height),
+        ] {
+            for clip in screen.player.find_by_name(name) {
+                use flash::avm::ClipProperty;
+                for (property, value) in [
+                    (ClipProperty::X, x),
+                    (ClipProperty::Width, width),
+                    (ClipProperty::Y, y),
+                    (ClipProperty::Height, bar_height),
+                ] {
+                    screen.player.set_clip_property(clip, property, HostValue::Number(value));
+                }
             }
         }
     }

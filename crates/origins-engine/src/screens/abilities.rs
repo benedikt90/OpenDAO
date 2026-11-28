@@ -43,6 +43,7 @@ fn values_of(
         class,
         &owned,
         humanoid,
+        None,
         |text| game.talk_text(text),
     ) {
         values.extend(list.values);

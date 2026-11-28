@@ -96,25 +96,6 @@ pub fn button_strrefs(kind: i32) -> &'static [u32] {
     }
 }
 
-/// The title and text string references of a training step (`trainingsteps.gda`, the 11 rows of the install: `Title`
-/// and `StrRef`): the Ostagar tutorials `BeginTrainingStep` starts. None for a step the table lacks.
-pub fn training_step(step: i32) -> Option<(u32, u32)> {
-    Some(match step {
-        1 => (398579, 398580),
-        2 => (398581, 398582),
-        3 => (398583, 398584),
-        4 => (398583, 398592),
-        5 => (398585, 398586),
-        6 => (398587, 398588),
-        7 => (398587, 398941),
-        8 => (398589, 398590),
-        9 => (398581, 398940),
-        10 => (398587, 398595),
-        11 => (398583, 398942),
-        _ => return None,
-    })
-}
-
 /// Whether the kind's box has a text field: kind 2, the dog's name (`popups.gda` row 2, "Dog Name Input"). The movie returns its text to the module’s POPUP_RESULT handler.
 pub fn has_input(kind: i32) -> bool {
     kind == 2
@@ -267,7 +248,5 @@ mod tests {
         assert_eq!(button_strrefs(1), &[321168, 321169]);
         assert_eq!(button_strrefs(5), &[325483]);
         assert!(has_input(2) && !has_input(1));
-        assert_eq!(training_step(5), Some((398585, 398586)));
-        assert_eq!(training_step(0), None);
     }
 }

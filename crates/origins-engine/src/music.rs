@@ -20,6 +20,9 @@ use media::mixer::VoiceId;
 
 use crate::audio::SoundIndex;
 
+pub const MENU_MUSIC: &str = "music/_menu";
+pub const CHARGEN_MUSIC: &str = "music/_menu/chargen";
+
 #[derive(Debug)]
 struct MainEvent {
     regions: Option<MusicStateRegions>,
@@ -33,6 +36,8 @@ pub struct MusicIndex {
     /// Lowercase group name to the track its `main` event plays (bank and exact sample name).
     tracks: HashMap<String, WaveRef>,
     main_events: HashMap<String, MainEvent>,
+    /// The named character-creation event in the menu music group.
+    menu_chargen: Option<(WaveRef, MainEvent)>,
     /// Lowercase group name to the track of its `combat` event: the layer that plays over the
     /// main track while the music is intensified (see `SetMusicIntensity`).
     combat: HashMap<String, WaveRef>,
@@ -83,6 +88,23 @@ impl MusicIndex {
                     fade_out: main.fade_out_ms as f32 / 1000.0,
                 },
             );
+            if group.name.eq_ignore_ascii_case("_menu") {
+                if let Some((event, wave)) = group
+                    .events
+                    .iter()
+                    .find(|event| event.name.eq_ignore_ascii_case("chargen"))
+                    .zip(decoded_event_track(group, &fev, sounds, "chargen"))
+                {
+                    index.menu_chargen = Some((
+                        wave,
+                        MainEvent {
+                            regions: event.music_state_regions.clone(),
+                            fade_in: event.fade_in_ms as f32 / 1000.0,
+                            fade_out: event.fade_out_ms as f32 / 1000.0,
+                        },
+                    ));
+                }
+            }
             index.groups += 1;
             if let Some(wave) = decoded_event_track(group, &fev, sounds, "combat") {
                 index.combat.insert(group.name.to_ascii_lowercase(), wave);
@@ -150,6 +172,15 @@ impl MusicIndex {
         })
     }
 
+    /// Event path and fallback sample for a music preset.
+    pub fn main_playback(&self, preset: &str) -> Option<(String, &WaveRef)> {
+        if preset == CHARGEN_MUSIC {
+            return Some((CHARGEN_MUSIC.to_owned(), &self.menu_chargen.as_ref()?.0));
+        }
+        let (group, wave) = self.track_event(preset, false)?;
+        Some((format!("music/{group}/main"), wave))
+    }
+
     pub fn main_audible(&self, preset: &str, state: f32) -> bool {
         self.main_event(preset)
             .and_then(|main| main.regions.as_ref())
@@ -165,6 +196,9 @@ impl MusicIndex {
     }
 
     fn main_event(&self, preset: &str) -> Option<&MainEvent> {
+        if preset == CHARGEN_MUSIC {
+            return self.menu_chargen.as_ref().map(|(_, event)| event);
+        }
         self.track_event(preset, false)
             .and_then(|(group, _)| self.main_events.get(group))
     }

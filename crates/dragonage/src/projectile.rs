@@ -66,6 +66,8 @@ pub struct ProjectileRequest {
 pub(crate) struct State {
     flying: HashMap<ObjectId, Projectile>,
     requests: Vec<ProjectileRequest>,
+    /// Projectile IDs and world positions at the actual landing, for their visual cessation.
+    landings: Vec<(ObjectId, [f32; 3])>,
 }
 
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -186,6 +188,11 @@ impl World {
         std::mem::take(&mut self.projectiles.requests)
     }
 
+    /// Take projectile landings once, so the view can play the authored impact at that position.
+    pub fn take_projectile_landings(&mut self) -> Vec<(ObjectId, [f32; 3])> {
+        std::mem::take(&mut self.projectiles.landings)
+    }
+
     /// Whether `id` is a projectile still in the air.
     pub fn projectile_in_flight(&self, id: ObjectId) -> bool {
         self.projectiles.flying.contains_key(&id)
@@ -268,6 +275,11 @@ impl World {
         let Some(p) = self.projectiles.flying.remove(&id) else {
             return;
         };
+        if let Some(position) = self.object(id).map(|o| o.position) {
+            if self.projectiles.landings.len() < 4096 {
+                self.projectiles.landings.push((id, position));
+            }
+        }
         if let Some((mut event, script)) = p.event {
             let to = if self.contains(event.creator) {
                 event.creator
@@ -320,6 +332,11 @@ mod tests {
         }
         assert!(!world.projectile_in_flight(id));
         assert!(!world.contains(id), "the landed projectile is gone");
+        assert_eq!(
+            world.take_projectile_landings(),
+            vec![(id, [10.0, 0.0, 1.0])]
+        );
+        assert!(world.take_projectile_landings().is_empty());
         let pending = world.queue.pop_signal().expect("the impact event");
         assert_eq!(pending.event.event_type, EventType(50007));
         assert_eq!(pending.event.recipient(), shooter);

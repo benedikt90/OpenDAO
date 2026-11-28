@@ -269,45 +269,7 @@ impl Play {
                 }
                 true
             }
-            "BeginTrainingStep" => {
-                if let Some(Variable::Int(step)) = request.args.first() {
-                    self.begin_training_step(*step);
-                }
-                true
-            }
             _ => false,
-        }
-    }
-
-    /// Show the tutorial of training step `step` (`BeginTrainingStep(step, event, default)`, called by `genev_tutorial` for
-    /// the Ostagar tutorials): a dialog box with the step's title and text from `trainingsteps.gda`, once per session
-    /// and only while the Show tutorials option is on. GUESSED: the original draws the step in the popup layer's
-    /// `TrainingTutorial_mc` (read from `Tutorials.TrainingStep`, which no host feeds yet) as a bubble that does not block
-    /// the game; the port shows the same text as a box with one OK.
-    pub(super) fn begin_training_step(&mut self, step: i32) {
-        let on = crate::options_file::saved()
-            .iter()
-            .find(|(name, _)| name == "GameOptions.ShowTutorials")
-            .is_none_or(|(_, value)| value.trim() != "0");
-        let Some((title, text)) = dragonage::screens_backend::popup::training_step(step) else {
-            self.log(format_args!("training step {step}: not in trainingsteps"));
-            return;
-        };
-        if !on || !self.training_seen.insert(step) {
-            return;
-        }
-        let Some(game) = self.game_screens.as_mut() else {
-            return;
-        };
-        let line = match (game.talk_text(title), game.talk_text(text)) {
-            (Some(title), Some(text)) => format!("{title}\n\n{text}"),
-            (None, Some(text)) | (Some(text), None) => text,
-            (None, None) => return,
-        };
-        let line = with_input_names(game, &line);
-        match crate::screens::popup::open(game, &line, 3, None) {
-            Ok(()) => self.log(format_args!("training step {step} shown")),
-            Err(e) => self.log(format_args!("training step {step} not shown: {e:#}")),
         }
     }
 
@@ -1083,6 +1045,20 @@ impl Play {
             self.death_shown = false;
         }
         let paused = self.game_paused();
+        let training = self.world.training_step().filter(|_| {
+            self.talk.is_none()
+                && self.cutscene.is_none()
+                && self.world.game().cutscene.is_none()
+                && self.trail.is_none()
+                && !self.game_screens.as_ref().is_some_and(GameScreens::paused)
+                && crate::options_file::flag("GameOptions.ShowTutorials", true)
+        });
+        if training.is_some() {
+            self.game_screens();
+        }
+        if let Some(game) = self.game_screens.as_mut() {
+            game.update_training(training, (dt * 1000.0) as u32, size);
+        }
         if let Some(game) = self.game_screens.as_mut() {
             // The save screen's name prompt starts with the area's name
             game.set_area_name(&self.hud_area.name);
@@ -1274,7 +1250,20 @@ impl Play {
                 .map(|t| t.object),
             highlighting,
         };
-        self.floaties
-            .stats(hud, &mut self.world, camera, size, stats_on, pointing);
+        let tracked = &self.tracked;
+        self.floaties.stats(
+            hud,
+            &mut self.world,
+            camera,
+            size,
+            stats_on,
+            pointing,
+            &|id| {
+                tracked
+                    .iter()
+                    .find(|t| t.object == id && !t.draws.is_empty())
+                    .map(|t| t.height.unwrap_or(crate::conversation_camera::HEAD_HEIGHT))
+            },
+        );
     }
 }

@@ -70,7 +70,7 @@ pub struct MapNote {
 }
 
 /// The text of a localised string: its English text, else the talk table's text of its reference.
-fn loc_text(rm: &ResMan, loc: &aurora::locstring::LocString) -> String {
+pub(crate) fn loc_text(rm: &ResMan, loc: &aurora::locstring::LocString) -> String {
     loc.get(
         aurora::locstring::Language::English as u32,
         aurora::locstring::Gender::Male,
@@ -403,8 +403,7 @@ pub enum HoverTip {
 
 /// The tooltip of the object `id` the pointer rests on, None for what has none (an item, a waypoint, the hero's own
 /// party is shown like any creature). The rank text is the exe's `rank` of the creature (4 boss, 5 elite boss, see
-/// `stats_floaty`). A placeable's primary line is Unlock (talk 368643) while it is locked, else Open (336419), the
-/// secondary Examine (368646): GUESSED, the exe's writers (`0x70b3de`, `0x713c5d`) were not read.
+/// `stats_floaty`). A placeable's actions come from its current state and popup text.
 pub fn hover_tip(world: &mut World, id: ObjectId) -> Option<HoverTip> {
     let kind = world.object(id)?.object_type;
     let rm = world.resources.clone();
@@ -436,12 +435,20 @@ pub fn hover_tip(world: &mut World, id: ObjectId) -> Option<HoverTip> {
         });
     }
     if kind == crate::world::object_type::PLACEABLE {
-        let line = |strref| talk_text(&rm, strref).unwrap_or_default();
-        let primary = if world.is_locked(id) { 368643 } else { 336419 };
+        let action = world.placeable_use_action(id);
+        let can_use = world.object(id).is_some_and(|object| object.usable) || world.found_trap(id);
+        let has_examine = world.has_secondary_examination(id);
+        let table = world.twoda("placeable_interactions");
+        let label = |action: i32| -> String {
+            let Some(row) = table.as_ref().and_then(|table| table.find_row("ID", &action.to_string())) else {
+                return String::new();
+            };
+            talk_text(&rm, row.int("StrRef") as u32).unwrap_or_default()
+        };
         return Some(HoverTip::Placeable {
             name: world.object_name_text(id),
-            primary: line(primary),
-            secondary: line(368646),
+            primary: if can_use { label(action) } else { String::new() },
+            secondary: if has_examine { label(crate::placeable::action::EXAMINE) } else { String::new() },
         });
     }
     None

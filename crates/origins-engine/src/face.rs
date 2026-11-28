@@ -116,7 +116,7 @@ pub fn facefx_blink_clip(actor: &Actor, timing: &AnimData) -> Option<AnimData> {
         .iter()
         .enumerate()
         .filter_map(|(i, b)| {
-            let name = b.name.strip_prefix("default_").unwrap_or(&b.name);
+            let name = b.model_name();
             LID_BONES
                 .iter()
                 .find(|l| l.eq_ignore_ascii_case(name))
@@ -235,9 +235,22 @@ impl FaceDriver {
 /// is the skeleton node `jawBone`; bones the skeleton lacks are left out.
 pub(crate) fn node_deltas(actor: &Actor, skeleton: &Skeleton, deltas: &[BoneDelta]) -> NodeDeltas {
     let mut out = NodeDeltas::default();
+    // Face animation takes its transforms from the source rig. A voiced
+    // creature can share a human recording without sharing its face rig:
+    // generic Head and Neck names alone cannot identify compatible pivots.
+    let source_has_head_base = actor
+        .bones
+        .iter()
+        .any(|bone| bone.model_name().eq_ignore_ascii_case("headBase"));
+    let has_head_base = skeleton
+        .nodes
+        .iter()
+        .any(|node| node.name.eq_ignore_ascii_case("headBase"));
+    if source_has_head_base && !has_head_base {
+        return out;
+    }
     for d in deltas {
-        let name = &actor.bones[d.bone].name;
-        let name = name.strip_prefix("default_").unwrap_or(name);
+        let name = actor.bones[d.bone].model_name();
         let Some(node) = skeleton
             .nodes
             .iter()
@@ -537,6 +550,30 @@ mod tests {
         assert_eq!(actor_of_prefix("df"), Some("dwarffemale"));
         assert_eq!(actor_of_prefix("QM"), Some("qunarimale"));
         assert_eq!(actor_of_prefix("CN"), None);
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn dalish_child_speech_poses_its_authored_jaw() {
+        let dir = std::env::var("DAO_PATH").expect("DAO_PATH");
+        let rm = Arc::new(aurora::dao::index_dao(std::path::Path::new(&dir)).unwrap());
+        let world = World::new(Arc::clone(&rm));
+        let set = world.line_face_set(52058).expect("the Dalish child's line");
+        assert!(set.group.eq_ignore_ascii_case("child"));
+        let actor = world.load_face_actor(&set.group).unwrap();
+        let (_, skeleton) = viewer::assets::load_model_with_skeleton(&rm, "kn_uhm_basa_0").unwrap();
+        let skeleton = skeleton.expect("the child's head rig");
+        let jaw = skeleton
+            .nodes
+            .iter()
+            .position(|node| node.name.eq_ignore_ascii_case("jawbone"))
+            .expect("jaw bone");
+        let anim = &set.anims[0];
+        let moved = (0..=(60.0 * anim.duration()).ceil() as usize).any(|frame| {
+            let deltas = actor.pose_at(anim, frame as f32 / 60.0);
+            node_deltas(&actor, &skeleton, &deltas).contains_key(&jaw)
+        });
+        assert!(moved, "the FaceFX Default_jawBone drives the model's jaw");
     }
 
     /// DUMP (pass 288): the lid bones' poses under the Blink nodes of an actor.

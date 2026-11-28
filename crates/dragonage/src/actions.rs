@@ -219,6 +219,8 @@ pub enum Status {
 pub enum Goal {
     /// A fixed point.
     Point(Vec3),
+    /// A fixed spell target, reached from within casting range.
+    PointInRange { point: Vec3, range: f32 },
     /// An object's position, reached once within `range`.
     Object { target: ObjectId, range: f32 },
     /// The point `distance` metres from `target`, on the line from it through the walker. Fixed when
@@ -400,6 +402,8 @@ pub struct Command {
     /// The flag the UI sets on a command the player issued (command field +0x10, which
     /// GetCommandIsPlayerIssued reads). Scripts cannot set it.
     pub player_issued: bool,
+    /// A continuous steering request retries against obstacles without reporting an order failure.
+    pub silent_walk_failure: bool,
     /// The command's static flag (command field +0xc): AddCommand's fourth argument, and 1 for
     /// the DeathBlow and Fly builders. A static command survives ClearAllCommands, the clearing
     /// by AddCommand's priority and ClearCurrentCommand.
@@ -436,6 +440,7 @@ pub fn new_command(ty: CommandType, body: Body) -> Handle {
         body,
         priority: DEFAULT_PRIORITY,
         player_issued: false,
+        silent_walk_failure: false,
         is_static: false,
         status: Status::Pending,
         result: 0,
@@ -1220,7 +1225,9 @@ impl World {
                         Step::Finished { used, result: 1 }
                     }
                     Walk::Failed { used } => {
-                        self.report_failed_walk(owner, run);
+                        if !handle.borrow().silent_walk_failure {
+                            self.report_failed_walk(owner, run);
+                        }
                         Step::Finished { used, result: 0 }
                     }
                 }
@@ -1402,29 +1409,31 @@ impl World {
         let mut used = 0.0;
         let targeted = self.contains(usage.target) && usage.target != owner;
         if run.phase == 0 {
-            // A ground cast (no creature, a location) walks to the point it is aimed at, as a click on the floor does
+            let reach = self.ability_reach(usage.ability);
             let goal = if targeted {
-                let reach = self.ability_reach(usage.ability);
                 Some(Goal::Object {
                     target: usage.target,
                     range: reach,
                 })
             } else {
-                usage.location.map(Goal::Point)
+                usage.location.map(|point| Goal::PointInRange {
+                    point,
+                    range: reach,
+                })
             };
             if let Some(goal) = goal {
                 // Pass 732: a held follower does not walk for an ability (Use Ability's `RespectHoldPosition` is 1, as the
                 // Attack's): it casts from where it stands when the target is in reach, else the order ends (-9, as the held
                 // attack's). The exe's refusal (0x7a2ae0) also turns on a command field and a global byte that are not traced.
-                if self.is_held(owner) && self.command_respects_hold(CommandType::UseAbility as i32)
-                {
-                    let Some(me) = self.object(owner).map(|o| o.position) else {
-                        return Step::Finished { used, result: -9 };
-                    };
-                    if !self.in_use_range(me, &goal) {
+                let Some(me) = self.object(owner).map(|o| o.position) else {
+                    return Step::Finished { used, result: -9 };
+                };
+                if !self.in_use_range(me, &goal) {
+                    if self.is_held(owner)
+                        && self.command_respects_hold(CommandType::UseAbility as i32)
+                    {
                         return Step::Finished { used, result: -9 };
                     }
-                } else {
                     match self.walk(owner, run, &[goal], true, false, budget) {
                         Walk::Moving => return Step::Running,
                         Walk::Failed { used } => return Step::Finished { used, result: 0 },
@@ -1897,14 +1906,12 @@ impl World {
             let Some(goal) = goals.get(run.goal) else {
                 return Walk::Arrived { used };
             };
-            if let Goal::Object { target, .. } = *goal {
-                if self.object(target).is_none() {
-                    return Walk::Failed { used };
-                }
-                if self.in_use_range(me, goal) {
-                    next_goal(run);
-                    continue;
-                }
+            if matches!(*goal, Goal::Object { target, .. } if self.object(target).is_none()) {
+                return Walk::Failed { used };
+            }
+            if self.in_use_range(me, goal) {
+                next_goal(run);
+                continue;
             }
             if run.wait > 0.0 {
                 let spent = run.wait.min(left.max(0.0));
@@ -2074,7 +2081,7 @@ impl World {
         const NEAR: f32 = 40.0;
         let target = match *goal {
             Goal::Object { target, .. } | Goal::Away { target, .. } => Some(target),
-            Goal::Point(_) => None,
+            Goal::Point(_) | Goal::PointInRange { .. } => None,
         };
         let others = self.other_creatures(id, target);
         let mut crowd = Vec::new();
@@ -2180,6 +2187,7 @@ impl World {
             Goal::Object { target, range } => self.object(target).is_some_and(|other| {
                 dist2(me, other.position) <= range || self.in_footprint_range(me, target, range)
             }),
+            Goal::PointInRange { point, range } => dist2(me, point) <= range,
             _ => false,
         }
     }
@@ -2269,7 +2277,7 @@ impl World {
     /// Where a goal is for a walker at `me`, or None if the object it names is missing.
     fn goal_point(&self, me: Vec3, goal: &Goal) -> Option<Vec3> {
         match *goal {
-            Goal::Point(point) => Some(point),
+            Goal::Point(point) | Goal::PointInRange { point, .. } => Some(point),
             Goal::Object { target, .. } => self.object(target).map(|o| o.position),
             // The point `distance` from the target, on the line from the target through the walker
             // (the doc of `Goal::Away`), not `distance` beyond the walker.
@@ -3386,6 +3394,35 @@ mod tests {
         NavMesh::from_parts(grid, Collision::default())
     }
 
+    #[test]
+    fn a_ground_spell_approach_stops_at_casting_range() {
+        let mut world = crate::world::test_world();
+        world.set_navmesh(open_grid(24, 10));
+        let pc = world.create_fake_pc();
+        let point = [19.5, 5.5, 0.0];
+        for start in [1.5, 14.5] {
+            place(&mut world, pc, [start, 5.5, 0.0]);
+            let cmd = new_command(
+                CommandType::MoveToLocation,
+                Body::Walk {
+                    goals: vec![Goal::PointInRange { point, range: 8.0 }],
+                    fast: false,
+                    straight: false,
+                },
+            );
+            world.add_command(pc, &cmd, false, false, None);
+            for _ in 0..240 {
+                world.tick(0.05);
+                if status_of(&cmd) == Status::Done {
+                    break;
+                }
+            }
+            assert_eq!(cmd.borrow().result, 1);
+            let distance = dist2(world.object(pc).unwrap().position, point);
+            assert!((distance - (point[0] - start).min(8.0)).abs() < 0.25, "{distance}");
+        }
+    }
+
     /// Run `cmd` for `owner` until it is done, and return the closest the walker came to `other`.
     fn closest_approach(world: &mut World, owner: ObjectId, other: ObjectId, cmd: &Handle) -> f32 {
         let mut closest = f32::MAX;
@@ -3946,6 +3983,31 @@ mod tests {
             matches!(r, crate::game_state::SoundRequest::PlaySet { entry: 30, object, .. } if object == pc)
         });
         assert!(asked, "the leader's failed walk queues CANNOT DO");
+    }
+
+    #[test]
+    fn a_failed_continuous_steering_walk_is_silent() {
+        let mut cells = vec![1u8; 100];
+        for row in 0..10 {
+            cells[row * 10 + 5] = 10;
+        }
+        let grid = NavGrid::from_cells(10, 10, 1.0, [0.0, 0.0, 0.0], cells);
+        let mut world = crate::world::test_world();
+        world.set_navmesh(NavMesh::from_parts(grid, Collision::default()));
+        let pc = world.create_fake_pc();
+        world.set_hero_for_tests(pc);
+        world.game.set(pc, "SoundSet", nwscript::Variable::String("ss_test".into()));
+        place(&mut world, pc, [4.0, 1.5, 0.0]);
+        let cmd = new_command(CommandType::MoveToLocation, Body::Walk {
+            goals: vec![Goal::Point([8.5, 1.5, 0.0])], fast: false, straight: true,
+        });
+        cmd.borrow_mut().silent_walk_failure = true;
+        world.add_command(pc, &cmd, false, false, None);
+        for _ in 0..200 { world.tick(0.1); }
+        assert_eq!(cmd.borrow().result, 0);
+        assert!(!world.take_sound_requests().into_iter().any(|r| {
+            matches!(r, crate::game_state::SoundRequest::PlaySet { entry: 30, object, .. } if object == pc)
+        }));
     }
 
     /// Pass 671: the speed of a move follows the exe's controller (`0xa63120`): the combat column in the combat

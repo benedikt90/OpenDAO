@@ -203,17 +203,18 @@ impl World {
     /// after the line's talk string in the voice bank the track names, exactly like a
     /// conversation line: 2,612 of the 2,909 spoken lines of the install's cutscenes find it as
     /// `<strref>_m` in their `vobank`. The track's `vo_resref` is the lipsync set (the bank's
-    /// name), NOT a sample name. Nothing is queued without a bank or a talk string, or when the
-    /// track is marked no-voice in game.
-    pub fn queue_spoken_line_voice(&mut self, source: ObjectId, line: &SpokenLine) {
-        if line.no_vo_ingame || line.text.strref == u32::MAX || line.vobank.is_empty() {
-            return;
-        }
+    /// name), NOT a sample name. Start its FaceFX at the same track event as the voice. Returns
+    /// whether the actor has a FaceFX animation for the statement.
+    pub fn queue_spoken_line_voice(&mut self, source: ObjectId, line: &SpokenLine) -> bool {
+        let Some((bank, str_ref)) = line.voice() else {
+            return false;
+        };
         self.game.sounds.push(SoundRequest::LineVoice {
             source,
-            bank: line.vobank.clone(),
-            str_ref: line.text.strref,
+            bank: bank.to_string(),
+            str_ref,
         });
+        self.start_face(source, str_ref)
     }
 }
 

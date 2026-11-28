@@ -153,6 +153,16 @@ pub struct Fit {
     pub interior_light: Option<Vec4>,
 }
 
+impl Fit {
+    fn partition_count(&self) -> usize {
+        if self.interior_light.is_some_and(|light| light.w < 0.0) {
+            1
+        } else {
+            PARTITIONS
+        }
+    }
+}
+
 impl Shadows {
     /// The maps and pipelines. `static_layout` and `skinned_layout` take the camera group without
     /// the maps (only its uniform), which the shadow pass binds: a map cannot be bound and rendered
@@ -398,7 +408,8 @@ impl Shadows {
             gpu.queue.submit(Some(encoder.finish()));
         }
 
-        for (layer, vp) in fit.vp.iter().enumerate() {
+        let partitions = fit.partition_count();
+        for (layer, vp) in fit.vp.iter().take(partitions).enumerate() {
             let light = Frustum::new(*vp);
             // The camera's view-projection is the light's for this layer. The writes of one submit
             // are applied before its commands, so each layer is its own submit.
@@ -427,7 +438,7 @@ impl Shadows {
                         stencil_ops: None,
                     }),
                     timestamp_writes: timing
-                        .and_then(|t| t.shadow(layer == 0, layer + 1 == PARTITIONS)),
+                        .and_then(|t| t.shadow(layer == 0, layer + 1 == partitions)),
                     occlusion_query_set: None,
                 });
                 pass.set_bind_group(0, camera_plain, &[]);
@@ -881,6 +892,36 @@ pub(crate) fn interior_light(
     Some(best.0)
 }
 
+/// Fit the indirect character shadow to its receivers in world space. The pad covers the
+/// shader's maximum occluder distance and a full caster at the edge of a receiver footprint.
+pub(crate) fn fit_actor_contacts(contacts: &[[f32; 4]], light_to: Vec3) -> Option<Fit> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for &[x, y, z, width] in contacts {
+        let feet = Vec3::new(x, y, z);
+        if !feet.is_finite() || !width.is_finite() || width <= 0.0 {
+            continue;
+        }
+        let extent = Vec3::splat((width * 2.5).max(1.0) + 3.0);
+        min = min.min(feet - extent);
+        max = max.max(feet + extent);
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    let dir = -light_to.normalize();
+    let up = if dir.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+    let radius = (max - min).length() * 0.5;
+    let view = Mat4::look_to_rh((min + max) * 0.5 - dir * (radius + 1.0), dir, up);
+    let map = Mat4::orthographic_rh(-radius, radius, -radius, radius, 0.0, 2.0 * radius + 2.0) * view;
+    Some(Fit {
+        vp: [map; PARTITIONS],
+        split: Vec4::ZERO,
+        blend_half_width: 0.0,
+        interior_light: Some(Vec4::new(0.0, 0.0, 0.0, -1.0)),
+    })
+}
+
 /// The partitions of the sun for the camera `view_proj`, or None when there is no sun or the view
 /// has no perspective depth (a top-down view). `size` is the side of a map in texels. The near
 /// partition ends at `split_distance` metres of view depth, or at the frustum's far plane.
@@ -1019,6 +1060,21 @@ mod tests {
     use crate::camera::Camera;
     use crate::scene::Draw;
     use glam::Vec3;
+
+    #[test]
+    fn actor_shadow_fit_covers_the_floor_and_skinned_casters() {
+        let feet = Vec3::new(28.0, -32.0, 4.0);
+        let contacts = [[feet.x, feet.y, feet.z, 0.5], [31.0, -30.0, 4.2, 0.5]];
+        let light_to = Vec3::new(0.6, 0.4, 0.7);
+        let fit = fit_actor_contacts(&contacts, light_to).unwrap();
+        assert_eq!(fit.partition_count(), 1);
+        assert_eq!(fit.split, Vec4::ZERO);
+        for point in [feet + Vec3::Z * 2.0, feet - light_to.normalize() * 3.0] {
+            let projected = fit.vp[0].transform_point3(point);
+            assert!(projected.truncate().abs().max_element() < 1.0, "{projected:?}");
+            assert!((0.0..1.0).contains(&projected.z), "{projected:?}");
+        }
+    }
 
     #[test]
     fn indoor_light_selection_respects_reach_and_domain() {

@@ -1698,6 +1698,9 @@ impl Play {
                         let segment = (Arc::clone(&found.clip), speed);
                         let mut acting = Acting::new(now, vec![segment]);
                         acting.weapon_swing = true;
+                        if trees.weapon.as_deref() == Some("bow") {
+                            acting.bow_string_release = strike;
+                        }
                         self.act(who, acting);
                     }
                 }
@@ -1853,9 +1856,9 @@ impl Play {
                 continue;
             }
             let object = tracked.object;
-            // A cutscene's draw-weapon track holds the stance too
-            let fighting = (self.world.is_in_combat(object) && !self.world.is_dead(object))
-                || self.world.is_cutscene_armed(object);
+            let fighting = self.world.is_in_combat(object)
+                && !self.world.is_dead(object)
+                && !self.world.is_dialogue_participant(object);
             if fighting != tracked.ready_on {
                 // The stance clip stays while it blends out (see `Play::update_stance`)
                 if fighting {
@@ -1864,8 +1867,11 @@ impl Play {
                 }
                 self.tracked[ti].ready_on = fighting;
             }
-            // The weapons follow the creature's draw state (combat, a cutscene's track, or CommandUnsheatheWeapons
-            // from a script), not only the stance: `draw_weapons` returns at once when the model already shows it.
+            // Timed cutscene tracks own the draw state directly. They use the authored body tracks
+            // rather than queuing a second draw animation through the combat state machine.
+            if self.world.cutscene_weapons(object).is_some() {
+                continue;
+            }
             let drawn =
                 fighting || (self.world.weapons_unsheathed(object) && !self.world.is_dead(object));
             self.draw_weapons(ti, drawn);

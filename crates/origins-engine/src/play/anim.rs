@@ -18,7 +18,7 @@ use dragonage::game_state::{PlayKind, SoundRequest};
 use glam::{Mat4, Quat, Vec3};
 use nwscript::ObjectId;
 use render::anim_dragonage::{
-    death_root_pose, skin_palette_layers_planned, stationary_root_pose, AnimData, Mat4 as Bone,
+    death_root_pose, locomotion_root_pose, skin_palette_layers_planned, stationary_root_pose, AnimData, Mat4 as Bone,
     RootPose, Skeleton, SkinPlan, MAT4_IDENTITY,
 };
 use viewer::assets;
@@ -494,6 +494,8 @@ impl Play {
             scene.palette.len(),
             scene.poses.len(),
         );
+        let held_cut = self.talk.as_ref().and_then(|talk| talk.held_cut.as_ref())
+            .filter(|_| self.cutscene.is_none());
         profile::time("transforms", || {
             for tracked in &mut self.tracked {
                 if !tracked.moves() {
@@ -505,7 +507,9 @@ impl Play {
                     }
                     continue;
                 };
-                let model = node_local(object.position, object.orientation);
+                let model = held_cut
+                    .and_then(|cut| cut.actor_transform(tracked.object))
+                    .unwrap_or_else(|| node_local(object.position, object.orientation));
                 if tracked.last == Some(model) {
                     continue;
                 }
@@ -518,12 +522,12 @@ impl Play {
         live.renderer.set_dialogue_lighting(self.talk.is_some());
         live.renderer
             .set_cinematic_lighting(self.cutscene.is_some() || self.talk.is_some());
-        live.renderer.set_dof(
-            self.cutscene
-                .as_ref()
-                .and_then(|c| c.dof(self.size))
-                .or_else(|| self.talk_dof(self.size)),
-        );
+        let presentation = self.cutscene.as_ref().or_else(|| self.talk.as_ref()?.held_cut.as_ref());
+        let dof = match presentation.filter(|cut| cut.has_camera()) {
+            Some(cut) => cut.dof(self.size),
+            None => self.talk_dof(self.size),
+        };
+        live.renderer.set_dof(dof);
         live.renderer.set_point_override(
             self.cutscene
                 .as_ref()
@@ -564,11 +568,15 @@ impl Play {
         live.renderer
             .set_motion_blur(self.cutscene.as_ref().and_then(|c| c.motion_blur()));
         let mut contacts = Vec::new();
-        let candidates: Vec<(Vec3, f32)> = if live.renderer.actor_contacts_enabled() && self.cutscene.is_none() {
+        let lead = self.lead();
+        let contact_focus = self.world.object(lead)
+            .map_or(view.eye, |actor| Vec3::from(actor.position));
+        let candidates: Vec<(ObjectId, Vec3, f32)> = if live.renderer.actor_contacts_enabled() && self.cutscene.is_none() {
             self.tracked.iter().filter(|tracked| {
                 matches!(tracked.kind, InstanceKind::Hero | InstanceKind::Follower(_) | InstanceKind::Creature(_))
                     && !tracked.draws.is_empty() && !tracked.poses.is_empty()
                     && !self.world.is_cutscene_hidden(tracked.object)
+                    && !held_cut.is_some_and(|cut| cut.actor_hidden(tracked.object))
                     && !self.world.is_dead(tracked.object)
                     && self.world.creature_alpha(tracked.object) > 0.0
                     && !self.acting.get(&tracked.object).is_some_and(|a| a.dying)
@@ -580,11 +588,13 @@ impl Play {
                     let casts = tracked.draws.iter().filter(|(i, _)| scene.draws.get(*i).is_some_and(|d| d.cast_shadow)).count();
                     eprintln!("actor identity: {tag}, object {:?}, kind {:?}, position {:?}, cast draws {casts}/{}", tracked.object, tracked.kind, m.transform_point3(Vec3::ZERO), tracked.draws.len());
                 }
-                (m.transform_point3(Vec3::ZERO), (size * m.x_axis.length() * 0.18).clamp(0.2, 0.7))
-            })).filter(|&(p, _)| view.frustum.intersects_sphere(p, 1.0)).collect()
+                (tracked.object, m.transform_point3(Vec3::ZERO), (size * m.x_axis.length() * 0.18).clamp(0.2, 0.7))
+            })).filter(|&(object, p, _)| {
+                object == lead || view.frustum.intersects_sphere(p, 4.0)
+            }).collect()
         } else { Vec::new() };
         if let Some(collision) = if candidates.is_empty() { None } else { self.world.area_collision() } {
-            for (p, radius) in candidates {
+            for (object, p, radius) in candidates {
                 let floor = collision.floor_height(p.x, p.y, p.z + 0.1);
                 if std::env::var_os("ORIGINS_ACTOR_CONTACT_LOG").is_some() {
                     eprintln!("actor contact candidate: {p:?}, floor {floor:?}, radius {radius}");
@@ -593,29 +603,54 @@ impl Play {
                 // Only actors close to collision ground can make contact. This is an
                 // approximation of the footprint, not a posed-foot or visibility test.
                 if (p.z - z).abs() <= 0.15 {
-                    contacts.push((p.distance_squared(view.eye), [p.x, p.y, z, radius]));
+                    contacts.push((object != lead, p.distance_squared(contact_focus), [p.x, p.y, z, radius]));
                 }
             }
         }
-        contacts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        contacts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         if std::env::var_os("ORIGINS_ACTOR_CONTACT_LOG").is_some() {
             eprintln!("actor contacts: {:?}", contacts);
         }
-        live.renderer.set_actor_contacts(contacts.into_iter().take(16).map(|(_, p)| p).collect());
+        live.renderer.set_actor_contacts(contacts.into_iter().take(16).map(|(_, _, p)| p).collect());
         if scene.poses.is_empty() {
             return;
         }
-        let driven = self
-            .cutscene
-            .as_ref()
-            .map(|c| c.driven_poses())
-            .unwrap_or_default();
+        let driven = presentation.map(|cut| cut.driven_poses()).unwrap_or_default();
         self.pose_models(live, scene, view, elapsed, &driven);
         self.pose_census(scene);
-        if let Some(cutscene) = &self.cutscene {
+        if let Some(cutscene) = self.cutscene.as_ref().or_else(|| self.talk.as_ref()?.held_cut.as_ref()) {
             profile::time("cutscene pose", || {
                 cutscene.pose(live, scene, &mut self.mirror);
             });
+        }
+        self.place_equipped_bowstrings(live, scene);
+    }
+
+    fn place_equipped_bowstrings(&self, live: &Live<'_>, scene: &Scene) {
+        let draw_hand = crate::vfx_play::HookRef { name: "Prop01".into(), part: None, slot: None };
+        let cut = self.cutscene.as_ref().or_else(|| self.talk.as_ref()?.held_cut.as_ref());
+        for tracked in &self.tracked {
+            for weapon in &tracked.weapon_hooks {
+                let Some(string) = &weapon.bowstring else { continue };
+                let placement = tracked.last.filter(|_| !live.renderer.is_hidden(live.scene, string.bow_draw))
+                    .and_then(|actor| Some(actor * weapon_local(weapon, &self.mirror, scene)?));
+                let nock = if placement.is_none() || weapon.sheathed {
+                    None
+                } else if let Some(cut) = cut {
+                    cut.equipped_bow_nock(tracked.object)
+                } else {
+                    self.acting.get(&tracked.object).and_then(|acting| {
+                        let release = acting.bow_string_release?;
+                        let (_, time, _) = acting.at(self.elapsed)?;
+                        if time >= release {
+                            return None;
+                        }
+                        hook_world(&self.tracked, &self.mirror, scene, tracked.object, &draw_hand)
+                            .map(|frame| frame.w_axis.truncate())
+                    })
+                };
+                string.place(live, placement, nock);
+            }
         }
     }
 
@@ -674,7 +709,23 @@ impl Play {
                     _ => anim_events::CREATURE_STEPS.to_owned(),
                 };
                 let before = tracked.loco.travelled - moved;
-                let steps = anim_events::footfalls(before, tracked.loco.travelled, stride);
+                let (clip, contacts, speed) = if tracked.loco.running {
+                    match &tracked.gait.run {
+                        Some(clip) => (clip, &tracked.gait.run_contacts, tracked.gait.run_speed),
+                        None => (&self.locomotion.run, &self.locomotion.run_contacts, 0.0),
+                    }
+                } else {
+                    match &tracked.gait.walk {
+                        Some(clip) => (clip, &tracked.gait.walk_contacts, tracked.gait.walk_speed),
+                        None => (&self.locomotion.walk, &self.locomotion.walk_contacts, 0.0),
+                    }
+                };
+                let seconds_per_metre = if speed > 0.0 { 1.0 / speed } else { clip.duration / stride };
+                let steps = if contacts.is_empty() {
+                    anim_events::footfalls(before, tracked.loco.travelled, stride)
+                } else {
+                    anim_events::clip_contacts(before * seconds_per_metre, tracked.loco.travelled * seconds_per_metre, clip.duration, contacts)
+                };
                 if moved > TELEPORT_MOVE {
                     // A placement (`0x6b5ef0`) stores the query's byte unconditionally: 0 on a miss.
                     tracked.loco.surface = 0;
@@ -761,9 +812,13 @@ impl Play {
         let Some(tree) = trees.movement.as_deref() else {
             return Gait::default();
         };
+        let walk = self.anim.in_tree(tree, "walkf");
+        let run = self.anim.in_tree(tree, "runf");
         Gait {
-            walk: self.anim.in_tree(tree, "walkf").map(|f| f.clip),
-            run: self.anim.in_tree(tree, "runf").map(|f| f.clip),
+            walk_contacts: walk.as_ref().map_or_else(Vec::new, |f| crate::combat_anim::foot_contacts(&self.rm, &f.ani)),
+            run_contacts: run.as_ref().map_or_else(Vec::new, |f| crate::combat_anim::foot_contacts(&self.rm, &f.ani)),
+            walk: walk.map(|f| f.clip),
+            run: run.map(|f| f.clip),
             walk_speed: trees.walk_speed,
             run_speed: trees.run_speed,
         }
@@ -1225,6 +1280,8 @@ impl Play {
         due.clear();
         let shadow_regions = live.renderer.needs_offscreen_shadow_poses(live.scene)
             .then(|| live.renderer.shadow_pose_regions(live.scene, view.view_proj));
+        let held_cut = self.talk.as_ref().and_then(|talk| talk.held_cut.as_ref())
+            .filter(|_| self.cutscene.is_none());
         for tracked in &self.tracked {
             if tracked.poses.is_empty() {
                 continue;
@@ -1253,6 +1310,7 @@ impl Play {
                 !matches!(tracked.kind, InstanceKind::Creature(_) | InstanceKind::Follower(_)) || object.active
             })
                 && !self.world.is_cutscene_hidden(tracked.object)
+                && !held_cut.is_some_and(|cut| cut.actor_hidden(tracked.object))
                 // A transparency effect (type 10) at alpha 0 hides the models (the summon scripts' 0.75 s); partial alpha
                 // is not blended: the creature draw has no alpha pass, so only the invisible end is shown (GUESSED)
                 && self.world.creature_alpha(tracked.object) > 0.0;
@@ -1263,7 +1321,16 @@ impl Play {
             for &(draw, _) in &tracked.draws {
                 live.set_hidden(draw, !needed);
             }
-            if needed && tracked.trees.sheathes {
+            let hands = self.world
+                .cutscene_weapons(tracked.object)
+                .or_else(|| held_cut?.actor_weapons(tracked.object));
+            if let Some(hands) = hands.filter(|_| needed) {
+                for &(draw, slot) in &tracked.weapon_slots {
+                    if let Some(&drawn) = hands.get(slot as usize) {
+                        live.set_hidden(draw, drawn == tracked.sheathed.contains(&draw));
+                    }
+                }
+            } else if needed && tracked.trees.sheathes {
                 for &draw in &tracked.sheathed {
                     live.set_hidden(draw, tracked.drawn);
                 }
@@ -1803,7 +1870,15 @@ impl Play {
         }
         if loco.blend > 1e-3 {
             let (clip, t) = self.locomotion_clip(tracked);
+            root = locomotion_root_pose(&anim.skeleton, &clip, t, loco.blend).or(root);
             layers.push((Some(clip), t, loco.blend));
+        }
+        if let Some((talk, (clip, speed))) = self.talk.as_ref().and_then(|talk| {
+            talk.stage_poses.get(&tracked.object).map(|pose| (talk, pose))
+        }) {
+            let time = wrap(talk.line_clock * speed, clip.duration);
+            root = death_root_pose(&anim.skeleton, &anim.clip, clip, time, 1.0);
+            layers.push((Some(clip.clone()), time, 1.0));
         }
         // The state a new one replaced fades out under the new one, which fades in over it
         let fading = self
@@ -2840,6 +2915,7 @@ mod tests {
             bind: glam::Mat4::IDENTITY,
             hooks,
             trail: None,
+            bowstring: None,
         }
     }
 

@@ -585,9 +585,8 @@ pub struct World {
     /// The objects a cutscene's show-and-hide track hid (`set_cutscene_hidden`). The play does not
     /// draw them while they are in it.
     pub(crate) cutscene_hidden: HashSet<ObjectId>,
-    /// The creatures a cutscene's draw-weapon track (type 41) has armed (`set_cutscene_armed`): they stand ready with
-    /// their weapons out, as in combat, until the track holsters them or the cutscene ends.
-    pub(crate) cutscene_armed: HashSet<ObjectId>,
+    /// Authored draw state of each hand while a cutscene controls the weapons (track 41).
+    pub(crate) cutscene_weapons: HashMap<ObjectId, [bool; 2]>,
     /// The notification area's alerts (see `alerts`). Not saved: an alert lasts a few seconds.
     pub(crate) alerts: crate::alerts::AlertState,
     /// Events dispatched, in order, for the ordering tests.
@@ -682,7 +681,7 @@ impl World {
             visited_waypoints: Default::default(),
             visited_sounds: Default::default(),
             cutscene_hidden: HashSet::default(),
-            cutscene_armed: HashSet::default(),
+            cutscene_weapons: HashMap::default(),
             alerts: crate::alerts::AlertState::default(),
             #[cfg(test)]
             dispatched: Vec::new(),
@@ -770,6 +769,12 @@ impl World {
         if !running {
             self.script.state.dialogue_participants = None;
         }
+    }
+
+    /// Whether this creature is one of the foreground conversation's participants.
+    pub fn is_dialogue_participant(&self, object: ObjectId) -> bool {
+        self.script.state.talking && self.script.state.dialogue_participants
+            .is_some_and(|actors| actors.contains(&object))
     }
 
     /// Begin the foreground conversation with the actors passed to BeginConversation.

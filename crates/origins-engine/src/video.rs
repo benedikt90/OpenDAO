@@ -128,6 +128,15 @@ pub struct VideoPlayer {
     surface: Option<VideoSurface>,
 }
 
+/// The time covered by a movie on an authored cutscene timeline.
+pub(crate) fn duration(rm: &ResMan, name: &str) -> Option<f32> {
+    let ty = filetype::from_extension("bik")?;
+    let decoder = BinkDecoder::open(rm.get(name, ty).ok()?).ok()?;
+    let info = decoder.info();
+    let seconds = (f64::from(info.frame_count) / info.fps()) as f32;
+    (seconds.is_finite() && seconds > 0.0).then_some(seconds)
+}
+
 impl VideoPlayer {
     /// Open movie `name` from the game data. Its audio plays through `audio` when given.
     pub fn open(rm: &ResMan, name: &str, audio: Option<Commands>) -> Result<VideoPlayer> {
@@ -712,6 +721,7 @@ pub fn play_window(
         eye: Vec3::ZERO,
         yaw: 0.0,
         pitch: 0.0,
+        roll: 0.0,
         near: 0.1,
         far: 1000.0,
         projection: viewer::camera::Projection::Perspective,

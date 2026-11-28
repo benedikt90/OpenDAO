@@ -771,18 +771,17 @@ impl World {
         self.cutscene_hidden.contains(&id)
     }
 
-    /// A cutscene's draw-weapon track (type 41): the creature has its weapons out, or holstered.
-    pub fn set_cutscene_armed(&mut self, id: ObjectId, armed: bool) {
-        if armed {
-            self.cutscene_armed.insert(id);
+    /// Override a creature's main-hand and off-hand draw states until the scene releases it.
+    pub fn set_cutscene_weapons(&mut self, id: ObjectId, hands: Option<[bool; 2]>) {
+        if let Some(hands) = hands {
+            self.cutscene_weapons.insert(id, hands);
         } else {
-            self.cutscene_armed.remove(&id);
+            self.cutscene_weapons.remove(&id);
         }
     }
 
-    /// Whether a cutscene has creature `id` stand with its weapons out.
-    pub fn is_cutscene_armed(&self, id: ObjectId) -> bool {
-        self.cutscene_armed.contains(&id)
+    pub fn cutscene_weapons(&self, id: ObjectId) -> Option<[bool; 2]> {
+        self.cutscene_weapons.get(&id).copied()
     }
 
     /// Every creature of the current area, the area file's instances (with their `are_index`) and the run-time ones, in
@@ -2608,15 +2607,17 @@ mod real_data {
     }
 
     #[test]
-    fn a_cutscene_arms_a_creature_until_it_holsters_it() {
+    fn a_cutscene_controls_the_two_hands_until_it_releases_them() {
         let resources =
             std::sync::Arc::new(aurora::resman::ResMan::new(aurora::hash::HashAlgo::Fnv64));
         let mut world = World::new(resources);
         let id = ObjectId(5);
-        assert!(!world.is_cutscene_armed(id));
-        world.set_cutscene_armed(id, true);
-        assert!(world.is_cutscene_armed(id));
-        world.set_cutscene_armed(id, false);
-        assert!(!world.is_cutscene_armed(id));
+        assert_eq!(world.cutscene_weapons(id), None);
+        world.set_cutscene_weapons(id, Some([true, false]));
+        assert_eq!(world.cutscene_weapons(id), Some([true, false]));
+        world.set_cutscene_weapons(id, Some([false, false]));
+        assert_eq!(world.cutscene_weapons(id), Some([false, false]));
+        world.set_cutscene_weapons(id, None);
+        assert_eq!(world.cutscene_weapons(id), None);
     }
 }

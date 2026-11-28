@@ -5,7 +5,8 @@
 //!   and boots instead. Each is replaced by the equipped item's model: the chest for the torso,
 //!   then the gloves and the boots, which are left out under clothing (armour type 5) because the
 //!   clothing covers them. A `P` row with its own `ModelName` keeps it as the torso, as in the C++;
-//! - the helm is the equipped head item's model. Under a helm the hair is left out;
+//! - the helm is the equipped head item's model. Open helmets cover hair; full-face
+//!   helmets keep only the eyes, as declared by the variation worksheet;
 //! - the head is the part list of the creature's `HeadMorph` (a `.mor`), or else the parts of its
 //!   `Head`, `Eyes`, `Hair` and `Beard` sheets with its `PartList` variations;
 //! - the idle is the `pause` state of the row's animation tree (`ModelTree`, an ANB file), which
@@ -57,7 +58,7 @@ const WORKSHEET_BODY_TINTS: u32 = 88;
 const WORKSHEET_MATERIAL_TYPES: u32 = 89;
 /// Worksheet index of the weapon parts (`Weapon Parts`, `weaponparts`), in `m2da_base`. A row is
 /// a hand or a back position, with the skeleton node it hangs from (`AttachNode`).
-const WORKSHEET_WEAPON_PARTS: u32 = 91;
+pub(crate) const WORKSHEET_WEAPON_PARTS: u32 = 91;
 /// Naked rows of the naked worksheet: torso, gloves and boots.
 const NAKED_TORSO: u32 = 0;
 const NAKED_GLOVES: u32 = 1;
@@ -72,9 +73,11 @@ const SLOT_MAIN_HAND: u32 = 0;
 const SLOT_OFF_HAND: u32 = 1;
 /// The weapon set a creature draws: `SetNumber` -1 (none) or 0 is the first set. The second set
 /// (1) is not drawn, as the creature wields its first.
-const WEAPON_SET_FIRST: [i64; 2] = [-1, 0];
+pub(crate) const WEAPON_SET_FIRST: [i64; 2] = [-1, 0];
 /// Armour type of clothing, which covers the hands and feet.
 const ARMOR_CLOTHING: i64 = 5;
+/// The part of a head morph that contains the eyes.
+const HEAD_EYES_PART: usize = 1;
 /// The part of a head morph that is the hair (`kHairPart`).
 const HEAD_HAIR_PART: usize = 2;
 /// The sheet columns of the head parts, in `PartList` order, with the `PartVariation` of each.
@@ -298,13 +301,17 @@ impl TintClass {
     fn matches(self, material: &str) -> bool {
         let material = material.to_ascii_lowercase();
         match self {
-            TintClass::Skin => ["hed", "bas", "ulm"]
+            // The shared bald scalp (`PN_HAR_BLD`) uses Face.mat and its own skin tint mask,
+            // despite the `har` name. It is skin, not the packed-strand hair material.
+            TintClass::Skin => ["hed", "bas", "ulm", "har_bld"]
                 .iter()
                 .any(|word| material.contains(word)),
             TintClass::Eyes => material.contains("eye"),
             // A beard is a hair material too (`PM_BRD_ALL`, a HairAlpha with the lilac `um_brd`
             // cards), so it takes the hair tint as well.
-            TintClass::Hair => material.contains("har") || material.contains("brd"),
+            TintClass::Hair => {
+                !material.contains("har_bld") && (material.contains("har") || material.contains("brd"))
+            },
         }
     }
 }
@@ -349,22 +356,22 @@ pub fn creature_models(
             let (torso, armor) = if !body.is_empty() && model_exists(rm, body) {
                 (Some(body.to_owned()), 0)
             } else {
-                let (chest, armor) = equipped_model(rm, sheets, creature, &prefix, SLOT_CHEST);
-                let torso = match chest {
+                let chest = equipped_model(rm, sheets, creature, &prefix, SLOT_CHEST);
+                let torso = match chest.name {
                     Some(name) if model_exists(rm, &name) => Some(name),
                     _ => naked_part(sheets, &prefix, NAKED_TORSO),
                 };
-                (torso, armor)
+                (torso, chest.armor)
             };
             names.extend(torso);
             if armor != ARMOR_CLOTHING {
-                let (gloves, _) = equipped_model(rm, sheets, creature, &prefix, SLOT_GLOVES);
-                names.extend(match gloves {
+                let gloves = equipped_model(rm, sheets, creature, &prefix, SLOT_GLOVES);
+                names.extend(match gloves.name {
                     Some(name) if model_exists(rm, &name) => Some(name),
                     _ => naked_part(sheets, &prefix, NAKED_GLOVES),
                 });
-                let (boots, _) = equipped_model(rm, sheets, creature, &prefix, SLOT_BOOTS);
-                names.extend(match boots {
+                let boots = equipped_model(rm, sheets, creature, &prefix, SLOT_BOOTS);
+                names.extend(match boots.name {
                     Some(name) if model_exists(rm, &name) => Some(name),
                     _ => naked_part(sheets, &prefix, NAKED_BOOTS),
                 });
@@ -373,10 +380,8 @@ pub fn creature_models(
         _ => return None,
     }
 
-    let helm = match equipped_model(rm, sheets, creature, &prefix, SLOT_HEAD).0 {
-        Some(name) if model_exists(rm, &name) => Some(name),
-        _ => None,
-    };
+    let headgear = equipped_model(rm, sheets, creature, &prefix, SLOT_HEAD);
+    let helm = headgear.name.filter(|name| model_exists(rm, name));
     // A decapitated creature (appearance flag 16325) draws no head, hair, beard or helm. GUESSED: the exe's mechanism is
     // unread (no string names it; the gore is the `mml_tGoreMap` / `mml_fGoreThreshold` material pair), and the install
     // ships no stump model, so the neck is left open.
@@ -387,8 +392,13 @@ pub fn creature_models(
     if humanoid_body {
         names.extend(helm.clone());
         if !decapitated {
+            let coverage = match (&helm, headgear.full_face) {
+                (None, _) => HeadgearCoverage::None,
+                (Some(_), false) => HeadgearCoverage::Partial,
+                (Some(_), true) => HeadgearCoverage::FullFace,
+            };
             let (head, head_tints, head_shape) =
-                head_parts(rm, sheets, &row, &prefix, creature, helm.is_none());
+                head_parts(rm, sheets, &row, &prefix, creature, coverage);
             names.extend(head);
             tints = head_tints;
             shape = head_shape;
@@ -596,7 +606,7 @@ fn heraldry_file(rm: &ResMan, id: u64) -> Option<String> {
 
 /// The skeleton node of the weapon part row `id` (its `AttachNode`, such as `Prop01`). `None` for
 /// the rows with no node, which are the unused and the cut ones.
-fn attach_node_of(parts: &Table, id: i32) -> Option<String> {
+pub(crate) fn attach_node_of(parts: &Table, id: i32) -> Option<String> {
     let row = parts.find_row("ID", &id.to_string())?;
     (!row.is_empty("AttachNode")).then(|| row.string("AttachNode").to_owned())
 }
@@ -624,34 +634,41 @@ fn model_exists(rm: &ResMan, name: &str) -> bool {
 /// The model of the item equipped in `slot` (`Creature::findEquipModel`), and the armour type of
 /// the item's base item. The model is that of the first item whose variation resolves; its
 /// existence is for the caller to check, as in the C++.
+#[derive(Debug, Default)]
+struct ItemPart {
+    name: Option<String>,
+    armor: i64,
+    full_face: bool,
+}
+
 fn equipped_model(
     rm: &ResMan,
     sheets: &mut Sheets<'_>,
     creature: &Creature,
     prefix: &str,
     slot: u32,
-) -> (Option<String>, i64) {
-    let mut armor = 0;
+) -> ItemPart {
+    let mut result = ItemPart::default();
     for item in creature.equipped.iter().filter(|item| item.slot == slot) {
-        let Some((item_armor, name)) = item_part(rm, sheets, &item.template_resref, prefix) else {
+        let Some(part) = item_part(rm, sheets, &item.template_resref, prefix) else {
             continue;
         };
-        armor = item_armor;
-        if let Some(name) = name {
-            return (Some(name), armor);
+        result = part;
+        if result.name.is_some() {
+            break;
         }
     }
-    (None, armor)
+    result
 }
 
-/// The armour type of the item blueprint `resref`, and the model of its variation. `None` if the
+/// The armour type and model variation of the item blueprint `resref`. `None` if the
 /// blueprint or its base item cannot be read.
 fn item_part(
     rm: &ResMan,
     sheets: &mut Sheets<'_>,
     resref: &str,
     prefix: &str,
-) -> Option<(i64, Option<String>)> {
+) -> Option<ItemPart> {
     let uti = filetype::from_extension("uti")?;
     let data = rm.get(resref, uti).ok()?;
     let gff = Gff3::parse_expecting(&data, UTI_TYPE).ok()?;
@@ -663,21 +680,38 @@ fn item_part(
     let base = items.find_row("ID", &base_item.to_string())?;
     let armor = base.int("ArmorType") as i64;
     let sheet_id = base.int("Variation_Worksheet");
-    let name = if sheet_id > 0 {
-        sheets.by_id(sheet_id as u32).and_then(|sheet| {
-            let part = sheet.find_row("ID", &variation.to_string())?;
-            part_name(prefix, &part)
-        })
-    } else {
-        None
-    };
-    Some((armor, name))
+    let part = (sheet_id > 0)
+        .then(|| sheets.by_id(sheet_id as u32))
+        .flatten()
+        .and_then(|sheet| {
+            let row = sheet.find_row("ID", &variation.to_string())?;
+            Some((part_name(prefix, &row), row.int("FullFace") != 0))
+        });
+    let (name, full_face) = part.unwrap_or_default();
+    Some(ItemPart { name, armor, full_face })
 }
 
 /// The naked part `index` of the naked worksheet, with the creature's prefix.
 fn naked_part(sheets: &mut Sheets<'_>, prefix: &str, index: u32) -> Option<String> {
     let naked = sheets.by_id(WORKSHEET_NAKED)?;
     part_name(prefix, &naked.row(index as usize)?)
+}
+
+#[derive(Clone, Copy)]
+enum HeadgearCoverage {
+    None,
+    Partial,
+    FullFace,
+}
+
+impl HeadgearCoverage {
+    fn allows(self, part: usize) -> bool {
+        match self {
+            Self::None => true,
+            Self::Partial => part != HEAD_HAIR_PART,
+            Self::FullFace => part == HEAD_EYES_PART,
+        }
+    }
 }
 
 /// The head parts of a humanoid, without the hair under a helm, and the tints of the head. A
@@ -689,7 +723,7 @@ fn head_parts(
     row: &Row<'_>,
     prefix: &str,
     creature: &Creature,
-    load_hair: bool,
+    coverage: HeadgearCoverage,
 ) -> (Vec<String>, Vec<HeadTint>, Option<HeadShape>) {
     let Some(data) = creature.appearance_data.as_ref() else {
         return (Vec::new(), Vec::new(), None);
@@ -699,7 +733,7 @@ fn head_parts(
             .head_parts
             .iter()
             .enumerate()
-            .filter(|&(index, part)| !part.is_empty() && (index != HEAD_HAIR_PART || load_hair))
+            .filter(|&(index, part)| !part.is_empty() && coverage.allows(index))
             .map(|(_, part)| part.clone())
             .collect();
         let mut tints = node_tints(&data.head_nodes);
@@ -713,7 +747,7 @@ fn head_parts(
             .parts
             .into_iter()
             .enumerate()
-            .filter(|&(index, ref part)| !part.is_empty() && (index != HEAD_HAIR_PART || load_hair))
+            .filter(|&(index, ref part)| !part.is_empty() && coverage.allows(index))
             .map(|(_, part)| part)
             .collect();
         return (parts, tints, HeadShape::of_nodes(&morph.nodes));
@@ -722,7 +756,7 @@ fn head_parts(
     let mut names = Vec::new();
     for (i, column) in SHEET_COLUMNS.iter().enumerate() {
         let sheet_id = row.int(*column);
-        if sheet_id <= 0 || (i == HEAD_HAIR_PART && !load_hair) {
+        if sheet_id <= 0 || !coverage.allows(i) {
             continue;
         }
         let Some(Some(variation)) = data.part_variations.get(i).copied() else {
@@ -970,6 +1004,38 @@ impl HeadShape {
     }
 }
 
+/// The eye joints' model-space bind frames, used to match eye surfaces with different UVs.
+fn eye_bind_frames(skeleton: &Skeleton) -> Option<[Mat4; 2]> {
+    let frame = |name: &str| {
+        let bone = skeleton.nodes.iter()
+            .find(|node| node.name.eq_ignore_ascii_case(name))?
+            .bone?;
+        Some(Mat4::from_cols_array(skeleton.inverse_bind.get(bone)?).inverse())
+    };
+    Some([frame("Eye_Left")?, frame("Eye_Right")?])
+}
+
+/// Find distinct surface vertices in the reference eye, weighted by distance.
+fn nearby_eye_vertices(at: Vec3, vertices: &[viewer::scene::Vertex]) -> Vec<(usize, f32)> {
+    let mut nearest = [(usize::MAX, f32::INFINITY); 3];
+    for (i, vertex) in vertices.iter().enumerate() {
+        let distance = at.distance_squared(Vec3::from(vertex.position));
+        if distance < nearest[2].1 {
+            if nearest.iter().any(|&(other, _)| {
+                other != usize::MAX && vertices[other].position == vertex.position
+            }) {
+                continue;
+            }
+            nearest[2] = (i, distance);
+            nearest.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        }
+    }
+    nearest.into_iter()
+        .filter(|(i, _)| *i != usize::MAX)
+        .map(|(i, distance)| (i, distance.max(1e-10).recip()))
+        .collect()
+}
+
 /// The head the shape targets of a preset (`.mop`, label 23018) make, as the nodes of a head morph (pass 653).
 ///
 /// `targets` are (mesh name, weight): head meshes (`UH_JAW_03a_0`) of the face, of the eyes (`UEM_EYE_04a_0`) and of
@@ -980,7 +1046,8 @@ impl HeadShape {
 /// meshes' vertices correspond (the targets have 2196 to 2262 vertices, the head 2282, the base 2208, and the same
 /// count is not the same order), here by the first texture coordinate: a head vertex takes the base and each target
 /// vertex that has its uv0 (the nearest one where the uv repeats at a split vertex), a target with no such vertex
-/// moves it by nothing. `parts` are the head's model names, whose face, eye and lash draws are the meshes moved.
+/// uses the corresponding eye surface when the eye atlas has changed. `parts` names the head's
+/// models, whose face, eye and lash draws are moved.
 /// Nodes with a vertex stream per draw that was moved, none when no target loads.
 pub fn preset_shape_nodes(
     rm: &ResMan,
@@ -1017,6 +1084,7 @@ pub fn preset_shape_nodes(
         base: bool,
         vertices: Vec<viewer::scene::Vertex>,
         face_bones: HashMap<String, [f32; 3]>,
+        eye_frames: Option<[Mat4; 2]>,
     }
     let class_of = |material: &str| {
         let material = material.to_ascii_lowercase();
@@ -1036,6 +1104,12 @@ pub fn preset_shape_nodes(
             let (mut scene, skeleton) =
                 viewer::assets::load_model_with_skeleton(rm, &name.to_ascii_lowercase()).ok()?;
             let draw = std::mem::take(&mut scene.draws).into_iter().next()?;
+            let class = class_of(&draw.material)?;
+            let eye_frames = if class == "EyesM1" {
+                skeleton.as_ref().and_then(eye_bind_frames)
+            } else {
+                None
+            };
             let mut face_bones = HashMap::default();
             if let Some(skeleton) = skeleton {
                 let mut head_branch = Vec::with_capacity(skeleton.nodes.len());
@@ -1048,17 +1122,20 @@ pub fn preset_shape_nodes(
                 }
             }
             Some(Target {
-                class: class_of(&draw.material)?,
+                class,
                 weight: *weight,
                 base: name.to_ascii_lowercase().contains("_bas"),
                 vertices: draw.vertices,
                 face_bones,
+                eye_frames,
             })
         })
         .collect();
     let mut nodes = Vec::new();
     for part in parts.iter().filter(|p| !p.is_empty()) {
-        let Ok(scene) = viewer::assets::load_model_scene(rm, &part.to_ascii_lowercase()) else {
+        let Ok((scene, skeleton)) =
+            viewer::assets::load_model_with_skeleton(rm, &part.to_ascii_lowercase())
+        else {
             continue;
         };
         for draw in &scene.draws {
@@ -1075,26 +1152,42 @@ pub fn preset_shape_nodes(
                     (t.class == class && !t.base && t.weight != 0.0).then(|| by_uv(&t.vertices))
                 })
                 .collect();
-            let vertices = draw
-                .vertices
-                .iter()
-                .map(|v| {
-                    let mut out = v.position;
-                    let Some(b) = nearest(&base_map, &base.vertices, key(v), v.position) else {
-                        return out;
-                    };
-                    let at = base.vertices[b].position;
-                    for (t, map) in loaded.iter().zip(&target_maps) {
-                        let Some(map) = map else { continue };
-                        if let Some(i) = nearest(map, &t.vertices, key(v), at) {
-                            for k in 0..3 {
-                                out[k] += t.weight * (t.vertices[i].position[k] - at[k]);
-                            }
-                        }
+            let eye_frames = base
+                .eye_frames
+                .as_ref()
+                .zip(skeleton.as_ref().and_then(eye_bind_frames));
+            let deltas: Vec<_> = base.vertices.iter().map(|vertex| {
+                let mut delta = Vec3::ZERO;
+                for (target, map) in loaded.iter().zip(&target_maps) {
+                    let Some(map) = map else { continue };
+                    if let Some(i) = nearest(map, &target.vertices, key(vertex), vertex.position) {
+                        delta += (Vec3::from(target.vertices[i].position) - Vec3::from(vertex.position))
+                            * target.weight;
                     }
-                    out
-                })
-                .collect();
+                }
+                delta
+            }).collect();
+            let vertices = draw.vertices.iter().map(|vertex| {
+                let position = Vec3::from(vertex.position);
+                let delta = if let Some(i) = nearest(&base_map, &base.vertices, key(vertex), vertex.position) {
+                    deltas[i]
+                } else if let Some((reference, creature)) = &eye_frames {
+                    // The character eye models can use an atlas with no shared UVs at all.
+                    // Blend the authored displacements of the closest points around the same eye.
+                    let [left, right] =
+                        creature.map(|frame| position.distance_squared(frame.w_axis.truncate()));
+                    let side = usize::from(right < left);
+                    let to_reference = reference[side] * creature[side].inverse();
+                    let point = to_reference.transform_point3(position);
+                    let samples = nearby_eye_vertices(point, &base.vertices);
+                    let weight: f32 = samples.iter().map(|(_, weight)| weight).sum();
+                    let offset: Vec3 = samples.iter().map(|&(i, w)| deltas[i] * w).sum();
+                    to_reference.inverse().transform_vector3(offset / weight.max(f32::MIN_POSITIVE))
+                } else {
+                    Vec3::ZERO
+                };
+                (position + delta).to_array()
+            }).collect();
             nodes.push(MorphTarget {
                 name: class.to_string(),
                 translation: [0.0; 3],
@@ -1512,7 +1605,8 @@ fn armour_tints(
     }
     for slot in [SLOT_CHEST, SLOT_GLOVES, SLOT_BOOTS, SLOT_HEAD] {
         for item in creature.equipped.iter().filter(|item| item.slot == slot) {
-            let Some((_, Some(model))) = item_part(rm, sheets, &item.template_resref, prefix)
+            let Some(model) = item_part(rm, sheets, &item.template_resref, prefix)
+                .and_then(|part| part.name)
             else {
                 continue;
             };
@@ -2196,9 +2290,11 @@ pub fn anb_state(rm: &ResMan, tree: &str, state: &str) -> Option<String> {
 /// Every state of animation tree `tree` that has an ani, by lower-case state name. `None` if the
 /// tree is not in the install. The tree's blend nodes (states with no ani) are left out.
 pub fn anb_states(rm: &ResMan, tree: &str) -> Option<HashMap<String, String>> {
-    let anb = filetype::from_extension("anb")?;
-    let name = tree.strip_suffix(".anb").unwrap_or(tree);
-    let data = rm.get(name, anb).ok()?;
+    let (name, extension) = match tree.rsplit_once('.') {
+        Some((name, extension @ ("anb" | "cub" | "dlb"))) => (name, extension),
+        _ => (tree, "anb"),
+    };
+    let data = rm.get(name, filetype::from_extension(extension)?).ok()?;
     let gff = Gff4::parse(data).ok()?;
     let states = gff.top_level().get_struct_list(ANB_STATES).ok()??;
     Some(
@@ -2317,6 +2413,7 @@ pub struct WeaponHooks {
     pub hooks: Vec<(u32, Mat4)>,
     /// The weapon's trail node (`wtrl`) with its bind transform from the model's root, if it has one.
     pub trail: Option<(Mat4, render::model_dragonage::WeaponTrail)>,
+    pub(crate) bowstring: Option<crate::bowstring::Bowstring>,
 }
 
 /// The crust hooks of the weapon `placed` (see [`WeaponHooks`]); no hooks if its model has none.
@@ -2358,6 +2455,7 @@ pub fn weapon_hooks(rm: &ResMan, placed: &WeaponPlacement) -> WeaponHooks {
         bind: placed.point.bind,
         hooks,
         trail,
+        bowstring: None,
     }
 }
 
@@ -2707,6 +2805,8 @@ mod tests {
         assert!(!TintClass::Hair.matches("pm_arm_medd"));
         assert!(TintClass::Eyes.matches("pn_eye_nrma"));
         assert!(TintClass::Skin.matches("uh_hed_masa"));
+        assert!(TintClass::Skin.matches("PN_HAR_BLD"));
+        assert!(!TintClass::Hair.matches("PN_HAR_BLD"));
         assert!(!TintClass::Skin.matches("pm_arm_medd"));
         assert!(!TintClass::Hair.matches("pn_glv_medd"));
         // A beard is hair-tinted, and the beard's model name has no skin word in it
@@ -3172,6 +3272,23 @@ mod tests {
                 node.map(|s| s.bind.translation)
             );
         }
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn the_human_female_preset_deforms_eyes_with_unshared_texture_coordinates() {
+        let game = std::env::var_os("DAO_PATH").expect("DAO_PATH");
+        let (rm, _) = aurora::dao::index_dao_with_names(std::path::Path::new(&game)).unwrap();
+        let mop = filetype::from_extension("mop").unwrap();
+        let preset = dragonage::chargen::HeadPreset::parse(&rm.get("hf_cps_p01", mop).unwrap())
+            .unwrap();
+        let nodes = preset_shape_nodes(&rm, &preset.parts, &preset.targets);
+        let eyes = nodes.iter().find(|node| node.name == "EyesM1").unwrap();
+        let rest = viewer::assets::load_model_scene(&rm, &preset.parts[HEAD_EYES_PART]).unwrap();
+        assert_eq!(eyes.vertices.len(), rest.draws[0].vertices.len());
+        assert!(eyes.vertices.iter().zip(&rest.draws[0].vertices).any(|(p, v)| {
+            Vec3::from(*p).distance(Vec3::from(v.position)) > 0.0005
+        }));
     }
 
     /// DUMP (pass 293): the mean offset of the morph's eye vertices on each side, against the bone moves.

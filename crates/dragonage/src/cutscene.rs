@@ -49,6 +49,9 @@ const ACTOR_MODEL: u32 = 5202;
 const ACTOR_ACTION_QUEUE: u32 = 5206;
 const ACTOR_CREATURE: u32 = 5208;
 const ACTOR_CAMERA_TARGET: u32 = 5209;
+const ACTOR_BASE_POSE: u32 = 5211;
+const ACTOR_POSE_SPEED: u32 = 5212;
+const ACTOR_CRUST_TARGET: u32 = 5640;
 const ACTOR_ORIGIN_POS: u32 = 5214;
 const ACTOR_ORIGIN_ORI: u32 = 5215;
 const ACTOR_MAPPING_TAG: u32 = 5216;
@@ -288,9 +291,63 @@ pub struct Animation {
     pub start_offset: f32,
     pub play_gad: bool,
     pub link_to_movement: f32,
+    /// Authored movement phase sampled every .033333 seconds (CUT field 5412).
+    pub movement_phase: Vec<f32>,
+    /// Authored scene-space movement keys, as time followed by XYZ (CUT field 5408).
+    pub gad_positions: Vec<(f32, [f32; 3])>,
+    /// Authored scene-space rotation keys, as time followed by XYZW (CUT field 5409).
+    pub gad_rotations: Vec<(f32, [f32; 4])>,
     pub blend_gad: bool,
     pub extend_gad: bool,
     pub apply_future_gads: bool,
+}
+
+impl Animation {
+    /// Sample the authored movement at clip time. Rotation is normalized linear interpolation
+    /// along the short arc; missing channels use zero translation or identity rotation.
+    pub fn gad_at(&self, time: f32) -> Option<([f32; 3], [f32; 4])> {
+        fn sample<const N: usize>(
+            keys: &[(f32, [f32; N])],
+            time: f32,
+            shortest: bool,
+        ) -> Option<[f32; N]> {
+            let first = keys.first()?;
+            if time <= first.0 {
+                return Some(first.1);
+            }
+            let last = keys.last()?;
+            if time >= last.0 {
+                return Some(last.1);
+            }
+            let next = keys.partition_point(|key| key.0 <= time);
+            let (a, b) = (keys[next - 1], keys[next]);
+            let f = if b.0 > a.0 {
+                (time - a.0) / (b.0 - a.0)
+            } else {
+                0.0
+            };
+            let sign = if shortest && (0..N).map(|i| a.1[i] * b.1[i]).sum::<f32>() < 0.0 {
+                -1.0
+            } else {
+                1.0
+            };
+            Some(std::array::from_fn(|i| {
+                a.1[i] + (b.1[i] * sign - a.1[i]) * f
+            }))
+        }
+        if self.gad_positions.is_empty() && self.gad_rotations.is_empty() {
+            return None;
+        }
+        let position = sample(&self.gad_positions, time, false).unwrap_or([0.0; 3]);
+        let mut rotation = sample(&self.gad_rotations, time, true).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let length = rotation.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if length > 1e-8 && length.is_finite() {
+            rotation.iter_mut().for_each(|v| *v /= length);
+        } else {
+            rotation = [0.0, 0.0, 0.0, 1.0];
+        }
+        Some((position, rotation))
+    }
 }
 
 /// Camera shake (type 20).
@@ -317,6 +374,14 @@ pub struct SpokenLine {
     pub text: TalkText,
     pub fa_head_move: i64,
     pub no_vo_ingame: bool,
+}
+
+impl SpokenLine {
+    /// The bank and talk string identifying the statement's voice and FaceFX.
+    pub fn voice(&self) -> Option<(&str, u32)> {
+        (!self.no_vo_ingame && self.text.strref != u32::MAX && !self.vobank.is_empty())
+            .then_some((self.vobank.as_str(), self.text.strref))
+    }
 }
 
 /// What a track does. The variant follows the track type.
@@ -438,8 +503,7 @@ impl Track {
     /// * the clip time is `speed * local + start_offset` (the fields at +0x60 and +0x64);
     /// * when `link_to_movement` (+0x6c) is above 0 the clip time is instead
     ///   `link_to_movement * phase + start_offset`, where `phase` is read from a table
-    ///   (+0xc8) by the fractional index of the movement; the table is not decoded, so the plain
-    ///   clip time is returned for those (unverified).
+    ///   (+0xc8, field 5412) at the fractional track-local frame, with linear interpolation.
     pub fn animation_at(&self, cut_time: f32) -> Option<AnimationSample> {
         let Action::Animation(anim) = &self.action else {
             return None;
@@ -451,9 +515,22 @@ impl Track {
             .clamp(0.0, 1.0);
         let length = (self.stop - self.start).min(UNBOUNDED);
         let local = (cut_time - self.start).min(length - 0.001).max(0.0);
+        let phase = if anim.link_to_movement > 0.0 && !anim.movement_phase.is_empty() {
+            const MOVEMENT_SAMPLE_SECONDS: f32 = 0.033333;
+            let frame = ((cut_time - self.start).max(0.0) / MOVEMENT_SAMPLE_SECONDS)
+                .min((anim.movement_phase.len() - 1) as f32);
+            let a = frame.floor() as usize;
+            let b = (a + 1).min(anim.movement_phase.len() - 1);
+            let fraction = frame.fract();
+            let phase = anim.movement_phase[a] * (1.0 - fraction)
+                + anim.movement_phase[b] * fraction;
+            phase * anim.link_to_movement
+        } else {
+            anim.speed * local
+        };
         Some(AnimationSample {
             weight,
-            clip_time: anim.speed * local + anim.start_offset,
+            clip_time: phase + anim.start_offset,
         })
     }
 }
@@ -470,6 +547,12 @@ pub struct Actor {
     pub creature: String,
     pub mapping_tag: String,
     pub camera_target: i64,
+    /// Initial pose index in the cutscene's CUB blend tree; -1 means no pose.
+    pub base_pose: Option<i64>,
+    /// Playback rate of the authored starting pose.
+    pub pose_speed: f32,
+    /// Actor ID to which this model's crust hooks attach, if supplied.
+    pub crust_target: Option<i64>,
     pub model_scale: f32,
     pub origin_pos: [f32; 3],
     pub origin_ori: [f32; 4],
@@ -529,6 +612,16 @@ pub struct Cutscene {
 }
 
 impl Cutscene {
+    /// Whether the timeline schedules this dialogue line's voice.
+    pub fn voices_line(&self, bank: &str, str_ref: u32) -> bool {
+        self.actors.iter().flat_map(|actor| &actor.tracks).any(|track| {
+            matches!(&track.action, Action::SpokenLine(line)
+                if line.voice().is_some_and(|(statement_bank, statement_ref)| {
+                    statement_ref == str_ref && statement_bank.eq_ignore_ascii_case(bank)
+                }))
+        })
+    }
+
     /// Parse a `.cut` file.
     pub fn parse(data: &[u8]) -> Result<Cutscene> {
         let gff = Gff4::parse(data.to_vec())?;
@@ -640,7 +733,69 @@ pub struct AuthoredCamera {
     pub stage: String,
 }
 
+impl Actor {
+    fn depth_of_field(&self, time: f32) -> Option<[f32; 5]> {
+        let (track, params) = self
+            .tracks
+            .iter()
+            .filter_map(|track| match &track.action {
+                Action::FrameBufferEffect { effect, params }
+                    if effect == "da_dof"
+                        && track.start <= time
+                        && (track.stop >= UNBOUNDED || time < track.stop) =>
+                {
+                    Some((track, params))
+                }
+                _ => None,
+            })
+            .max_by(|(a, _), (b, _)| a.start.total_cmp(&b.start))?;
+        let value = |name: &str, default: f32| {
+            params
+                .iter()
+                .find(|param| param.name.eq_ignore_ascii_case(name))
+                .map_or(default, |param| {
+                    usize::try_from(param.curve_index)
+                        .ok()
+                        .and_then(|index| track.curves.get(index))
+                        .map_or(param.value, |curve| curve.value_at(time))
+                })
+        };
+        Some([
+            value("FocusDistance", 1.0),
+            value("FocalRadius", 0.0),
+            value("NearFade", 1.0),
+            value("FarFade", 1.0),
+            value("MaxBlur", 1.0),
+        ])
+    }
+}
+
 impl Cutscene {
+    /// The actor named by the latest camera activation at this cut time.
+    pub fn active_camera(&self, time: f32) -> Option<&Actor> {
+        let (_, actor_id) = self
+            .actors
+            .iter()
+            .flat_map(|actor| &actor.tracks)
+            .filter(|track| track.start <= time)
+            .filter_map(|track| match track.action {
+                Action::ActiveCamera { actor_id } => Some((track.start, actor_id)),
+                _ => None,
+            })
+            .max_by(|(a, _), (b, _)| a.total_cmp(b))?;
+        self.actors.iter().find(|actor| actor.id == actor_id)
+    }
+
+    /// The active camera's depth of field, or a scene-wide track on MASTER.
+    pub fn depth_of_field(&self, camera: &Actor, time: f32) -> Option<[f32; 5]> {
+        camera.depth_of_field(time).or_else(|| {
+            self.actors
+                .iter()
+                .find(|actor| actor.name.eq_ignore_ascii_case("master"))?
+                .depth_of_field(time)
+        })
+    }
+
     /// The shot a line cut asks for at its start. The active camera is the one the first `MakeActiveCamera` track
     /// (type 11, on `MASTER`) names, else the actor `Primary Camera`; its `JumpToCamera` and `da_dof` tracks give the
     /// shot. Both cameras of a line cut carry a depth of field with no keys (the curves hold the value), which is read
@@ -680,12 +835,15 @@ impl Cutscene {
         }
         named
             .into_iter()
-            .map(|(start, camera)| (start, Self::camera_shot(camera, &self.stage)))
+            .map(|(start, camera)| (start, self.camera_shot(camera, start)))
             .collect()
     }
 
-    fn camera_shot(camera: &Actor, stage: &str) -> LineShot {
-        let mut shot = LineShot::default();
+    fn camera_shot(&self, camera: &Actor, time: f32) -> LineShot {
+        let mut shot = LineShot {
+            dof: self.depth_of_field(camera, time),
+            ..LineShot::default()
+        };
         for track in &camera.tracks {
             match &track.action {
                 Action::JumpToCamera { camera: name, .. } if shot.camera.is_empty() => {
@@ -693,28 +851,8 @@ impl Cutscene {
                     shot.place = Some(AuthoredCamera {
                         position: camera.final_pos,
                         orientation: camera.final_ori,
-                        stage: stage_resref(stage),
+                        stage: stage_resref(&self.stage),
                     });
-                }
-                Action::FrameBufferEffect { effect, params } if effect == "da_dof" => {
-                    let value = |name: &str, default: f32| {
-                        params
-                            .iter()
-                            .find(|p| p.name.eq_ignore_ascii_case(name))
-                            .map_or(default, |p| {
-                                usize::try_from(p.curve_index)
-                                    .ok()
-                                    .and_then(|i| track.curves.get(i))
-                                    .map_or(p.value, |curve| curve.value_at(0.0))
-                            })
-                    };
-                    shot.dof = Some([
-                        value("FocusDistance", 1.0),
-                        value("FocalRadius", 0.0),
-                        value("NearFade", 1.0),
-                        value("FarFade", 1.0),
-                        value("MaxBlur", 1.0),
-                    ]);
                 }
                 _ => {}
             }
@@ -807,6 +945,9 @@ fn parse_actor(s: &Struct<'_>) -> Result<Actor> {
         creature: text(s, ACTOR_CREATURE)?,
         mapping_tag: text(s, ACTOR_MAPPING_TAG)?,
         camera_target: num(s, ACTOR_CAMERA_TARGET)?,
+        base_pose: s.get_sint(ACTOR_BASE_POSE)?.filter(|&id| id >= 0),
+        pose_speed: s.get_f32(ACTOR_POSE_SPEED)?.unwrap_or(1.0),
+        crust_target: s.get_sint(ACTOR_CRUST_TARGET)?.filter(|&id| id >= 0 && id != u32::MAX as i64),
         model_scale: float(s, ACTOR_MODEL_SCALE)?,
         origin_pos: s.get_vector3(ACTOR_ORIGIN_POS)?.unwrap_or_default(),
         origin_ori: s
@@ -868,6 +1009,19 @@ fn parse_action(raw: u8, s: &Struct<'_>) -> Result<Action> {
             start_offset: float(s, 5403)?,
             play_gad: flag(s, 5405)?,
             link_to_movement: float(s, 5407)?,
+            movement_phase: s.get_f32_list(5412)?.unwrap_or_default(),
+            gad_positions: s
+                .get_f32_list(5408)?
+                .unwrap_or_default()
+                .chunks_exact(4)
+                .map(|v| (v[0], [v[1], v[2], v[3]]))
+                .collect(),
+            gad_rotations: s
+                .get_f32_list(5409)?
+                .unwrap_or_default()
+                .chunks_exact(5)
+                .map(|v| (v[0], [v[1], v[2], v[3], v[4]]))
+                .collect(),
             blend_gad: flag(s, 5410)?,
             extend_gad: flag(s, 5411)?,
             apply_future_gads: flag(s, 5413)?,
@@ -1201,6 +1355,63 @@ mod tests {
         assert!(track(Action::Fov, 0.0, 1.0, &[])
             .animation_at(0.5)
             .is_none());
+    }
+
+    #[test]
+    fn linked_animation_uses_the_authored_movement_phase() {
+        let anim = Action::Animation(Animation {
+            speed: 9.0,
+            start_offset: 0.5,
+            link_to_movement: 2.0,
+            movement_phase: vec![0.0, 0.75, 0.85],
+            ..Default::default()
+        });
+        let track = track(anim, 1.0, 3.0, &[]);
+        assert!((track.animation_at(1.0 + 0.033333 * 1.5).unwrap().clip_time - 2.1).abs() < 1e-5);
+        assert!((track.animation_at(1.5).unwrap().clip_time - 2.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gad_samples_translation_and_the_short_rotation_arc() {
+        let animation = Animation {
+            gad_positions: vec![(0.0, [0.0; 3]), (2.0, [2.0, 4.0, 6.0])],
+            gad_rotations: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (2.0, [0.0, 0.0, 0.0, -1.0])],
+            ..Default::default()
+        };
+        let (position, rotation) = animation.gad_at(1.0).unwrap();
+        assert_eq!(position, [1.0, 2.0, 3.0]);
+        assert_eq!(rotation, [0.0, 0.0, 0.0, 1.0]);
+        assert!(Animation::default().gad_at(1.0).is_none());
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn harrowing_hero_has_authored_gad_toward_the_bowl() {
+        let path = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&path).unwrap();
+        let ty = aurora::filetype::from_extension("cut").unwrap();
+        let cut = Cutscene::parse(&rm.get("bhm500cs_harrowing", ty).unwrap()).unwrap();
+        let actor = cut
+            .actors
+            .iter()
+            .find(|a| a.mapping_tag == "PLAYER")
+            .unwrap();
+        let anim = actor
+            .tracks
+            .iter()
+            .find_map(|t| match &t.action {
+                Action::Animation(anim)
+                    if anim.play_gad && anim.name.starts_with("cs_player.harrow") =>
+                {
+                    Some(anim)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let (start, _) = anim.gad_at(0.0).unwrap();
+        let (toward_bowl, _) = anim.gad_at(44.0).unwrap();
+        assert!(start.iter().all(|v| v.abs() < 0.01));
+        assert!(toward_bowl[1] > 5.0, "{toward_bowl:?}");
     }
 
     #[test]
@@ -1886,6 +2097,7 @@ mod tests {
             name: "MASTER".to_owned(),
             tracks: vec![
                 track(Action::ActiveCamera { actor_id: 5 }, 3.1, 3.1, &[]),
+                track(Action::ActiveCamera { actor_id: 6 }, 4.2, 4.2, &[]),
                 track(Action::ActiveCamera { actor_id: 3 }, 0.0, 0.0, &[]),
             ],
             ..Actor::default()
@@ -1895,6 +2107,11 @@ mod tests {
                 master,
                 camera(3, "Primary Camera", "cam_wide", 3.0),
                 camera(5, "Secondary Camera", "actor1", 2.0),
+                Actor {
+                    id: 6,
+                    name: "Wide Camera".to_owned(),
+                    ..Actor::default()
+                },
             ],
             ..Cutscene::default()
         };
@@ -1904,10 +2121,14 @@ mod tests {
         assert_eq!(Cutscene::default().line_shot(), LineShot::default());
         // The second `ActiveCamera` (3.1 s) is the next shot, in time order
         let shots = cut.line_shots();
-        assert_eq!(shots.len(), 2);
+        assert_eq!(shots.len(), 3);
         assert_eq!((shots[0].0, shots[0].1.camera.as_str()), (0.0, "cam_wide"));
         assert_eq!((shots[1].0, shots[1].1.camera.as_str()), (3.1, "actor1"));
         assert_eq!(shots[1].1.dof, Some([2.0, 0.1, 1.0, 1.0, 1.0]));
+        assert!(shots[2].1.dof.is_none());
+        let active = cut.active_camera(4.2).unwrap();
+        assert_eq!(active.id, 6);
+        assert!(cut.depth_of_field(active, 4.2).is_none());
     }
 
     /// What a conversation line's embedded cut holds, for a few conversations of the install.

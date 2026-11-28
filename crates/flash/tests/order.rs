@@ -391,3 +391,16 @@ fn rule6_a_clip_the_host_attached_between_frames_is_stopped_before_the_next_fram
         other => panic!("c._currentframe: {other:?}"),
     }
 }
+
+/// A parent's new child gets to run its first-frame stop before any subsequent frame is entered.
+#[test]
+fn a_new_timeline_child_runs_its_first_frame_before_advancing() {
+    let stop = block(|out| out.push(0x07));
+    let child = sprite(vec![frame(vec![do_action(stop.clone())]), frame(vec![])]);
+    let root = vec![frame(vec![]), frame(vec![Control::PlaceObject(place(1, 2, "child")), do_action(stop)])];
+    let mut player = Player::new(movie(root, vec![(2, child)]), Box::new(NoExternal));
+    player.advance_frame();
+    assert!(matches!(player.vm().get_variable("child._currentframe"), Ok(Value::Number(n)) if n == 1.0));
+    player.advance_frame();
+    assert!(matches!(player.vm().get_variable("child._currentframe"), Ok(Value::Number(n)) if n == 1.0));
+}

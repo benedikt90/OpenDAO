@@ -129,9 +129,15 @@ impl Play {
     /// that ends gives the camera, the models and the hero back on this frame.
     pub(super) fn cutscene_frame(&mut self, dt: f32) {
         if self.cutscene.is_none() && self.world.game().cutscene.is_some() {
+            // A script can start a cut during the world tick, after this frame's scene preparation.
+            let Some(owned) = self.cutscene_owned.take() else {
+                return;
+            };
+            if let Some(talk) = &mut self.talk {
+                talk.held_cut = None;
+            }
             // The creatures made for the actors no object drives (see `update`), and the scene that
             // has them; the cutscene binds them
-            let owned = self.cutscene_owned.take().unwrap_or_default();
             let tracked = self.tracked_objects();
             let subtitles = self
                 .game_screens
@@ -178,13 +184,19 @@ impl Play {
         self.world.set_cutscene_end_held(held);
         if let Some(cutscene) = self.cutscene.as_mut() {
             if !cutscene.advance(&mut self.world, dt) {
-                self.cutscene = None;
+                let ended = self.cutscene.take();
+                if let Some(talk) = self.talk.as_mut().filter(|_| !own_cut) {
+                    talk.held_cut = ended.filter(CutscenePlay::has_camera);
+                }
+                if let Some(movie) = self.subtitles.as_mut() {
+                    movie.set_text("");
+                }
             } else if let Some(movie) = self.subtitles.as_mut() {
                 movie.set_text(cutscene.subtitle().unwrap_or(""));
             }
         }
         if let Some(movie) = self.subtitles.as_mut() {
-            if self.cutscene.is_none() {
+            if self.cutscene.is_none() && self.talk.as_ref().is_none_or(|t| t.held_cut.is_none()) {
                 movie.close();
             }
             movie.update((dt * 1000.0) as u32);
@@ -272,10 +284,6 @@ impl Play {
         self.handle_requests();
         self.ambient_frame(dt);
         for conversation in self.world.take_conversations() {
-            println!(
-                "[talk] BeginConversation {:?} speaker {:?} listener {:?}",
-                conversation.resref, conversation.speaker, conversation.listener
-            );
             // An empty resref runs the listener's own conversation (a placeable's `Conversation`).
             let resref = if conversation.resref.is_empty() {
                 match self.world.object(conversation.listener) {
@@ -292,6 +300,10 @@ impl Play {
             } else {
                 conversation.resref.clone()
             };
+            println!(
+                "[talk] BeginConversation {resref:?} speaker {:?} listener {:?}",
+                conversation.speaker, conversation.listener
+            );
             // A request that comes while a talk runs waits for it (BeginConversation queues it for the
             // UI): the talk that ends first is not replaced, and the request is not lost.
             let npc = if conversation.speaker == self.hero {

@@ -898,7 +898,12 @@ impl Collision {
         y: f32,
         start: f32,
     ) -> Option<(f32, u32, &'static str, usize)> {
-        let best = self.geometry_floor(x, y, start, |_| true);
+        // Nonwalkable collision shapes still block movement and sight, but cannot support
+        // a character. Some rocks use capsules that extend above their visible surface.
+        let best = self.geometry_floor(x, y, start, |item| {
+            let groups = self.groups_of(item);
+            groups == group::ALL || groups & group::NONWALKABLE == 0
+        });
         if let Some(h) = self.terrain.as_ref().and_then(|t| t.height_at(x, y)) {
             if h <= start && best.is_none_or(|(b, ..)| h > b) {
                 return Some(match best {
@@ -2942,6 +2947,8 @@ mod tests {
         grid.heights = vec![8; 4];
         collision.set_terrain(&grid);
         assert_eq!(collision.floor_height(0.5, 0.5, 0.5), Some(0.5));
+        // A probe above the nonwalkable shape must still choose the NAVI floor below it.
+        assert_eq!(collision.floor_height(0.5, 0.5, 1.0), Some(0.5));
         assert_eq!(collision.snap_floor_height([0.5, 0.5, 0.0]), Some(0.25));
         assert_eq!(collision.snap_floor_height([0.5, 0.5, -5.0]), Some(0.25));
         assert_eq!(collision.snap_floor_height([1.1, 1.1, 0.0]), None);

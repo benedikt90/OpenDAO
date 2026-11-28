@@ -63,6 +63,54 @@ pub(super) fn ray_through(camera: &Camera, size: (u32, u32), at: (f64, f64)) -> 
     (near, (far - near).normalize_or_zero())
 }
 
+/// First positive ray intersection with a sphere.
+fn ray_sphere(origin: Vec3, direction: Vec3, center: Vec3, radius: f32) -> Option<f32> {
+    let offset = origin - center;
+    let b = offset.dot(direction);
+    let discriminant = b * b - (offset.length_squared() - radius * radius);
+    if discriminant < 0.0 {
+        return None;
+    }
+    let root = discriminant.sqrt();
+    let near = -b - root;
+    let far = -b + root;
+    if near >= 0.0 {
+        Some(near)
+    } else if far >= 0.0 {
+        Some(far)
+    } else {
+        None
+    }
+}
+
+/// A particle target is pickable only when its center is not behind collision cover.
+fn visible_particle_hit(
+    origin: Vec3,
+    direction: Vec3,
+    center: Vec3,
+    radius: f32,
+    obstruction: f32,
+) -> Option<f32> {
+    let depth = (center - origin).dot(direction);
+    if depth <= 0.0 || depth > obstruction + 0.05 {
+        return None;
+    }
+    ray_sphere(origin, direction, center, radius)
+}
+
+/// A minimum screen-space target for an otherwise microscopic particle actor.
+fn particle_pick_radius(height: f32, depth: f32, camera: &Camera, viewport_height: u32) -> f32 {
+    let per_pixel = match camera.projection {
+        viewer::camera::Projection::Perspective => {
+            2.0 * depth.max(0.0) * (camera.fov_y * 0.5).tan() / viewport_height.max(1) as f32
+        }
+        viewer::camera::Projection::Orthographic { half_height } => {
+            2.0 * half_height / viewport_height.max(1) as f32
+        }
+    };
+    (height * 0.35).max(14.0 * per_pixel).clamp(0.3, 2.5)
+}
+
 /// The share of the wanted camera distance `length` the camera may keep when the ray hits a surface at `hit`: it stops
 /// `CAMERA_MARGIN` short of the surface but not nearer than `CAMERA_NEAREST`, and is never pushed past the wanted place. A
 /// `play camera` distance below `CAMERA_NEAREST` (the wheel stops at `MIN_DISTANCE`, a script does not) made the bounds cross
@@ -115,6 +163,48 @@ impl Play {
             .get_or_insert_with(|| Picker::new(live.gpu, live.renderer))
     }
 
+    /// Particle-only actors can have a microscopic proxy mesh. Give those actors a pick volume
+    /// based on their appearance height, while keeping authored geometry in front of it opaque.
+    fn pick_particle_actor(&mut self, camera: &Camera, at: (f64, f64)) -> Option<usize> {
+        let (origin, direction) = ray_through(camera, self.size, at);
+        let obstruction = self
+            .world
+            .area_collision()
+            .and_then(|c| c.ray_cast(origin.to_array(), direction.to_array()))
+            .map_or(f32::INFINITY, |h| h.distance);
+        self.tracked
+            .iter()
+            .enumerate()
+            .filter_map(|(i, actor)| {
+                if !matches!(actor.kind, InstanceKind::Creature(_))
+                    || self.world.is_dead(actor.object)
+                    || self.world.is_cutscene_hidden(actor.object)
+                    || self.world.creature_alpha(actor.object) <= 0.0
+                    || !actor.appearance_crust
+                    || !actor.tiny_proxy
+                {
+                    return None;
+                }
+                let object = self.world.object(actor.object)?;
+                if !object.active
+                    || !crate::area_scene::blueprint_creature(&self.rm, &object.resref)
+                        .is_some_and(|creature| creature.is_selectable)
+                {
+                    return None;
+                }
+                let height = actor.height.unwrap_or(2.0).clamp(0.5, 5.0);
+                let center = Vec3::from(object.position) + Vec3::Z * height;
+                // Keep a useful pointer target at long range, while rejecting a glow whose
+                // centre lies behind collision geometry. Pixel tolerance is independent of zoom.
+                let depth = (center - origin).dot(direction).max(0.0);
+                let radius = particle_pick_radius(height, depth, camera, self.size.1);
+                let t = visible_particle_hit(origin, direction, center, radius, obstruction)?;
+                Some((i, t))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+            .map(|(i, _)| i)
+    }
+
     /// The object under window pixel `at`: an index of `tracked`, or None for background.
     /// Waits for the GPU, which a click needs now (the hover uses `hover_submit` and `hover_poll`).
     pub(super) fn pick(
@@ -142,6 +232,7 @@ impl Play {
                 0
             });
         self.object_of(id)
+            .or_else(|| self.pick_particle_actor(camera, at))
     }
 
     /// Start the hover's pick of window pixel `at`, which `hover_poll` takes once the GPU has
@@ -163,11 +254,17 @@ impl Play {
         }
         let (view_proj, size) = self.pick_view(camera);
         let pixel = (at.0 as u32, at.1 as u32);
+        let fallback = self.pick_particle_actor(camera, at);
         match self
             .picker(live)
             .submit(live.gpu, live.renderer, live.scene, view_proj, size, pixel)
         {
-            Ok(started) => started,
+            Ok(started) => {
+                if started {
+                    self.hover_fallback = fallback;
+                }
+                started
+            }
             Err(e) => {
                 eprintln!("error: {e:#}");
                 false
@@ -181,7 +278,13 @@ impl Play {
             return;
         };
         match picker.poll(live.gpu) {
-            Ok(Some(id)) => self.hover = self.object_of(id),
+            Ok(Some(id)) => {
+                let fallback = self
+                    .hover_fallback
+                    .take()
+                    .and_then(|i| self.object_of(i as u32 + 1));
+                self.hover = self.object_of(id).or(fallback);
+            }
             Ok(None) => {}
             Err(e) => eprintln!("error: {e:#}"),
         }
@@ -190,6 +293,7 @@ impl Play {
     /// Drop the hover's pick in flight, so its id is not used: the cursor left the window, or the
     /// area changed and the objects are not the ones it was picked from.
     pub(super) fn hover_forget(&mut self) {
+        self.hover_fallback = None;
         if let Some(picker) = self.picker.as_mut() {
             picker.forget();
         }
@@ -258,11 +362,12 @@ impl Play {
                 hero_position, camera.eye, self.yaw, pitch, self.distance, self.camera_clearance, camera.fov_y.to_degrees(), camera.near, camera.far
             );
         }
-        if self.cutscene.is_none() {
+        if let Some(cutscene) = self.cutscene.as_ref()
+            .or_else(|| self.talk.as_ref()?.held_cut.as_ref())
+        {
+            cutscene.camera(camera, self.size);
+        } else {
             self.converse(camera, target, dt);
-        }
-        if let Some(cutscene) = &self.cutscene {
-            cutscene.camera(camera);
         }
     }
 
@@ -313,74 +418,51 @@ impl Play {
         camera.eye = target + wanted * self.camera_clearance;
     }
 
-    /// The loot shimmer (`GameOptions.LootShimmer`, exe default 1): lootable objects (see `World::is_lootable`) light up
-    /// with the hover highlight for [`SHIMMER_ON`] seconds of every [`SHIMMER_PERIOD`]. GUESSED look: the exe's shimmer
-    /// effect is not decoded; the port pulses the highlight tint it has. A draw the hover shares is lit again by the
-    /// next `update_highlight` pass.
-    fn update_loot_shimmer(&mut self, live: &Live<'_>) {
-        let lit = shimmer_lit(
+    /// Update the shared highlight tint for hover, target cycling and loot shimmer.
+    /// Clear the previous union before applying the new one, since one draw can belong to several sources.
+    pub(super) fn update_highlight(&mut self, live: &Live<'_>) {
+        let blocked = self.world_hover_blocked();
+        let shimmer = !blocked && shimmer_lit(
             self.world.now().as_secs_f32(),
             crate::options_file::flag("GameOptions.LootShimmer", true),
         );
-        if lit == !self.shimmer_draws.is_empty() {
+        // Keep the controlled creature selectable for self-targeting without lighting it up on ordinary hover.
+        let hover = self.hover.filter(|&index| {
+            !blocked && (self.targeting.is_some()
+                || self.tracked.get(index).is_none_or(|tracked| tracked.object != self.lead()))
+        });
+        let selected = self.selected.filter(|_| !blocked);
+        if self.hover_shown == hover
+            && self.target_shown == selected
+            && shimmer == !self.shimmer_draws.is_empty()
+        {
             return;
         }
-        for &draw in &self.shimmer_draws {
-            live.renderer
-                .set_highlight(live.gpu, live.scene, draw, false);
-        }
-        self.shimmer_draws.clear();
-        if lit {
-            for tracked in &self.tracked {
-                if self.world.is_lootable(tracked.object) {
-                    self.shimmer_draws
-                        .extend(tracked.draws.iter().map(|&(draw, _)| draw));
-                }
-            }
-        }
-        for &draw in &self.shimmer_draws {
-            live.renderer
-                .set_highlight(live.gpu, live.scene, draw, true);
-        }
-        // The hover's own draws may have just been cleared: have `update_highlight` light them again
-        self.hover_shown = None;
-        self.target_shown = None;
-    }
 
-    /// Show the hovered object and the cycled target as highlighted, and clear the last ones. A draw of both is
-    /// lit once: every clear runs before any set.
-    pub(super) fn update_highlight(&mut self, live: &Live<'_>) {
-        self.update_loot_shimmer(live);
-        if self.hover_shown == self.hover && self.target_shown == self.selected {
-            return;
-        }
-        // The draws that were highlighted are cleared by their index. `tracked` may have been
-        // rebuilt since (an index of it can now name another object), so it is not looked up.
-        for &draw in self.hover_draws.iter().chain(&self.target_draws) {
-            live.renderer
-                .set_highlight(live.gpu, live.scene, draw, false);
+        for &draw in self.hover_draws.iter().chain(&self.target_draws).chain(&self.shimmer_draws) {
+            live.renderer.set_highlight(live.gpu, live.scene, draw, false);
         }
         self.hover_draws.clear();
         self.target_draws.clear();
-        if let Some(new) = self.hover.and_then(|i| self.tracked.get(i)) {
-            for &(draw, _) in &new.draws {
-                self.hover_draws.push(draw);
+        self.shimmer_draws.clear();
+        if let Some(tracked) = hover.and_then(|index| self.tracked.get(index)) {
+            self.hover_draws.extend(tracked.draws.iter().map(|&(draw, _)| draw));
+        }
+        if let Some(tracked) = selected.and_then(|id| self.tracked.iter().find(|t| t.object == id)) {
+            self.target_draws.extend(tracked.draws.iter().map(|&(draw, _)| draw));
+        }
+        if shimmer {
+            for tracked in &self.tracked {
+                if self.world.is_lootable(tracked.object) {
+                    self.shimmer_draws.extend(tracked.draws.iter().map(|&(draw, _)| draw));
+                }
             }
         }
-        if let Some(target) = self
-            .selected
-            .and_then(|id| self.tracked.iter().find(|t| t.object == id))
-        {
-            for &(draw, _) in &target.draws {
-                self.target_draws.push(draw);
-            }
+        for &draw in self.hover_draws.iter().chain(&self.target_draws).chain(&self.shimmer_draws) {
+            live.renderer.set_highlight(live.gpu, live.scene, draw, true);
         }
-        for &draw in self.hover_draws.iter().chain(&self.target_draws) {
-            live.renderer
-                .set_highlight(live.gpu, live.scene, draw, true);
-        }
-        self.hover_shown = self.hover;
-        self.target_shown = self.selected;
+        self.hover_shown = hover;
+        self.target_shown = selected;
     }
 
     /// Fade each room's fog of war towards its target: 0 where a party member is, 0.7 in a room viewed before, 1 in one
@@ -432,6 +514,44 @@ mod tests {
     }
 
     use super::{camera_clearance_allowed, pick_start_yaw, tactical_blend};
+
+    #[test]
+    fn particle_actor_does_not_pick_through_cover_even_when_its_sphere_protrudes() {
+        use glam::Vec3;
+        let origin = Vec3::ZERO;
+        let center = Vec3::new(5.0, 0.0, 0.0);
+        assert!(super::visible_particle_hit(origin, Vec3::X, center, 1.0, 6.0).is_some());
+        assert_eq!(
+            super::visible_particle_hit(origin, Vec3::X, center, 1.0, 4.5),
+            None
+        );
+    }
+
+    #[test]
+    fn particle_actor_pick_radius_scales_with_view_distance() {
+        let camera = viewer::camera::Camera::orbit(glam::Vec3::ZERO, 0.0, 0.0, 10.0, 1.0);
+        let near = super::particle_pick_radius(1.0, 5.0, &camera, 640);
+        let far = super::particle_pick_radius(1.0, 50.0, &camera, 640);
+        let pixel_at_far = 2.0 * 50.0 * (camera.fov_y * 0.5).tan() / 640.0;
+        assert!(far > near);
+        assert!(far >= 14.0 * pixel_at_far);
+        assert!(far <= 2.5);
+    }
+
+    #[test]
+    fn particle_actor_pick_volume_intersects_only_forward_hits() {
+        use glam::Vec3;
+        let hit = super::ray_sphere(Vec3::ZERO, Vec3::X, Vec3::new(4.0, 0.0, 0.0), 1.0);
+        assert_eq!(hit, Some(3.0));
+        assert_eq!(
+            super::ray_sphere(Vec3::ZERO, Vec3::X, Vec3::new(4.0, 2.0, 0.0), 1.0),
+            None
+        );
+        assert_eq!(
+            super::ray_sphere(Vec3::ZERO, Vec3::X, Vec3::new(-4.0, 0.0, 0.0), 1.0),
+            None
+        );
+    }
 
     #[test]
     fn the_exploration_camera_blends_below_half_raw_zoom() {

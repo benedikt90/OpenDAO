@@ -176,6 +176,7 @@ const F_MMH_TRAIL_SEGMENT_LENGTH: u32 = 6292;
 /// model (6284).
 const F_MMH_EMIT_FOLLOW_PATH: u32 = 6032;
 const F_MMH_EMIT_LINK: u32 = 6033;
+const F_MMH_EMIT_UV_DISTRIBUTION_SIZE: u32 = 6308;
 const F_MMH_EMIT_IS_PHYSICS: u32 = 6239;
 const F_MMH_EMIT_PHYSICS_SPAWN: u32 = 6243;
 const F_MMH_EMIT_BOUNCINESS: u32 = 6282;
@@ -612,8 +613,10 @@ pub struct Emitter {
     /// The colour of the splat's own two-key map (a child of the splat struct, shaped like an age map): the
     /// blood pools' dark red `(0.4, 0, 0, 1)`. White when the node has none.
     pub splat_colour: [f32; 4],
-    /// `LinkParticlesTogether` (6033, 29 emitters): the live particles are joined into one ribbon, oldest to youngest.
+    /// `LinkParticlesTogether` (6033): draw a strip through the live particles and the emitter.
     pub link_particles: bool,
+    /// `UVDistributionSize` (6308): number of links per texture repeat. Zero maps it to the whole strip.
+    pub linked_uv_distribution: u32,
     /// `ParticlesFollowPath` (6032, 25 emitters): the particles ride the emitter's own path (its animation); the port
     /// carries them with the emitter as `inheritance` does (GUESSED).
     pub follow_path: bool,
@@ -1500,6 +1503,10 @@ fn read_emitter(gff: &Struct<'_>) -> Result<Option<Emitter>> {
         splat,
         splat_colour,
         link_particles: gff.get_bool(F_MMH_EMIT_LINK)?.unwrap_or(false),
+        linked_uv_distribution: gff
+            .get_sint(F_MMH_EMIT_UV_DISTRIBUTION_SIZE)?
+            .unwrap_or(1)
+            .max(0) as u32,
         follow_path: gff.get_bool(F_MMH_EMIT_FOLLOW_PATH)?.unwrap_or(false),
         physics: gff.get_bool(F_MMH_EMIT_IS_PHYSICS)?.unwrap_or(false),
         bounciness: float(F_MMH_EMIT_BOUNCINESS)?,

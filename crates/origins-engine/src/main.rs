@@ -10,6 +10,7 @@ mod ambient_play;
 mod anim_events;
 mod area_scene;
 mod audio;
+mod bowstring;
 mod combat_anim;
 mod conversation_camera;
 mod creature_model;
@@ -578,7 +579,15 @@ fn run() -> Result<()> {
                 built,
                 instances,
                 room_draws,
-            } = area_scene::build_instances(&rm, &area, hero_blueprint.as_ref(), &[])?;
+                ..
+            } = area_scene::build_instances_as(
+                &rm,
+                &area,
+                hero_blueprint.as_ref(),
+                &[],
+                &area_scene::Appearances::default(),
+                Some(&world),
+            )?;
             (built, instances, Some(area), room_draws)
         }
         None => {
@@ -635,6 +644,7 @@ fn run() -> Result<()> {
                     built,
                     instances,
                     room_draws,
+                    cutscene_props: Vec::new(),
                 },
                 hero: pc,
                 audio: Some(audio),

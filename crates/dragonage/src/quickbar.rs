@@ -606,8 +606,8 @@ impl World {
     }
 
     /// Use `ability` as `who` on the ground at `position`: the `CommandUseAbility` command with its location and no
-    /// creature. The caster walks to the point first and the scripts read the place from the event (`ability_step`,
-    /// `GetEventLocation`). The player's ground click and `play ability ID x,y` both come here.
+    /// creature. The caster approaches if needed to reach spell range, and the scripts read the place from
+    /// the event (`ability_step`, `GetEventLocation`). The player's ground click and `play ability ID x,y` both come here.
     pub fn use_ability_at(
         &mut self,
         who: ObjectId,

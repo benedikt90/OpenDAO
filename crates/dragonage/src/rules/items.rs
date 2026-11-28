@@ -167,6 +167,8 @@ pub struct Stowed {
 pub struct BaseItemDef {
     pub id: i32,
     pub label: String,
+    /// `DefaultIcon`: used when the item's blueprint does not provide an icon.
+    pub default_icon: String,
     /// The slots the item can go in, one bit per slot number (see [`slot`]). Zero for an item that
     /// cannot be equipped.
     pub equippable_slots: u32,
@@ -314,6 +316,7 @@ pub fn read_base_items(table: &Table) -> HashMap<i32, BaseItemDef> {
         items.entry(id).or_insert_with(|| BaseItemDef {
             id,
             label: row.string("Label").to_string(),
+            default_icon: row.string("DefaultIcon").to_string(),
             equippable_slots: row.int("EquippableSlots") as u32,
             armor_type: row.int("ArmorType"),
             max_stack: row.int("StackSize"),
@@ -527,13 +530,14 @@ mod tests {
     #[test]
     fn base_items_are_read_by_column_name() {
         let t = table(
-            "ID Label EquippableSlots ArmorType StackSize\n\
-             2 Longsword 3 0 1\n\
-             16375 Clothing 16 5 99\n",
+            "ID Label EquippableSlots ArmorType StackSize DefaultIcon\n\
+             2 Longsword 3 0 1 ico_longsword\n\
+             16375 Clothing 16 5 99 ico_clothing\n",
         );
         let items = read_base_items(&t);
         assert_eq!(items[&2].equippable_slots, 3);
         assert_eq!(items[&2].label, "Longsword");
+        assert_eq!(items[&2].default_icon, "ico_longsword");
         assert_eq!(items[&2].max_stack, 1);
         assert_eq!(items[&16375].armor_type, 5);
         assert_eq!(items[&16375].max_stack, 99);

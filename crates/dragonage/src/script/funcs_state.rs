@@ -271,8 +271,8 @@ fn set_map_pin_state(world: &mut World, ctx: &mut FunctionContext<'_>) -> Result
 
 /// `ApplyEffectVisualEffect(source, target, vfx, _, duration, _)`: queues the visual `vfx` (a
 /// `vfx_base` id, the third argument; unverified, see `presentation-vfx-audio.md` 1.3) on the
-/// target for the duration. The window plays it, see [`crate::effects_visual`]. The source, the
-/// second int and the flags are not used.
+/// target for the duration. The window plays it, see [`crate::effects_visual`]. The source and flags are not used.
+/// The executable stores argument 3 as the effect duration type (0x65d3ed).
 fn apply_effect_visual_effect(
     world: &mut World,
     ctx: &mut FunctionContext<'_>,
@@ -280,8 +280,9 @@ fn apply_effect_visual_effect(
     ctx.params[0].as_object()?;
     let target = ctx.params[1].as_object()?;
     let vfx = ctx.params[2].as_int()?;
+    let duration_type = ctx.params[3].as_int()?;
     let duration = ctx.params[4].as_float()?;
-    world.push_visual_request(target, vfx, duration);
+    world.push_visual_request_typed(target, vfx, duration, duration_type);
     Ok(())
 }
 
@@ -583,6 +584,31 @@ mod tests {
         world.set_talk_running(false);
         let mut h = DaHost::dao(&mut world);
         assert_eq!(invoke(&mut h, "GetGameMode", vec![]), Variable::Int(0));
+    }
+
+    #[test]
+    fn visual_effect_request_retains_engine_duration_type() {
+        let mut world = crate::world::test_world();
+        let pc = world.create_fake_pc();
+        {
+            let mut host = DaHost::dao(&mut world);
+            invoke(
+                &mut host,
+                "ApplyEffectVisualEffect",
+                vec![
+                    Variable::Object(pc),
+                    Variable::Object(pc),
+                    Variable::Int(3006),
+                    Variable::Int(5),
+                    Variable::Float(0.0),
+                    Variable::Int(0),
+                ],
+            );
+        }
+        let visuals = world.take_visual_requests();
+        assert_eq!(visuals.len(), 1);
+        assert_eq!(visuals[0].vfx, 3006);
+        assert_eq!(visuals[0].duration_type, 5);
     }
 
     #[test]

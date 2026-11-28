@@ -118,6 +118,21 @@ pub fn strike_time(rm: &ResMan, ani: &str) -> Option<f32> {
         .reduce(f32::min)
 }
 
+/// Contact events in a locomotion clip. Humanoid walk and run EVT files use event 14
+/// at each foot plant; absent files leave the caller's distance fallback in place.
+pub fn foot_contacts(rm: &ResMan, ani: &str) -> Vec<f32> {
+    let Some(evt) = filetype::from_extension("evt") else { return Vec::new() };
+    let name = ani.strip_suffix(".ani").unwrap_or(ani);
+    let Ok(bytes) = rm.get(name, evt) else { return Vec::new() };
+    let Ok(gff) = Gff4::parse(bytes) else { return Vec::new() };
+    let Ok(Some(entries)) = gff.top_level().get_struct_list(EVT_LIST) else { return Vec::new() };
+    entries.into_iter().flatten()
+        .filter(|e| e.get_sint(EVT_ID).ok().flatten() == Some(14))
+        .filter_map(|e| e.get_f32(EVT_TIME).ok().flatten())
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .collect()
+}
+
 /// Authored continuation of a creature animation (anim_base.gda).
 struct AnimationRow {
     transition: i32,

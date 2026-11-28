@@ -137,7 +137,10 @@ impl World {
                 self.object(id).is_some_and(|o| {
                     o.object_type & object_type::CREATURE != 0
                         && (party.contains(&id) || o.area == area)
+                        && o.active
+                        && !o.static_creature
                         && !self.is_cutscene_hidden(id)
+                        && self.creature_alpha(id) > 0.0
                         && {
                             let (dx, dy) = (o.position[0] - centre[0], o.position[1] - centre[1]);
                             dx * dx + dy * dy < RANGE_SQUARED
@@ -260,6 +263,15 @@ mod tests {
             .find(|f| f.object == foe)
             .unwrap();
         assert_eq!((entry.current, entry.total), (37, 100));
+    }
+
+    #[test]
+    fn an_inactive_creature_has_no_floaty_until_activated() {
+        let (mut world, _, foe, _, _) = scene();
+        world.debug_set_object_active(foe, false);
+        assert!(!world.stats_floaties().iter().any(|f| f.object == foe));
+        world.debug_set_object_active(foe, true);
+        assert!(world.stats_floaties().iter().any(|f| f.object == foe));
     }
 
     #[test]

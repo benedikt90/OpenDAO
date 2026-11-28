@@ -233,6 +233,51 @@ fn text_field_text_and_html_text() {
 }
 
 #[test]
+fn text_field_reads_scaleform_shadow_style_and_colour() {
+    let m = movie(
+        vec![frame(vec![Control::PlaceObject(place(
+            1, 1, "t", 0.0, 0.0,
+        ))])],
+        vec![(
+            1,
+            edit_text(
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 4000,
+                    height: 600,
+                },
+                None,
+            ),
+        )],
+        &[],
+    );
+    let mut player = Player::new(m, Box::new(NoExternal));
+    let t = player.vm().get_variable("t").unwrap().as_object().unwrap();
+    player
+        .vm()
+        .set_member(t, "shadowStyle", Value::from("s{0,-1}{1,0}{-1,1}"))
+        .unwrap();
+    player
+        .vm()
+        .set_member(t, "shadowColor", Value::Number(0x201008 as f64))
+        .unwrap();
+
+    let texts = text_items(&player);
+    assert_eq!(
+        texts[0].shadow_offsets.as_ref(),
+        &[[0.0, -1.0], [1.0, 0.0], [-1.0, 1.0]]
+    );
+    assert_eq!(texts[0].shadow_color, [32, 16, 8, 255]);
+
+    player
+        .vm()
+        .set_member(t, "shadowStyle", Value::Null)
+        .unwrap();
+    assert!(text_items(&player)[0].shadow_offsets.is_empty());
+}
+
+#[test]
 fn create_text_field_gets_text_properties() {
     let m = movie(vec![frame(vec![])], vec![], &[]);
     let mut player = Player::new(m, Box::new(NoExternal));
@@ -773,7 +818,7 @@ fn pixels_per_unit_scales_shapes_and_glyphs() {
         color: ColorTransform::default(),
         blend: 0,
         depth: 0,
-        mask: None,
+        masks: Vec::new(),
         grid: None,
         content: Content::Shape(5),
     };
@@ -787,6 +832,8 @@ fn pixels_per_unit_scales_shapes_and_glyphs() {
             font_name: Some("F".into()),
             size: 12.0,
             color: [0, 0, 0, 255],
+            shadow_offsets: Rc::from([]),
+            shadow_color: [0, 0, 0, 255],
             colours: Vec::new(),
             images: Vec::new(),
             width: 0.0,
@@ -867,7 +914,9 @@ fn set_mask_clips_the_clip_and_leaves_the_mask_out_of_the_content() {
         100.0 / 20.0,
         "the masked clip's own shape"
     );
-    let mask = items[0].mask.as_ref().expect("the clip is masked");
+    let [mask] = items[0].masks.as_slice() else {
+        panic!("the clip has one mask");
+    };
     assert_eq!(mask.len(), 1);
     assert_eq!(
         mask[0].transform.tx,
@@ -894,13 +943,46 @@ fn static_mask_clips_the_siblings_up_to_its_clip_depth() {
     let masked: Vec<(i32, bool)> = player
         .draw_list()
         .iter()
-        .map(|item| (item.depth, item.mask.is_some()))
+        .map(|item| (item.depth, !item.masks.is_empty()))
         .collect();
     // The depths scripts see: the SWF depth minus 16384
     assert_eq!(
         masked,
         vec![(2 - 16384, true), (3 - 16384, true), (4 - 16384, false)]
     );
+}
+
+#[test]
+fn an_inner_timeline_mask_keeps_the_scroll_viewport_mask() {
+    let outer = PlaceObject {
+        clip_depth: Some(2),
+        ..place(1, 2, "viewport", 100.0, 0.0)
+    };
+    let inner = PlaceObject {
+        clip_depth: Some(2),
+        ..place(1, 2, "gradient_mask", 300.0, 0.0)
+    };
+    let mut movie = mask_test_movie(vec![
+        Control::PlaceObject(outer),
+        Control::PlaceObject(place(2, 3, "scrolling_list", 0.0, 0.0)),
+        Control::PlaceObject(place(3, 5, "button", 0.0, 0.0)),
+    ]);
+    movie.characters.insert(
+        3,
+        sprite(vec![frame(vec![
+            Control::PlaceObject(inner),
+            Control::PlaceObject(place(2, 5, "gradient", 0.0, 0.0)),
+            Control::PlaceObject(place(3, 5, "label", 0.0, 0.0)),
+        ])]),
+    );
+    let player = Player::new(movie, Box::new(NoExternal));
+
+    let masks: Vec<Vec<_>> = player
+        .draw_list()
+        .iter()
+        .map(|item| item.masks.iter().map(|mask| mask[0].transform.tx).collect())
+        .collect();
+    assert_eq!(masks, [vec![5.0, 15.0], vec![5.0], vec![]]);
 }
 
 /// Bytecode for `_root.name = new Object()`: the object the frame before holds becomes garbage.

@@ -487,6 +487,11 @@ impl World {
         self.signal_event(event, Some(TRAINING_SCRIPT.to_string()));
     }
 
+    /// The tutorial hint for the condition that is currently waiting for player input.
+    pub fn training_step(&self) -> Option<i32> {
+        self.script.state.training_wait.map(|(step, _)| step)
+    }
+
     /// A tutorial event happened (a screen opened, an item equipped, a move ordered ...): when `BeginTrainingStep`
     /// waits for it, `genev_tutorial` hears it with the step. Other events are ignored, as the original's wait is.
     pub fn training_event(&mut self, event_type: EventType) {

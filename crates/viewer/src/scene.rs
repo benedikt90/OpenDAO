@@ -531,6 +531,7 @@ pub struct Lighting {
     pub bloom: Option<crate::bloom::BloomParams>,
     /// The area's colour grade (`da_hsvmatrix` in its frame buffer effect list), None where it has none or the identity.
     pub grade: Option<crate::gamma::ColourMatrix>,
+    pub(crate) fade_strength: Option<f32>,
 }
 
 impl Default for Lighting {
@@ -549,6 +550,7 @@ impl Default for Lighting {
             sky_inputs: None,
             bloom: None,
             grade: None,
+            fade_strength: None,
         }
     }
 }
@@ -730,6 +732,7 @@ pub struct Scene {
     pub lighting: Lighting,
     /// Area-authored postprocessing RGB transfer curve.
     pub colour_curve: Option<std::sync::Arc<[[f32; 4]; 256]>>,
+    pub(crate) fade_masks: Option<[usize; 2]>,
     /// The point lights of the placed models (see [`PointLightSource`]).
     pub points: Vec<PointLightSource>,
     /// Flicker parameters in the same order as `points`.
@@ -780,6 +783,7 @@ impl Clone for Scene {
             bounds: self.bounds,
             lighting: self.lighting,
             colour_curve: self.colour_curve.clone(),
+            fade_masks: self.fade_masks,
             points: self.points.clone(),
             point_flicker: self.point_flicker.clone(),
             probes: self.probes.clone(),
@@ -826,6 +830,7 @@ impl Scene {
             bounds,
             lighting: Lighting::default(),
             colour_curve: None,
+            fade_masks: None,
             points: Vec::new(),
             point_flicker: Vec::new(),
             probes: Vec::new(),

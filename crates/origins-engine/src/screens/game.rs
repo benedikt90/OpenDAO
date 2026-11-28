@@ -81,6 +81,9 @@ pub struct GameScreens {
     /// The tooltip movie (`tooltips.gfx`) over the screens, and what it needs to start: the screens' hover tooltips are
     /// shown by it, as the HUD's are (see `update_tooltips`).
     tooltips: Option<GuiManager>,
+    /// The training hint is drawn over the game and its screens without taking input.
+    training: Option<GuiManager>,
+    training_visible: bool,
     rm: Arc<ResMan>,
     names: Vec<(String, u16)>,
 }
@@ -111,6 +114,8 @@ impl GameScreens {
             level_up_of: None,
             tactics_fed: None,
             tooltips: None,
+            training: None,
+            training_visible: false,
             rm,
             names: names.to_vec(),
         })
@@ -497,6 +502,9 @@ impl GameScreens {
         }
         self.refuse_pushes();
         self.screens.apply_requests();
+        // Full-screen screen backgrounds and anchored controls use Stage dimensions in
+        // their authored layout; keep them in sync with the actual display.
+        self.screens.set_viewport(size);
         if std::mem::take(&mut self.requests.borrow_mut().back_to_menu) {
             self.back_to_menu = true;
         }
@@ -527,7 +535,7 @@ impl GameScreens {
         self.screens.update(ms);
         self.screens.deliver_tokens();
         self.screens.show_ability_description_icon();
-        self.update_tooltips(ms);
+        self.update_tooltips(ms, size);
         messages.extend(self.screens.take_new_messages());
         messages
     }
@@ -536,7 +544,7 @@ impl GameScreens {
     /// elements (`DisplayTooltip` writes `GUI.TooltipText` and `GUITooltips.*` into the screen's own attributes) are
     /// copied to the tooltip movie, which draws the tooltip over the screens. The HUD does the same for its movies
     /// (`hud::copy_tooltips`); the screens had no tooltip movie, so no inventory item, category tab or button showed one.
-    fn update_tooltips(&mut self, ms: u32) {
+    fn update_tooltips(&mut self, ms: u32, size: (u32, u32)) {
         if self.tooltips.is_none() {
             let mut tooltips = match GuiManager::new(
                 Arc::clone(&self.rm),
@@ -561,6 +569,7 @@ impl GameScreens {
         let Some(tooltips) = self.tooltips.as_mut() else {
             return;
         };
+        tooltips.set_viewport(size);
         // A drag hides the tooltips until it ends: the row under the pointer is the drag's, not a tooltip to read
         // (`GUI.Dragging` is set on the source screen; the exe re-enables the tooltips in StopDraggingMessage, pass 597)
         let dragging = matches!(
@@ -578,6 +587,50 @@ impl GameScreens {
         tooltips.deliver_tokens();
     }
 
+    pub fn showing_training(&self) -> bool {
+        self.training_visible
+    }
+
+    /// The shipped popup movie reads the current step and lays out its own training hint.
+    /// Keep its movie out of the modal screen stack so the input that advances the step still reaches the game.
+    pub fn update_training(&mut self, step: Option<i32>, ms: u32, size: (u32, u32)) {
+        const STEP: &str = "Tutorials.TrainingStep";
+        use crate::gui_manager::POPUP_LAYER;
+        self.training_visible = false;
+        if self.training.is_none() && step.is_some() {
+            let setup = (|| -> Result<GuiManager> {
+                let mut layer = GuiManager::new(
+                    Arc::clone(&self.rm),
+                    &self.names,
+                    Rc::new(RefCell::new(Requests::default())),
+                )?;
+                layer.set_default("Tutorials.Enabled", HostValue::Number(1.0));
+                layer.set_default(STEP, HostValue::Number(0.0));
+                layer.push(POPUP_LAYER)?;
+                layer.set_viewport(size);
+                for _ in 0..3 {
+                    layer.update(FRAME_MS);
+                }
+                layer.restart_top_scene();
+                Ok(layer)
+            })();
+            match setup {
+                Ok(layer) => self.training = Some(layer),
+                Err(error) => {
+                    eprintln!("error: the training tutorial: {error:#}");
+                    return;
+                }
+            }
+        }
+        if let Some(layer) = self.training.as_mut() {
+            layer.set_viewport(size);
+            layer.set_value(STEP, HostValue::Number(f64::from(step.unwrap_or(0))));
+            layer.update(ms);
+            layer.deliver_tokens();
+            self.training_visible = step.is_some();
+        }
+    }
+
     /// Draw the screens over the frame.
     pub fn draw(
         &self,
@@ -588,6 +641,9 @@ impl GameScreens {
         images: &mut dyn ImageSource,
     ) {
         self.screens.draw(gui, gpu, target, size, images, None);
+        if let Some(training) = self.training.as_ref().filter(|_| self.training_visible) {
+            training.draw(gui, gpu, target, size, images, None);
+        }
         if let Some(tooltips) = self.tooltips.as_ref().filter(|_| self.modal()) {
             tooltips.draw(gui, gpu, target, size, images, None);
         }
@@ -657,6 +713,36 @@ mod tests {
         assert!(game.modal(), "the menu stays open while nothing closes it");
         game.escape();
         assert!(!game.modal() && !game.paused());
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn the_authored_training_hint_does_not_take_input() {
+        let Some(dir) = std::env::var_os("DAO_PATH") else {
+            return;
+        };
+        let (rm, names) = aurora::dao::index_dao_with_names(std::path::Path::new(&dir)).unwrap();
+        let mut game = GameScreens::new(Arc::new(rm), &names).unwrap();
+        for _ in 0..45 {
+            game.update_training(Some(1), FRAME_MS, (1280, 800));
+        }
+        assert!(game.showing_training());
+        assert!(!game.modal() && !game.paused());
+        let training = game.training.as_ref().unwrap();
+        let text = training.top_texts().join(" ");
+        assert!(text.contains("Tactical View"), "{text}");
+        assert!(text.contains("Scroll forward"), "{text}");
+        assert!(!text.contains("Show Tutorials"), "{text}");
+
+        game.update_training(None, FRAME_MS, (1280, 800));
+        assert!(!game.showing_training());
+        assert!(!game.modal());
+        for _ in 0..45 {
+            game.update_training(Some(2), FRAME_MS, (1280, 800));
+        }
+        let text = game.training.as_ref().unwrap().top_texts().join(" ");
+        assert!(!text.contains("Tactical View"), "{text}");
+        assert!(!text.is_empty());
     }
 
     /// A script's dialog box answers through its OK button's callback, which the stack takes once.

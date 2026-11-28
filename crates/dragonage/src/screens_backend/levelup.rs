@@ -10,6 +10,7 @@ use flash::avm::HostValue;
 use nwscript::ObjectId;
 
 use super::charrecord::{self, creature_values};
+use crate::rules::tables::LEVEL;
 use crate::world::World;
 
 /// The token prefix the level-up movie reads the creature from.
@@ -19,6 +20,10 @@ pub const CREATURE: &str = "CharGenCreature";
 pub fn values(world: &mut World, id: ObjectId) -> Vec<(String, HostValue)> {
     let mut out = creature_values(world, id, CREATURE);
     let pending = is_pending(world, id);
+    let level_token = format!("{CREATURE}.Attributes.{LEVEL}.Total");
+    if let Some((_, value)) = out.iter_mut().find(|(token, _)| *token == level_token) {
+        *value = HostValue::Number(f64::from(world.ability_learning_level(id)));
+    }
     out.push((
         format!("{CREATURE}.Stats.CanLevelUp"),
         HostValue::Boolean(pending),
@@ -33,9 +38,7 @@ pub fn values(world: &mut World, id: ObjectId) -> Vec<(String, HostValue)> {
 /// whether creature `id` has it (`HasAbility`) and whether its prerequisites are met
 /// (`HasAbilityPreRequisites`), and its achievement (`HasAchievement`, the unlocked names).
 ///
-/// The GUI backend answers the FSCommands from these, since it cannot reach the world. The rules are the
-/// port's reading of the `abi_base` row (PrereqLevel against the creature's level, PrereqAttribute against
-/// its total, PrereqAbility against its abilities), not checked against the engine's routine.
+/// The GUI backend answers the FSCommands from these, using the same rules as manual purchases.
 pub fn queries(world: &mut World, id: ObjectId) -> Vec<(String, HostValue)> {
     let mut out = Vec::new();
     let Some(classes) = world.twoda("cla_data") else {
@@ -52,7 +55,7 @@ pub fn queries(world: &mut World, id: ObjectId) -> Vec<(String, HostValue)> {
         let ability = row.int("StartingAbility1");
         let achievement = row.string("Achievement").to_string();
         let has = owned.contains(&ability);
-        let met = world.ability_prerequisites_met(id, ability);
+        let met = world.can_learn_ability(id, ability);
         out.push((
             format!("Query.HasAbility.{}.{ability}", id.0),
             HostValue::Boolean(has),
@@ -136,15 +139,9 @@ pub fn assign_attribute(world: &mut World, id: ObjectId, attribute: i32, points:
     )
 }
 
-/// Learn or unlearn ability `ability` on creature `id`: the creation script's event 51. Its second
-/// integer is the branch: 0 for a talent or skill (pool 36 or 35), 1 for a specialization (pool 38).
-/// A negative `ability` takes it back. See `NewGame::assign_ability` for the creation's use.
+/// Apply the level-up movie's signed selection through the shared character-creation rules.
 pub fn assign_ability(world: &mut World, id: ObjectId, ability: i32, specialization: bool) -> bool {
-    world.chargen_event(
-        id,
-        crate::events::EventType::CHARGEN_ASSIGN_ABILITIES,
-        &[ability, i32::from(specialization)],
-    )
+    world.assign_chargen_ability(id, ability, specialization)
 }
 
 #[cfg(test)]
@@ -172,6 +169,47 @@ mod tests {
         world.clear_base(hero, HEALTH);
         world.clear_base(hero, MANA_STAMINA);
         (world, hero)
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn manual_spell_learning_respects_authored_level_and_preserves_points() {
+        let game = PathBuf::from(std::env::var("DAO_PATH").expect("set DAO_PATH"));
+        let (mut world, hero) = warrior(&game);
+        world.set_player_class(hero, 2, 1);
+        world.grant_class_abilities(hero, 2);
+        let bolt = 200254;
+        let shield = 200255;
+        let staff_focus = 200256;
+
+        world.rules.set_base(hero, POOL_TALENTS, 3.0);
+        assert!(world.assign_chargen_ability(hero, bolt, false));
+        assert!(!world.assign_chargen_ability(hero, shield, false));
+        assert_eq!(world.creature_property(hero, POOL_TALENTS, 1), 2.0);
+        assert!(!world.creature_ability_list(hero).contains(&shield));
+
+        // The level-up spends level 3's points before the character record is committed.
+        world.rules.set_base(hero, LEVEL, 2.0);
+        world.set_experience(hero, 4501.0);
+        assert!(is_pending(&mut world, hero));
+        assert_eq!(world.ability_learning_level(hero), 3.0);
+        assert_eq!(world.creature_property(hero, LEVEL, 1), 2.0);
+        assert!(assign_ability(&mut world, hero, shield, false));
+        assert!(world.creature_ability_list(hero).contains(&shield));
+        let points = world.creature_property(hero, POOL_TALENTS, 1);
+        assert!(!world.assign_chargen_ability(hero, staff_focus, false));
+        assert_eq!(world.creature_property(hero, POOL_TALENTS, 1), points);
+        assert!(!world.creature_ability_list(hero).contains(&staff_focus));
+
+        // The movie can still undo a purchase and refund its point.
+        assert!(assign_ability(&mut world, hero, -shield, false));
+        assert_eq!(world.creature_property(hero, POOL_TALENTS, 1), points + 1.0);
+        assert!(!world.creature_ability_list(hero).contains(&shield));
+        assert!(world.assign_chargen_ability(hero, shield, false));
+
+        world.rules.set_base(hero, LEVEL, 6.0);
+        assert!(world.assign_chargen_ability(hero, staff_focus, false));
+        assert!(world.creature_ability_list(hero).contains(&staff_focus));
     }
 
     /// The level-up of a real hero, from the XP that makes it due to the finished level. The points come

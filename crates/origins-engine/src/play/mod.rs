@@ -63,7 +63,7 @@ use dragonage::events::{Event, EventType};
 use dragonage::hud_backend::{HudArea, HudFeed};
 use dragonage::plot::PlotFlags;
 use dragonage::world::{object_type, World};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use nwscript::ObjectId;
 use render::anim_dragonage::{AnimData, Mat4 as Bone, SkinPlan};
 use viewer::assets;
@@ -282,10 +282,18 @@ struct Arrival {
     then: Then,
 }
 
+#[derive(Clone, Copy)]
+enum LineCutEnd {
+    Embedded(f32),
+    Playback,
+}
+
 /// A conversation in progress: its line and the replies offered to the hero.
 struct Talk {
     conv: Rc<Conversation>,
     npc: ObjectId,
+    /// The other participant supplied by the conversation request.
+    partner: ObjectId,
     /// The current line, or None before the first line.
     line: Option<usize>,
     /// The lines the hero can reply with, in the order they are numbered.
@@ -301,9 +309,9 @@ struct Talk {
     /// The depth of field the last NPC line with an embedded cut asked for (`Line::shot`): focus distance, focal
     /// radius, near fade, far fade and max blur. It holds over the hero's replies.
     dof: Option<[f32; 5]>,
-    /// Optional smoothing for automatically focused shots; reset at authored camera cuts.
+    /// Optional smoothing for automatically focused shots.
     focus_pull: crate::conversation_camera::FocusPull,
-    /// Authored camera cuts opt out until an automatic camera is selected again.
+    /// Only an automatic camera can use a default depth of field and smooth its focus.
     focus_pull_allowed: bool,
     /// The stage camera the last line with an embedded cut names (`Line::shot`, `LineShot::camera`), and the one the
     /// chosen shot was made for: a change chooses the shot again (see `conversation_camera::style`).
@@ -314,16 +322,21 @@ struct Talk {
     authored: Option<crate::conversation_camera::Authored>,
     /// A camera in a stage explicitly placed by the area.
     fixed_shot: Option<(crate::conversation_camera::Shot, Option<f32>)>,
+    /// The last rendered shot and actor poses while this line waits for a reply.
+    held_cut: Option<CutscenePlay>,
     /// Original and staged positions of a temporarily placed conversation participant.
-    staged_hero: Option<(Vec3, Vec3)>,
+    staged_partner: Option<(Vec3, Vec3)>,
     /// Explicit staged headtracks: actor, target, start and stop in the line.
     stage_headtracks: Vec<(ObjectId, ObjectId, f32, f32)>,
+    /// Looping base poses supplied by the current embedded dialogue stage.
+    stage_poses: HashMap<ObjectId, (Arc<AnimData>, f32)>,
     /// The shots the current line's cut still switches to (`Line::later_shots`), earliest first, and the seconds the
     /// line has played: a shot is taken when the clock reaches its start.
     later_shots: Vec<(f32, dragonage::cutscene::LineShot)>,
     line_clock: f32,
-    /// The run time of the current line's embedded cut (`Line::cut_seconds`) while its end has not been answered.
-    cut_end: Option<f32>,
+    /// Embedded staging follows the line clock. A separately loaded CUT has its own clock,
+    /// which can be held by a movie, seeked by Escape, or finished by a script.
+    cut_end: Option<LineCutEnd>,
 }
 
 /// Runs a conversation's scripts through the world. The event is the speaker's dialogue event,
@@ -446,6 +459,10 @@ type PlaceableBox = (
 );
 
 struct Tracked {
+    /// True when the authored model consists only of subpixel proxy geometry.
+    tiny_proxy: bool,
+    /// Appearance supplies a visual effect for this microscopic proxy.
+    appearance_crust: bool,
     height: Option<f32>,
     object: ObjectId,
     kind: InstanceKind,
@@ -488,6 +505,8 @@ struct Tracked {
 struct Acting {
     /// This state is a weapon swing, rather than an idle, hit reaction or cast.
     weapon_swing: bool,
+    /// The authored bow strike's time in the current swing clip.
+    bow_string_release: Option<f32>,
     /// A restored ambient loop yields to subsequent movement or animation commands.
     saved_loop: bool,
     /// A line gesture can be reset to idle at its authored RevertAnim boundary.
@@ -522,6 +541,7 @@ impl Acting {
     fn new(start: f32, segments: Vec<(Arc<AnimData>, f32)>) -> Acting {
         Acting {
             weapon_swing: false,
+            bow_string_release: None,
             saved_loop: false,
             dialogue: false,
             start,
@@ -625,6 +645,8 @@ impl Loco {
 struct Gait {
     walk: Option<Arc<AnimData>>,
     run: Option<Arc<AnimData>>,
+    walk_contacts: Vec<f32>,
+    run_contacts: Vec<f32>,
     /// Metres a second, from the appearance row; 0 when the row has none.
     walk_speed: f32,
     run_speed: f32,
@@ -641,6 +663,8 @@ impl Tracked {
 struct Locomotion {
     walk: Arc<AnimData>,
     run: Arc<AnimData>,
+    walk_contacts: Vec<f32>,
+    run_contacts: Vec<f32>,
 }
 
 /// A track plan of the layered or ambient palettes, kept with the animation and the clip it was made for (see
@@ -731,6 +755,7 @@ pub struct Play {
     picker: Option<Picker>,
     /// The object under the cursor: an index of `tracked`.
     hover: Option<usize>,
+    hover_fallback: Option<usize>,
     /// The cursor the pointer shows, by its file's name (see [`crate::cursor::SHOWN`]), decided each frame.
     pointer: &'static str,
     /// The object last shown as highlighted, and the draws that were highlighted for it. The
@@ -773,6 +798,8 @@ pub struct Play {
     aim_draw: Option<usize>,
     /// The size of the view, in pixels.
     size: (u32, u32),
+    /// Physical pixels per logical display pixel, used for HUD layout.
+    hud_scale: f64,
     /// Set the heading behind the hero at the first follow (`ORIGINS_CAM=behind,...`).
     behind_pending: bool,
     yaw: f32,
@@ -794,8 +821,6 @@ pub struct Play {
     /// that do not offer the waiting reply are answered as before (`auto`), so the conversation goes on.
     pending_replies: VecDeque<talk::PendingReply>,
     /// The owner and kind of the script's dialog box on screen, for the POPUP_RESULT event when it is answered
-    /// The training steps (`BeginTrainingStep`) the tutorial box has shown this session: each shows once.
-    training_seen: HashSet<i32>,
     /// The movie that was on top of the screen stack last frame (the tutorial's screen events, `note_training_screen`).
     last_top_movie: Option<String>,
     /// Conversations are answered by their first reply (`auto`), a second apart.
@@ -921,6 +946,7 @@ pub struct Play {
     /// The cutscene's own creatures, made for its actors no object of the area drives, once the
     /// cutscene is about to begin (see `cutscene_frame`). None until then.
     cutscene_owned: Option<Vec<ObjectId>>,
+    cutscene_props: Vec<crate::area_scene::CutsceneProp>,
     /// The scene of a new area, for the window to upload.
     pending_scene: Option<Scene>,
     /// The draws of each room's models by `EnvRoomID`, and the fog of war each room shows now (see `update_room_fog`).
@@ -967,6 +993,16 @@ pub struct Setup {
 }
 
 impl Play {
+    pub(crate) fn set_hud_scale(&mut self, scale: f64) {
+        let scale = if scale.is_finite() { scale.max(1.0) } else { 1.0 };
+        if self.hud_scale != scale {
+            self.hud_scale = scale;
+            if let Some(hud) = self.hud.as_mut() {
+                hud.set_viewport_scale(self.size, scale);
+            }
+        }
+    }
+
     /// The play host for `setup`, and the scene to show first.
     pub fn new(setup: Setup) -> Result<(Play, Scene)> {
         let Setup {
@@ -995,6 +1031,8 @@ impl Play {
         let locomotion = Locomotion {
             walk: Arc::new(assets::load_anim(&rm, "cmov.walkf").context("the walk animation")?),
             run: Arc::new(assets::load_anim(&rm, "cmov.runf").context("the run animation")?),
+            walk_contacts: crate::combat_anim::foot_contacts(&rm, "cmov.walkf"),
+            run_contacts: crate::combat_anim::foot_contacts(&rm, "cmov.runf"),
         };
         // `ORIGINS_NO_BLINK=1` (harness): no eyelid overlay, to see the lids' own pose.
         let blink = if std::env::var_os("ORIGINS_NO_BLINK").is_some() {
@@ -1071,6 +1109,7 @@ impl Play {
             sky_radius: far * 0.8,
             picker: None,
             hover: None,
+            hover_fallback: None,
             pointer: "standard",
             hover_shown: None,
             hover_draws: Vec::new(),
@@ -1095,6 +1134,7 @@ impl Play {
             script_target: None,
             aim_draw: None,
             size: (1024, 768),
+            hud_scale: 1.0,
             behind_pending: start_camera().3,
             yaw: start_camera().0,
             pitch: start_camera().1,
@@ -1106,7 +1146,6 @@ impl Play {
             steer_heading: None,
             choices: VecDeque::new(),
             pending_replies: VecDeque::new(),
-            training_seen: HashSet::default(),
             last_top_movie: None,
             auto_talk: false,
             autofight: None,
@@ -1168,6 +1207,7 @@ impl Play {
             switch_hold: 0,
             calm_frames: 0,
             cutscene_owned: None,
+            cutscene_props: Vec::new(),
             pending_scene: None,
             room_draws: Vec::new(),
             room_fog: HashMap::default(),
@@ -1184,7 +1224,7 @@ impl Play {
             updates: 0,
             update_time: 0.0,
         };
-        play.adopt(scene, waypoint.as_deref());
+        play.adopt(scene, waypoint.as_deref(), false);
         let first = play.pending_scene.take().context("the area has no scene")?;
         Ok((play, first))
     }
@@ -1206,6 +1246,8 @@ impl Play {
         let creatures = of_type(object_type::CREATURE);
 
         let mut tracked = Vec::new();
+        let appearance_rm = self.rm.clone();
+        let mut appearance_sheets = crate::area_scene::Sheets::new(&appearance_rm);
         for instance in instances {
             let object = match instance.kind {
                 InstanceKind::Waypoint(k) => waypoints.get(k).copied(),
@@ -1242,6 +1284,10 @@ impl Play {
                 .map(|&d| (d, inverse * scene.draws[d].transform))
                 .collect();
             tracked.push(Tracked {
+                tiny_proxy: !instance.draws.is_empty() && instance.draws.iter().all(|&d| scene.draw_bounds(d).is_some_and(|b| b.radius() < 0.05)),
+                appearance_crust: appearance_sheets.by_id(2)
+                    .and_then(|t| t.find_row("ID", &self.world.appearance_type(object).to_string())
+                        .map(|r| r.int("Crust_Effect") > 0)).unwrap_or(false),
                 height: instance.height,
                 object,
                 kind: instance.kind,
@@ -1326,6 +1372,34 @@ impl Play {
     }
 }
 
+/// Move the cutscene's rigid props after posing their targets.
+fn place_cutscene_props(
+    live: &Live<'_>,
+    props: &[crate::area_scene::CutsceneProp],
+    cues: &[crate::cutscene_play::CutsceneModelCue<'_>],
+    cut: Option<&CutscenePlay>,
+) {
+    for prop in props {
+        let placement = cues
+            .iter()
+            .find(|cue| cue.actor == prop.actor && cue.animation.is_none())
+            .map(|cue| Mat4::from_scale_rotation_translation(
+                Vec3::splat(cue.scale),
+                Quat::from_array(cue.orientation),
+                Vec3::from(cue.position),
+            ));
+        for &(draw, local) in &prop.draws {
+            live.set_hidden(draw, placement.is_none());
+            if let Some(world) = placement {
+                live.set_transform(draw, world * local);
+            }
+        }
+        if let Some(string) = &prop.bowstring {
+            string.place(live, placement, cut.and_then(|cut| cut.prop_bow_nock(prop.actor)));
+        }
+    }
+}
+
 /// Minimap headings are degrees anticlockwise from north; the camera looks along +X at zero.
 fn camera_heading(camera: &Camera) -> f32 {
     let forward = camera.forward();
@@ -1357,7 +1431,7 @@ impl Host for Play {
     fn set_size(&mut self, size: (u32, u32)) {
         self.size = size;
         if let Some(hud) = self.hud.as_mut() {
-            hud.set_viewport(size);
+            hud.set_viewport_scale(size, self.hud_scale);
         }
     }
 
@@ -1395,7 +1469,9 @@ impl Host for Play {
         {
             let tracked = self.tracked_objects();
             let spawned = crate::cutscene_play::spawn_unbound(&mut self.world, &tracked);
-            let rebuild = !spawned.is_empty();
+            let has_props = self.world.game().cutscene.as_ref()
+                .is_some_and(|p| crate::cutscene_play::static_props(&p.cutscene).next().is_some());
+            let rebuild = !spawned.is_empty() || has_props;
             self.cutscene_owned = Some(spawned);
             if rebuild {
                 self.rebuild_party();
@@ -1507,7 +1583,9 @@ impl Host for Play {
                     offset[0], offset[1]
                 ));
             }
-            crate::screen_shake::apply(camera, offset);
+            if self.cutscene.is_none() {
+                crate::screen_shake::apply(camera, offset);
+            }
         });
         camera.include_scene_depth(scene.bounds);
         self.camera_eye = Some(camera.eye);
@@ -1529,54 +1607,20 @@ impl Host for Play {
                 let party = chosen.contains(&t.object);
                 if !party && !self.world.is_hostile_to(self.hero, t.object) { return None; }
                 let object = self.world.object(t.object)?;
+                if !object.active || object.static_creature || self.world.creature_alpha(t.object) <= 0.0 { return None; }
                 let p = Vec3::from(object.position);
                 let floor = self.world.area_collision().and_then(|c| c.floor_height(p.x, p.y, p.z + 0.1)).unwrap_or(p.z);
                 ((p.z - floor).abs() < 0.3).then_some((Vec3::new(p.x, p.y, floor + 0.03), party))
             }).collect()
         } else { Vec::new() };
-        profile::time("play vfx", || {
-            let (tracked, mirror) = (&self.tracked, &self.mirror);
-            self.vfx.frame(
-                time.dt,
-                &mut self.world,
-                &self.rm,
-                live,
-                camera,
-                &|object, hook| anim::hook_world(tracked, mirror, scene, object, hook),
-                &|object, slot| {
-                    let tracked = tracked.iter().filter(|t| t.object == object);
-                    match slot {
-                        // A weapon's own decal: the draws of the weapon in that hand
-                        Some(slot) => tracked
-                            .flat_map(|t| t.weapon_slots.iter())
-                            .filter(|&&(_, s)| s == slot)
-                            .map(|&(draw, _)| draw)
-                            .collect(),
-                        None => tracked
-                            .flat_map(|t| t.draws.iter().map(|&(draw, _)| draw))
-                            .collect(),
-                    }
-                },
-                &reticles,
-                self.tracked
-                    .iter()
-                    .flat_map(|t| {
-                        let swing = self
-                            .acting
-                            .get(&t.object)
-                            .filter(|a| a.weapon_swing && a.at(self.elapsed).is_some())
-                            .map(|a| a.start.to_bits());
-                        anim::weapon_trail_edges(t, mirror, scene)
-                            .into_iter()
-                            .filter_map(move |(weapon, edge, duration)| {
-                                swing.map(|id| (t.object, weapon, id, edge, duration))
-                            })
-                    })
-                    .collect(),
-            );
-        });
         let size = self.size;
-        for at in std::mem::take(&mut self.picker_clicks) {
+        let cinematic_input_blocked = self.world_pointer_blocked();
+        let world_hover_blocked = self.world_hover_blocked();
+        let picker_clicks = std::mem::take(&mut self.picker_clicks);
+        for at in picker_clicks
+            .into_iter()
+            .filter(|_| !cinematic_input_blocked)
+        {
             if let Some(index) = self.pick(live, camera, at) {
                 let object = self.tracked[index].object;
                 self.pick_candidate_in_scene(object);
@@ -1584,12 +1628,13 @@ impl Host for Play {
         }
         let clicks = std::mem::take(&mut self.clicks);
         // A cutscene takes the clicks: the hero does not walk or use anything while it plays.
-        let clicks = if self.cutscene.is_some() {
+        let clicks = if world_hover_blocked {
             Vec::new()
         } else {
             clicks
         };
-        if let Some(at) = self.hud_release.take() {
+        let hud_release = self.hud_release.take();
+        if let Some(at) = hud_release.filter(|_| !cinematic_input_blocked) {
             let size = self.size;
             if let Some(hud) = self.hud.as_mut() {
                 hud.pointer(at, size, Some(false));
@@ -1632,9 +1677,22 @@ impl Host for Play {
                 let picked = self.pick(live, camera, at);
                 if matches!(click, WorldClick::Select(_)) {
                     if let Some(index) = picked {
-                        self.select_member(self.tracked[index].object);
+                        if matches!(self.tracked[index].kind, InstanceKind::Placeable(_)) {
+                            self.interact(index);
+                        } else {
+                            self.select_member(self.tracked[index].object);
+                        }
                     }
                     continue;
+                }
+                if let (WorldClick::Order(_), Some(index)) = (click, picked) {
+                    let target = self.tracked[index].object;
+                    if matches!(self.tracked[index].kind, InstanceKind::Placeable(_))
+                        && self.world.has_secondary_examination(target)
+                    {
+                        self.examine_placeable(target);
+                        continue;
+                    }
                 }
                 if std::env::var_os("ORIGINS_PICK_LOG").is_some() {
                     let what = picked.map(|i| {
@@ -1679,21 +1737,33 @@ impl Host for Play {
             // The hover's pick is started every HOVER_FRAMES frames, and lands on a later frame once
             // the GPU has read it back (`hover_poll` never waits). The highlight lags by a frame or
             // two, and no pick starts while one is in flight.
-            profile::time("hover poll", || self.hover_poll(live));
-            match self.cursor {
-                Some(at) => {
-                    let due = self
-                        .hover_frame
-                        .is_none_or(|last| frame.saturating_sub(last) >= HOVER_FRAMES);
-                    if due && profile::time("hover submit", || self.hover_submit(live, camera, at))
-                    {
-                        self.hover_frame = Some(frame);
+            if world_hover_blocked {
+                self.press = None;
+                self.right_press = None;
+                self.orbit_from = None;
+                self.selection_drag = false;
+                self.hover = None;
+                self.hover_fallback = None;
+                self.hover_frame = None;
+                self.hover_forget();
+            } else {
+                profile::time("hover poll", || self.hover_poll(live));
+                match self.cursor {
+                    Some(at) => {
+                        let due = self
+                            .hover_frame
+                            .is_none_or(|last| frame.saturating_sub(last) >= HOVER_FRAMES);
+                        if due
+                            && profile::time("hover submit", || self.hover_submit(live, camera, at))
+                        {
+                            self.hover_frame = Some(frame);
+                        }
                     }
-                }
-                None => {
-                    self.hover = None;
-                    self.hover_frame = None;
-                    self.hover_forget();
+                    None => {
+                        self.hover = None;
+                        self.hover_frame = None;
+                        self.hover_forget();
+                    }
                 }
             }
             let pointer = self.pointer_name(camera, size);
@@ -1713,6 +1783,52 @@ impl Host for Play {
         profile::time("play move models", || {
             self.move_models(live, scene, &view, time.elapsed);
         });
+        profile::time("play vfx", || {
+            let cut = self.cutscene.as_ref().or_else(|| self.talk.as_ref()?.held_cut.as_ref());
+            let cues = cut.map_or_else(Vec::new, |cut| cut.model_cues());
+            place_cutscene_props(live, &self.cutscene_props, &cues, cut);
+            // Rigid props hold with the shot. Timed effects finish when the cut's clock stops.
+            self.vfx.cutscene_models(&self.rm, if self.cutscene.is_some() { &cues } else { &[] });
+            let (tracked, mirror) = (&self.tracked, &self.mirror);
+            self.vfx.frame(
+                time.dt,
+                &mut self.world,
+                &self.rm,
+                live,
+                camera,
+                &|object, hook| anim::hook_world(tracked, mirror, scene, object, hook),
+                &|object, slot| {
+                    let tracked = tracked.iter().filter(|t| t.object == object);
+                    match slot {
+                        // A weapon's own decal: the draws of the weapon in that hand
+                        Some(slot) => tracked
+                            .flat_map(|t| t.weapon_slots.iter())
+                            .filter(|&&(_, s)| s == slot)
+                            .map(|&(draw, _)| draw)
+                            .collect(),
+                        None => tracked
+                            .flat_map(|t| t.draws.iter().map(|&(draw, _)| draw))
+                            .collect(),
+                    }
+                },
+                &reticles,
+                self.tracked
+                    .iter()
+                    .flat_map(|t| {
+                        let swing = self
+                            .acting
+                            .get(&t.object)
+                            .filter(|a| a.weapon_swing && a.at(self.elapsed).is_some())
+                            .map(|a| a.start.to_bits());
+                        anim::weapon_trail_edges(t, mirror, scene)
+                            .into_iter()
+                            .filter_map(move |(weapon, edge, duration)| {
+                                swing.map(|id| (t.object, weapon, id, edge, duration))
+                            })
+                    })
+                    .collect(),
+            );
+        });
         for sky in &self.sky {
             live.set_transform(sky.draw, sky.transform(camera.eye));
         }
@@ -1721,8 +1837,10 @@ impl Host for Play {
 
         profile::time("play audio", || {
             let requests = self.world.take_sound_requests();
+            let paused = self.game_paused() || self.trail.is_some();
             let world = &self.world;
             if let Some(audio) = self.audio.as_mut() {
+                audio.pause_barks(paused);
                 audio.update_frame(requests, world, camera, time.dt);
             }
         });
@@ -1763,15 +1881,18 @@ impl Host for Play {
             cutscene.fade(gpu, target, format);
             cutscene.movie(gpu, target, format, size);
         }
-        if let (Some(movie), Some(_)) = (self.subtitles.as_ref(), self.cutscene.as_ref()) {
-            let rm = &self.rm;
-            let gui = self
-                .gui
-                .get_or_insert_with(|| GuiRenderer::new(gpu, format));
-            let images = self
-                .images
-                .get_or_insert_with(|| GameImages::new(rm.clone()));
-            movie.draw(gui, gpu, target, size, images);
+        let showing_cut = self.cutscene.as_ref().or_else(|| self.talk.as_ref()?.held_cut.as_ref());
+        if let (Some(movie), Some(cutscene)) = (self.subtitles.as_mut(), showing_cut) {
+            if !cutscene.movie_playing() {
+                let rm = &self.rm;
+                let gui = self
+                    .gui
+                    .get_or_insert_with(|| GuiRenderer::new(gpu, format));
+                let images = self
+                    .images
+                    .get_or_insert_with(|| GameImages::new(rm.clone()));
+                movie.draw(gui, gpu, target, size, images);
+            }
         }
         if let (true, Some(hud)) = (
             hud_drawn(
@@ -1815,7 +1936,7 @@ impl Host for Play {
             || self
                 .game_screens
                 .as_ref()
-                .is_some_and(GameScreens::book_leaving)
+                .is_some_and(|game| game.book_leaving() || game.showing_training())
         {
             let bar = self.bar_over_book();
             let rm = &self.rm;
@@ -1905,6 +2026,7 @@ impl Host for Play {
             eye: camera.eye,
         };
         self.move_models(live, scene, &view, self.elapsed);
+        place_cutscene_props(live, &self.cutscene_props, &[], None);
     }
 
     fn cursor_images(&self) -> Vec<Option<CursorImage>> {

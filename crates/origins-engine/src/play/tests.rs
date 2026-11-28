@@ -30,6 +30,89 @@ fn a_scene_change_discards_the_previous_draw_indices() {
     assert!(play.aim_draw.is_none_or(|draw| draw < after.draws.len()));
 }
 
+#[test]
+#[ignore = "needs DAO_PATH and a GPU adapter"]
+fn shift_updates_the_active_steering_order_and_release_preserves_a_new_order() {
+    use dragonage::abilities::AbilityUse;
+    use dragonage::actions::{new_command, Body, CommandType};
+
+    use std::rc::Rc;
+
+    let (mut play, _) = crate::frontend::tests::area_for_test("bhm600ar_fade_harrowing");
+    play.cutscene = None;
+    play.world.end_cutscene();
+    let hero = play.lead();
+    play.world.clear_commands(hero, true);
+    play.run_default = false;
+    play.keys.insert(KeyCode::KeyW);
+    play.steer();
+    let walking = play.world.current_command(hero).expect("a steering order");
+    assert!(matches!(walking.borrow().body, Body::Walk { fast: false, .. }));
+
+    play.keys.insert(KeyCode::ShiftLeft);
+    play.steer();
+    let running = play.world.current_command(hero).unwrap();
+    assert!(Rc::ptr_eq(&walking, &running));
+    assert!(matches!(running.borrow().body, Body::Walk { fast: true, .. }));
+
+    play.keys.remove(&KeyCode::ShiftLeft);
+    play.steer();
+    assert!(matches!(running.borrow().body, Body::Walk { fast: false, .. }));
+
+    let spell = new_command(
+        CommandType::UseAbility,
+        Body::Ability(AbilityUse {
+            ability: 200254,
+            target: hero,
+            location: None,
+        }),
+    );
+    play.world.add_command(hero, &spell, true, true, None);
+    play.keys.remove(&KeyCode::KeyW);
+    play.steer();
+    assert!(Rc::ptr_eq(&spell, &play.world.current_command(hero).unwrap()));
+}
+
+#[test]
+#[ignore = "needs DAO_PATH and a GPU adapter"]
+fn paused_steering_does_not_issue_orders_and_the_menu_owns_the_cursor() {
+    use viewer::camera::Camera;
+
+    let (mut play, _) = crate::frontend::tests::area_for_test("bhm600ar_fade_harrowing");
+    play.cutscene = None;
+    play.world.end_cutscene();
+    let hero = play.lead();
+    play.world.clear_commands(hero, true);
+    let camera = Camera::orbit(Vec3::ZERO, 0.0, 20.0, 3.0, 100.0);
+
+    play.key(KeyCode::Space, true);
+    play.key(KeyCode::Space, false);
+    assert!(play.user_paused());
+    play.key(KeyCode::KeyW, true);
+    play.steer();
+    assert!(play.world.current_command(hero).is_none());
+
+    play.key(KeyCode::Space, true);
+    play.key(KeyCode::Space, false);
+    assert!(!play.user_paused());
+    play.steer();
+    assert!(play.world.current_command(hero).is_some());
+    play.key(KeyCode::KeyW, false);
+    play.steer();
+
+    play.cursor = Some((100.0, 100.0));
+    play.script_target = Some(super::input::ScriptTarget {
+        mask: 1,
+        radius: 1.0,
+        event: dragonage::events::EventType(1),
+        recipient: hero,
+        script: String::new(),
+    });
+    play.game_screens().unwrap().escape();
+    assert!(play.world_hover_blocked());
+    assert_eq!(play.pointer_name(&camera, (1024, 768)), "standard");
+}
+
 /// `play attack TAG` on a tag several creatures share (the thugs): the nearest living one to the hero is the target. The
 /// caller drops the dead and the non-hostile first; the pick takes the nearest of what is left.
 #[test]

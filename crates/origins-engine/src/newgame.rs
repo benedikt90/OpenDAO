@@ -485,15 +485,17 @@ impl NewGame {
                 "GUICharGen.CharGenAssignAttribute" => {
                     self.assign_attribute(number(1) as i32, number(2) as i32)
                 }
-                // (creature, ability id, 0): the skill and talent screens, verified in the window log
-                // (["0", "100021", "0"] for the skill Stealing). A negative id takes the ability back. The script
-                // learns or unlearns it (HasAbility decides) and takes the talent or skill point.
                 // The movie recalculates highlight and button state from its remaining points
                 // when it receives the chain rows again, even for unmodified abilities.
                 "GameModeController.FindAbilityChains" => {
                     screens.refresh_observers(CHARGEN, "CharGenCreature.Stats.");
                 }
-                "GUICharGen.CharGenAssignAbility" => self.assign_ability((number(1) as i32).abs()),
+                // (creature, signed ability ID, 0). A negative ID refunds the purchase.
+                "GUICharGen.CharGenAssignAbility" => {
+                    if let Some(hero) = self.hero {
+                        self.world().assign_chargen_ability(hero, number(1) as i32, false);
+                    }
+                }
                 "GUICharGen.CharGenSelectName" => {
                     if let HostValue::String(name) =
                         screens.value_of(CHARGEN, "GUICharGen.TempCharName")
@@ -773,6 +775,7 @@ impl NewGame {
         if race == 0 || class == 0 {
             return;
         }
+        self.chain_key = None;
         let template = self
             .origin()
             .map_or_else(|| "default_player".to_string(), |o| o.template);
@@ -824,15 +827,6 @@ impl NewGame {
         }
     }
 
-    /// Learn or unlearn ability `ability` on the Skills or Talents screen: `sys_chargen`, event 51, with
-    /// the integer 0 (the talent or skill branch; 1 is the specialisation pool).
-    fn assign_ability(&mut self, ability: i32) {
-        if let Some(hero) = self.hero {
-            self.world()
-                .chargen_event(hero, EventType::CHARGEN_ASSIGN_ABILITIES, &[ability, 0]);
-        }
-    }
-
     /// Spend or take back attribute points, as the Attributes screen does: the creation script
     /// moves the points between the pool and the attribute (`sys_chargen`, event 50).
     fn assign_attribute(&mut self, attribute: i32, points: i32) {
@@ -842,6 +836,7 @@ impl NewGame {
                 EventType::CHARGEN_ASSIGN_ATTRIBUTES,
                 &[attribute, points],
             );
+            self.chain_key = None;
         }
     }
 
@@ -908,6 +903,7 @@ impl NewGame {
         {
             return;
         }
+        let learner = self.hero;
         let lists = crate::screens::chains::ability_chains(
             self.world(),
             "CharGenCreature",
@@ -915,6 +911,7 @@ impl NewGame {
             &owned,
             // the creator's races (human, elf, dwarf) are all humanoid
             true,
+            learner,
             |id| screens.talk_text(id),
         );
         self.chain_key = Some((class, owned));
@@ -1133,9 +1130,6 @@ impl NewGame {
             portrait::set_paperdoll(None);
             return;
         }
-        if self.choices.gender == 0 || self.choices.race == 0 {
-            return;
-        }
         let origin = self.origin();
         if let Ok(hero) = self.hero(origin.as_ref()) {
             portrait::set_paperdoll(Some(hero));
@@ -1233,6 +1227,12 @@ impl NewGame {
         let mut hero = crate::area_scene::blueprint_creature(&self.rm, template)
             .ok_or_else(|| anyhow!("no blueprint {template}"))?;
         let races = self.table("race_base");
+        // The creator starts with a human preview before the player commits to a race.
+        let race = match self.choices.race {
+            0 => chargen::RACE_HUMAN,
+            race => race,
+        };
+        let gender = self.choices.gender.max(chargen::GENDER_MALE);
         let data = hero.appearance_data.get_or_insert_with(|| AppearanceData {
             appearance_type: None,
             gender: None,
@@ -1242,24 +1242,23 @@ impl NewGame {
             head_tints: Vec::new(),
             head_nodes: Vec::new(),
         });
-        data.gender = Some(self.choices.gender.max(1));
+        data.gender = Some(gender);
         if let Some(appearance) = races
             .as_deref()
-            .and_then(|t| chargen::appearance_of_race(t, self.choices.race))
+            .and_then(|t| chargen::appearance_of_race(t, race))
         {
             data.appearance_type = Some(appearance);
         }
         data.head_morph.clear();
         data.head_nodes.clear();
-        let lists = Lists::new(&self.config, self.choices.race, self.choices.gender.max(1))
-            .existing(&self.rm);
+        let lists = Lists::new(&self.config, race, gender).existing(&self.rm);
         let (parts, tints) = chargen::head_of(&self.rm, &lists, &self.choices.look);
         data.head_parts = parts;
         data.head_tints = tints;
         // The preset's shape targets with the shape sliders' scales (see `SHAPES`), made again only when one input moved
         let look = &self.choices.look;
         let key = (
-            self.published,
+            (race, gender),
             look.head,
             look.hair,
             look.beard,

@@ -123,7 +123,7 @@ struct Install {
     mandatory: &'static [(&'static str, u32)],
     /// The single-player campaign directory, relative to the install root.
     campaign: &'static str,
-    /// Language of the voice-over archives, `audio/vo/<language>/vo`. Only Dragon Age II has them.
+    /// Speech language. Its waveform banks and facial animations share `audio/vo/<language>`.
     language: &'static str,
 }
 
@@ -481,7 +481,19 @@ impl<'a> Indexer<'a> {
         collect_files(dir, depth, &mut files)?;
 
         let mut loose = Vec::new();
+        let localized_voice = self.install.layout == Layout::Origins && dir.ends_with("audio");
         for path in files {
+            // These packs reuse resrefs across languages. Keep the voice bank and FaceFX archive
+            // on the same locale so directory order cannot pair one recording with another's curves.
+            if localized_voice
+                && path
+                    .strip_prefix(dir)
+                    .ok()
+                    .and_then(voice_locale)
+                    .is_some_and(|locale| !locale.eq_ignore_ascii_case(self.install.language))
+            {
+                continue;
+            }
             let Some(type_id) = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -512,6 +524,20 @@ impl<'a> Indexer<'a> {
         }
         Ok(())
     }
+}
+
+/// The locale under `audio/vo/<language>-<region>`. Audio outside those packs is shared.
+fn voice_locale(audio_path: &Path) -> Option<&str> {
+    let mut parts = audio_path.iter();
+    if !parts.next()?.to_str()?.eq_ignore_ascii_case("vo") {
+        return None;
+    }
+    let locale = parts.next()?.to_str()?;
+    let (language, region) = locale.split_once('-')?;
+    [language, region]
+        .into_iter()
+        .all(|part| part.len() == 2 && part.bytes().all(|letter| letter.is_ascii_alphabetic()))
+        .then_some(locale)
 }
 
 fn is_archive(type_id: u16) -> bool {
@@ -894,6 +920,43 @@ mod da2_tests {
 
         let rm = index_da2(scratch.root()).unwrap();
         assert!(rm.has("rimp_only", ty("gda")));
+    }
+
+    #[test]
+    fn dao_uses_one_locale_for_voice_banks_and_facial_animations() {
+        let scratch = Scratch::new("dao_speech_locale");
+        dao_install(&scratch);
+        let vo = "modules/single player/audio/vo";
+        for (locale, data) in [
+            ("en-us", b"english".as_slice()),
+            ("fr-fr", b"french".as_slice()),
+        ] {
+            scratch.write(&format!("{vo}/{locale}/vo/dialogue.fsb"), data);
+            scratch.write(&format!("{vo}/{locale}/vo/dialogue.fev"), data);
+            scratch.write(
+                &format!("{vo}/{locale}/facialanimations/dialogue.erf"),
+                &v30_archive(&[("53190_m.fxe", data)]),
+            );
+        }
+        scratch.write(
+            &format!("{vo}/fr-fr/facialanimations/variants.erf"),
+            &v30_archive(&[("53190_f.fxe", b"french")]),
+        );
+        scratch.write(
+            "modules/single player/audio/sound/dialogue_sfx.fsb",
+            b"shared",
+        );
+        scratch.write(
+            "modules/single player/override/override_facial.fxe",
+            b"override",
+        );
+        let rm = index_dao(scratch.root()).unwrap();
+        assert_eq!(rm.get("dialogue", ty("fsb")).unwrap(), b"english");
+        assert_eq!(rm.get("dialogue", ty("fev")).unwrap(), b"english");
+        assert_eq!(rm.get("53190_m", ty("fxe")).unwrap(), b"english");
+        assert!(!rm.has("53190_f", ty("fxe")));
+        assert_eq!(rm.get("dialogue_sfx", ty("fsb")).unwrap(), b"shared");
+        assert_eq!(rm.get("override_facial", ty("fxe")).unwrap(), b"override");
     }
 
     #[test]

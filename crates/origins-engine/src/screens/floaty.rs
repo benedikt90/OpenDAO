@@ -40,6 +40,41 @@ const SYMBOLS: [(&str, f64, &str); 6] = [
 /// The message symbol: the value of `FLOATY_SYMBOL_MESSAGE` in [`SYMBOLS`].
 const FLOATY_SYMBOL_MESSAGE: f64 = 1.0;
 
+fn update_stats_meter(hud: &mut GuiManager, id: u32, stats: &StatsFloaty) -> Result<()> {
+    hud.call_object(
+        LAYER,
+        "FloatyLayer",
+        "UpdateFloatyStats",
+        &[
+            number(f64::from(id)),
+            number(f64::from(stats.flags)),
+            Value::String(stats.name.as_str().into()),
+            number(f64::from(stats.current)),
+            number(f64::from(stats.total)),
+            number(f64::from(stats.rank)),
+        ],
+    )?;
+
+    let (current, total) = (stats.current, stats.total);
+    if total > 0 && current > 0 {
+        // The reverse meter starts at frame 1. Its movie computes round(remaining * frames)
+        // and gotoAndStop(0) leaves the previous fill on screen. Clamp that endpoint only.
+        let remaining = 1.0 - f64::from(current.min(total)) / f64::from(total);
+        for bar in ["HealthBar_mc", "HealthBarBoss_mc"] {
+            let progress =
+                format!("FloatyLayer.m_mapFloaties.{id}.{bar}.m_ProgressMC.m_ControlledMovie");
+            let frames = hud.vm_of(LAYER).and_then(|vm| {
+                vm.get_variable(&format!("{progress}._totalframes")).ok()
+            });
+            if matches!(frames, Some(Value::Number(n)) if n > 0.0 && (remaining * n).round() == 0.0) {
+                hud.call_object(LAYER, &progress, "gotoAndStop", &[number(1.0)])?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Stage pixels between two floaties of one object: the older ones rise as newer ones come (guess).
 const STACK: f64 = 22.0;
 
@@ -274,7 +309,9 @@ impl Floaties {
             let Some(at) = project(&view, size, head) else {
                 continue;
             };
-            let (sx, sy) = fit.to_stage(at.0, at.1);
+            // SetFloatyPosition adds (OriginalStageSize - Stage.size) / 2 itself.
+            // Pass viewport-relative coordinates, without applying that offset twice.
+            let (sx, sy) = (at.0 / f64::from(fit.scale), at.1 / f64::from(fit.scale));
             // The floaties of the object that came after this one are at its head, so this one rises above them
             let newer = self.live[index + 1..]
                 .iter()
@@ -315,6 +352,7 @@ impl Floaties {
         size: (u32, u32),
         enabled: bool,
         pointing: Pointing,
+        actor_height: &dyn Fn(ObjectId) -> Option<f32>,
     ) {
         if hud.stage_of(LAYER).is_none() || self.ensure(hud).is_err() {
             return;
@@ -368,14 +406,36 @@ impl Floaties {
             if let Some(flags) = drawn {
                 entry.flags = flags;
             }
-            let at = world.object(entry.object).and_then(|o| {
-                let [x, y, z] = o.position;
-                project(&view, size, Vec3::new(x, y, z + HEAD_HEIGHT + STATS_RAISE))
+            // Use the model's authored height for both its plate and the camera visibility ray.
+            // A tracked model is required, matching the engine's floaty creation rule.
+            let anchor = actor_height(entry.object).and_then(|height| {
+                world
+                    .object(entry.object)
+                    .map(|o| Vec3::from(o.position) + Vec3::Z * height.max(0.1))
             });
+            let at = anchor.and_then(|p| project(&view, size, p + Vec3::Z * STATS_RAISE));
             let on_screen = at.is_some_and(|(x, y)| {
                 x >= 0.0 && y >= 0.0 && x <= f64::from(size.0) && y <= f64::from(size.1)
             });
-            let visible = drawn.is_some() && on_screen;
+            let unobstructed = if drawn.is_some() && on_screen {
+                anchor.is_some_and(|p| {
+                    let ray = p - camera.eye;
+                    let length = ray.length();
+                    world
+                        .area_collision()
+                        .and_then(|c| {
+                            c.ray_cast_groups(
+                                camera.eye.to_array(),
+                                ray.to_array(),
+                                dragonage::physics::group::SIGHT,
+                            )
+                        })
+                        .is_none_or(|hit| hit.distance + 0.1 >= length)
+                })
+            } else {
+                false
+            };
+            let visible = drawn.is_some() && on_screen && unobstructed;
             if !self.stats.contains_key(&entry.object) {
                 self.next += 1;
                 let id = self.next;
@@ -408,26 +468,14 @@ impl Floaties {
                 continue;
             }
             if live.last.as_ref() != Some(&entry) {
-                let r = hud.call_object(
-                    LAYER,
-                    "FloatyLayer",
-                    "UpdateFloatyStats",
-                    &[
-                        number(f64::from(id)),
-                        number(f64::from(entry.flags)),
-                        Value::String(entry.name.as_str().into()),
-                        number(f64::from(entry.current)),
-                        number(f64::from(entry.total)),
-                        number(f64::from(entry.rank)),
-                    ],
-                );
+                let r = update_stats_meter(hud, id, &entry);
                 if let Err(e) = r {
                     eprintln!("error: stats floaty {id} not updated: {e:#}");
                 }
                 live.last = Some(entry.clone());
             }
             if let (true, Some(at)) = (visible, at) {
-                let (sx, sy) = fit.to_stage(at.0, at.1);
+                let (sx, sy) = (at.0 / f64::from(fit.scale), at.1 / f64::from(fit.scale));
                 let r = hud.call_object(
                     LAYER,
                     "FloatyLayer",
@@ -449,7 +497,7 @@ impl Floaties {
             if visible != live.shown {
                 let method = if visible { "ShowFloaty" } else { "HideFloaty" };
                 let _ = hud.call_object(LAYER, "FloatyLayer", method, &[number(f64::from(id))]);
-                live.shown = on_screen;
+                live.shown = visible;
             }
         }
     }
@@ -543,20 +591,23 @@ mod tests {
         for _ in 0..3 {
             hud.update(17);
         }
-        hud.call_object(
-            LAYER,
-            "FloatyLayer",
-            "UpdateFloatyStats",
-            &[
-                number(9.0),
-                number(35.0),
-                Value::String("Hurlock".into()),
-                number(40.0),
-                number(100.0),
-                number(2.0),
-            ],
-        )
-        .unwrap();
+        let mut stats = StatsFloaty {
+            object: ObjectId::INVALID,
+            flags: 35,
+            name: "Hurlock".into(),
+            current: 40,
+            total: 100,
+            rank: 2,
+        };
+        update_stats_meter(&mut hud, 9, &stats).unwrap();
+        let fill = "FloatyLayer.m_mapFloaties.9.HealthBar_mc._currentframe";
+        let damaged = hud.vm_of(LAYER).unwrap().get_variable(fill).unwrap();
+        assert!(matches!(damaged, Value::Number(n) if n > 1.0), "{damaged:?}");
+        stats.current = 115;
+        stats.total = 115;
+        update_stats_meter(&mut hud, 9, &stats).unwrap();
+        let full = hud.vm_of(LAYER).unwrap().get_variable(fill).unwrap();
+        assert!(matches!(full, Value::Number(1.0)), "{full:?}");
         hud.call_object(
             LAYER,
             "FloatyLayer",
@@ -591,5 +642,28 @@ mod tests {
                 "{part} is shown"
             );
         }
+        // The movie itself offsets positions when the visible stage exceeds its design size.
+        // A world point should land at the same device pixel after the drawing fit is applied.
+        let size = (3024, 1964);
+        hud.set_viewport_scale(size, 2.0);
+        let fit = hud.fit_of(LAYER, size).unwrap();
+        let pixel = (1500.0, 700.0);
+        hud.call_object(
+            LAYER,
+            "FloatyLayer",
+            "SetFloatyPosition",
+            &[
+                number(9.0),
+                number(pixel.0 / f64::from(fit.scale)),
+                number(pixel.1 / f64::from(fit.scale)),
+                number(0.0), number(1.0), number(1.0), number(0.0),
+            ],
+        ).unwrap();
+        let vm = hud.vm_of(LAYER).unwrap();
+        let Value::Number(x) = vm.get_variable("FloatyLayer.m_mapFloaties.9._x").unwrap() else {
+            panic!("floaty x is not a number");
+        };
+        let device_x = x * f64::from(fit.scale) + f64::from(fit.offset.0);
+        assert!((device_x - pixel.0).abs() < 1.0, "floaty landed at {device_x}");
     }
 }

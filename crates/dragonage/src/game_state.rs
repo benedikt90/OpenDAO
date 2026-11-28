@@ -44,7 +44,7 @@ pub enum PlayKind {
     /// A creature's footstep: ducked while the creature is stealthy (row 0, -12 dB).
     Footstep,
     /// A sound a cutscene's track starts: its 3D rolloff is widened (row 14, x1.8).
-    Cutscene,
+    Cutscene(u64),
 }
 
 /// A sound or music command. Recorded in call order.
@@ -58,6 +58,8 @@ pub enum SoundRequest {
         sound: String,
         kind: PlayKind,
     },
+    /// Stop sound instances owned by one cutscene playback.
+    StopCutscene { owner: u64 },
     /// `StopSound(name)`.
     Stop { sound: String },
     /// `PlaySoundSet(object, type, chance)`: a sound set entry of an object. `entry` is the sound

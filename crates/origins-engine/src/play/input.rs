@@ -6,6 +6,8 @@
 //! `use_object`, `finish_arrival`, `auto_door`), or an attack. `steer` walks the hero with W/A/S/D,
 //! and `take_back_to_menu` leaves the play.
 
+use std::rc::Rc;
+
 use dragonage::actions::USE_RANGE;
 use dragonage::actions::{new_command, Body, CommandType, Goal, Handle, Status};
 use dragonage::events::{Event, EventType};
@@ -248,9 +250,7 @@ impl Play {
         // The tutorial's move-order step waits for the player's first order (pass 749)
         self.world
             .training_event(EventType::TRAINING_MOVEMENT_COMMAND_ISSUED);
-        let shift =
-            self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
-        let fast = runs(self.run_default, shift);
+        let fast = self.run_requested();
         let here = self
             .world
             .object(self.lead())
@@ -266,14 +266,16 @@ impl Play {
             point[1]
         ));
         let walk = |to: [f32; 3]| {
-            new_command(
+            let command = new_command(
                 CommandType::MoveToLocation,
                 Body::Walk {
                     goals: vec![Goal::Point(to)],
                     fast,
                     straight,
                 },
-            )
+            );
+            command.borrow_mut().silent_walk_failure = straight;
+            command
         };
         let lead = self.lead();
         let selected = self.world.selected_members();
@@ -409,8 +411,17 @@ impl Play {
         };
         // A screen on display shows the cursor its movie asked for (`SetCursor`, the rollover cursor of the element under
         // the pointer: `standard` over a button, `ibeam` over a text field)
-        if let Some(name) = self.game_screens.as_ref().and_then(|g| g.cursor()) {
-            return crate::cursor::shown(&name);
+        if self.world_hover_blocked() {
+            let cursor = if self.game_modal() {
+                self.game_screens.as_ref().and_then(|game| game.cursor())
+            } else if self.dialogue_shown() {
+                self.dialogue
+                    .as_ref()
+                    .and_then(|dialogue| dialogue.screens.top_cursor())
+            } else {
+                None
+            };
+            return cursor.as_deref().map_or("standard", crate::cursor::shown);
         }
         if let Some(mask) = self.script_target.as_ref().map(|request| request.mask) {
             let floor = self.floor_at(camera, size, at);
@@ -569,32 +580,37 @@ impl Play {
         let Some(draw) = self.aim_draw else {
             return;
         };
-        let shown = self.cursor.and_then(|at| {
-            if let Some((mask, radius)) = self.script_target.as_ref().map(|r| (r.mask, r.radius)) {
-                if !radius.is_finite() || radius <= 0.0 {
+        let shown = self
+            .cursor
+            .filter(|_| !self.world_pointer_blocked())
+            .and_then(|at| {
+                if let Some((mask, radius)) =
+                    self.script_target.as_ref().map(|r| (r.mask, r.radius))
+                {
+                    if !radius.is_finite() || radius <= 0.0 {
+                        return None;
+                    }
+                    let floor = self.floor_at(camera, size, at);
+                    let (_, point) = self.script_target_choice(mask, self.hover, floor)?;
+                    return Some((point, radius));
+                }
+                let ability = self.targeting?;
+                let (kind, radius) = self.world.ability_aoe(ability);
+                if kind == 0 || radius <= 0.0 {
                     return None;
                 }
-                let floor = self.floor_at(camera, size, at);
-                let (_, point) = self.script_target_choice(mask, self.hover, floor)?;
-                return Some((point, radius));
-            }
-            let ability = self.targeting?;
-            let (kind, radius) = self.world.ability_aoe(ability);
-            if kind == 0 || radius <= 0.0 {
-                return None;
-            }
-            let on_creature = self.hover.and_then(|i| {
-                let t = &self.tracked[i];
-                matches!(
-                    t.kind,
-                    InstanceKind::Creature(_) | InstanceKind::Follower(_)
-                )
-                .then(|| self.world.object(t.object).map(|o| o.position))
-                .flatten()
+                let on_creature = self.hover.and_then(|i| {
+                    let t = &self.tracked[i];
+                    matches!(
+                        t.kind,
+                        InstanceKind::Creature(_) | InstanceKind::Follower(_)
+                    )
+                    .then(|| self.world.object(t.object).map(|o| o.position))
+                    .flatten()
+                });
+                let centre = on_creature.or_else(|| self.floor_at(camera, size, at))?;
+                Some((centre, radius))
             });
-            let centre = on_creature.or_else(|| self.floor_at(camera, size, at))?;
-            Some((centre, radius))
-        });
         match shown {
             Some((centre, radius)) => {
                 live.set_transform(
@@ -634,6 +650,12 @@ impl Play {
     pub(super) fn use_object(&mut self, object: ObjectId, then: Then) {
         let handle = new_command(CommandType::UseObject, Body::Use { target: object });
         self.order(handle, then);
+    }
+
+    pub(super) fn examine_placeable(&mut self, target: ObjectId) {
+        let handle = new_command(CommandType::UseObject, Body::Use { target });
+        handle.borrow_mut().ints.insert(0, dragonage::placeable::action::EXAMINE);
+        self.order(handle, Then::Nothing);
     }
 
     /// The `Then` of a finished order: a conversation starts once the hero is in range.
@@ -741,17 +763,27 @@ impl Play {
     /// step is straight, and it is ordered again when the held direction turns (see `steer_keeps_its_walk`), so the
     /// hero follows the keys without stopping at each step. Released keys stop the hero where it is.
     pub(super) fn steer(&mut self) {
+        if self.game_paused() || self.world_hover_blocked() {
+            return;
+        }
         let keys = &self.keys;
         let Some(direction) = steer_direction(self.yaw, |code| keys.contains(&code)) else {
             self.release_steer();
             return;
         };
         let lead = self.lead();
-        let busy = self.world.current_command(lead).is_some();
-        let kept = steer_keeps_its_walk(self.steer_heading, direction);
-        // An order that is not the key walk keeps the hero
-        if busy && (self.steer_heading.is_none() || kept) {
-            return;
+        if let Some(head) = self.world.current_command(lead) {
+            let steering = self.steer_heading.is_some()
+                && self.arrival.as_ref().is_some_and(|arrival| Rc::ptr_eq(&arrival.handle, &head));
+            if !steering {
+                return;
+            }
+            if steer_keeps_its_walk(self.steer_heading, direction) {
+                if let Body::Walk { fast, .. } = &mut head.borrow_mut().body {
+                    *fast = self.run_requested();
+                }
+                return;
+            }
         }
         let Some(here) = self.world.object(lead).map(|o| o.position) else {
             return;
@@ -765,6 +797,9 @@ impl Play {
     /// zoomed-out view pans as far as it shows). The look point stays panned until the area changes: there is no
     /// default key that centres it again.
     pub(super) fn pan_camera(&mut self, dt: f32) {
+        if self.world_hover_blocked() {
+            return;
+        }
         let keys = &self.keys;
         let Some(direction) = pan_direction(self.yaw, |code| keys.contains(&code)) else {
             return;
@@ -776,21 +811,35 @@ impl Play {
     fn release_steer(&mut self) {
         if self.steer_heading.take().is_some() {
             let lead = self.lead();
-            self.world.clear_commands(lead, true);
+            if let Some(arrival) = &self.arrival {
+                self.world.cancel_command(lead, &arrival.handle);
+            }
         }
+    }
+
+    fn run_requested(&self) -> bool {
+        let shift = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+        runs(self.run_default, shift)
     }
 
     /// The pointer moved to window pixel `(x, y)`: it turns the camera while the right button is
     /// down, and it reaches the conversation screen when that is open.
     pub fn cursor_moved(&mut self, x: f64, y: f64) {
         let now = (x, y);
+        if self.cinematic_input_blocked() {
+            self.cursor = Some(now);
+            return;
+        }
         if self.right_press.is_some_and(|start| dragged(start, now)) {
             self.right_press = None;
         }
         if self.press.is_some_and(|start| dragged(start, now)) {
             self.selection_drag = true;
         }
-        if let Some(last) = self.orbit_from.filter(|_| self.right_press.is_none()) {
+        if let Some(last) = self
+            .orbit_from
+            .filter(|_| self.right_press.is_none() && !self.world_hover_blocked())
+        {
             let dx = (now.0 - last.0) as f32;
             let dy = (now.1 - last.1) as f32;
             let (turn, tilt) = orbit_turn(
@@ -833,6 +882,9 @@ impl Play {
     /// Window clicks use the PC controls. Left selects party members or confirms targeting.
     /// Right issues a contextual order, cancels targeting, or rotates the camera when dragged.
     pub fn button(&mut self, button: MouseButton, pressed: bool) {
+        if self.cinematic_input_blocked() {
+            return;
+        }
         let button = swap_buttons(
             button,
             crate::options_file::flag("ControlOptions.SwapMouseButtons", false),
@@ -980,11 +1032,7 @@ impl Play {
     }
 
     fn world_selection_allowed(&self) -> bool {
-        self.targeting.is_none()
-            && self.script_target.is_none()
-            && self.cutscene.is_none()
-            && !self.dialogue_shown()
-            && !self.game_modal()
+        self.targeting.is_none() && self.script_target.is_none() && !self.world_hover_blocked()
     }
 
     pub(super) fn selection_box(&self) -> Option<SelectionBox> {
@@ -1095,10 +1143,8 @@ impl Play {
                 return true;
             }
             // Escape ends a movie the cutscene plays first; the cutscene goes on from there
-            if let Some(cutscene) = self.cutscene.as_mut() {
-                if cutscene.end_movie() {
-                    return true;
-                }
+            if self.skip_cinematic_movie() {
+                return true;
             }
             if let Some(cutscene) = self.cutscene.as_mut() {
                 if cutscene.skip_to_marker(&mut self.world) {
@@ -1129,12 +1175,12 @@ impl Play {
         }
         // F11 opens the screenshots gallery: the exe's start menu reaches it through the online features screen
         // (`GUICommunityFeatures`, out of scope), so the port gives it a key of its own (GUESSED)
-        if pressed && code == KeyCode::F11 && self.cutscene.is_none() && self.talk.is_none() {
+        if pressed && code == KeyCode::F11 && !self.cinematic_active() && self.talk.is_none() {
             self.open_screenshots();
             return true;
         }
         // A cutscene pauses the talk: its hidden screen takes no keys, and a digit queues no reply for later
-        if self.dialogue_open() && self.cutscene.is_some() {
+        if self.dialogue_open() && self.cinematic_active() {
             return true;
         }
         if self.dialogue_open() && digit(code).is_none() {
@@ -1172,6 +1218,9 @@ impl Play {
                 }
                 return true;
             }
+        }
+        if self.cinematic_input_blocked() {
+            return true;
         }
         // A GUI screen over the world takes the keys; the world does not see them. A digit that picks a talk reply
         // is the talk's, even while the conversation's own screen is open (it is modal, and took the digit before)

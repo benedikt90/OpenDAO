@@ -68,7 +68,7 @@ use media::sound::{AudioDevice, SoundBank};
 use media::soundset::{self, SetEntry};
 use viewer::camera::Camera;
 
-use crate::music::{Crossfade, MusicIndex};
+use crate::music::{Crossfade, MusicIndex, CHARGEN_MUSIC, MENU_MUSIC};
 use media::reverb::ReverbParams;
 use zones::{Zone, ZoneKind};
 
@@ -1252,6 +1252,8 @@ pub struct AppAudio {
     bank_order: Vec<String>,
     /// Voices by the name they were started under, for StopSound.
     named: HashMap<String, Vec<VoiceId>>,
+    /// Voices started by each cutscene playback, separate from all other sounds.
+    cutscene_voices: HashMap<u64, Vec<VoiceId>>,
     /// The stinger voice playing, if any.
     stinger: Option<VoiceId>,
     /// The death trail voice playing, if any.
@@ -1261,6 +1263,8 @@ pub struct AppAudio {
     /// The music playing, by the name it was asked for. During a crossfade, this is the incoming
     /// track.
     music: Option<(String, VoiceId)>,
+    /// The last front-end music request. Missing menu assets must not be reopened every frame.
+    frontend_music: Option<&'static str>,
     /// The crossfade in progress, if any.
     fade: Option<Crossfade>,
     /// The combat layer of the music playing, if the music is intensified.
@@ -1275,6 +1279,8 @@ pub struct AppAudio {
     main_paused_by_state: bool,
     /// The party is in a fight (`World::party_in_combat`): the engine plays the combat layer.
     engine_combat: bool,
+    /// Foreground dialogue or a cutscene suppresses the world combat layer.
+    foreground_scene: bool,
     /// The whole party was down at the last frame (the death theme plays).
     party_down: bool,
     /// Gain of the main and combat tracks while the party is down: 1 normally, 0 on death. Moves
@@ -1302,8 +1308,10 @@ pub struct AppAudio {
     /// The voice-over of the conversation line playing, if any.
     line_voice: Option<VoiceId>,
     line_speaker: Option<nwscript::ObjectId>,
+    line_sample: Option<(String, u32)>,
     /// Each ambient speaker owns its sound handle (0x6fe6ab), independent of the modal line.
     bark_voices: HashMap<nwscript::ObjectId, BarkVoice>,
+    barks_paused: bool,
     /// The original sound manager counts three ambient VO categories once per update (0x5bd880).
     ambient_voice_limit: i32,
     /// `sound_settings` row 0 "Stealth Ducking" in dB (-12 in the install): a stealthy creature's footsteps play this much quieter.
@@ -1322,6 +1330,11 @@ pub struct AppAudio {
     rng: u64,
     video_muted: bool,
     warned: HashSet<String>,
+}
+
+/// The combat layer waits during a foreground scene, even when a script left its intensity set.
+fn combat_layer_target(foreground_scene: bool, engine_combat: bool, intensity: i32) -> f32 {
+    if foreground_scene { 0.0 } else if engine_combat { 1.0 } else { intensity_mix(intensity) }
 }
 
 impl AppAudio {
@@ -1404,16 +1417,19 @@ impl AppAudio {
             loaded: HashSet::default(),
             bank_order: Vec::new(),
             named: HashMap::default(),
+            cutscene_voices: HashMap::default(),
             pick_state: HashMap::default(),
             stinger: None,
             death_trail: None,
             music: None,
+            frontend_music: None,
             fade: None,
             layer: None,
             script_intensity: 0,
             music_state: None,
             main_paused_by_state: false,
             engine_combat: false,
+            foreground_scene: false,
             party_down: false,
             death_gain: 1.0,
             music_index: None,
@@ -1427,7 +1443,9 @@ impl AppAudio {
             sets: HashMap::default(),
             line_voice: None,
             line_speaker: None,
+            line_sample: None,
             bark_voices: HashMap::default(),
+            barks_paused: false,
             ambient_voice_limit,
             stealth_ducking_db,
             cutscene_radius,
@@ -1457,6 +1475,39 @@ impl AppAudio {
             self.base_gains,
         );
         self.apply_options_from(options);
+    }
+
+    /// End all gameplay audio before the same mixer starts the front-end soundtrack. Paused
+    /// voices and sounds already fading out still belong to the world that started them.
+    pub fn leave_world(&mut self) {
+        self.commands.stop_all();
+        self.stop_ambient();
+        self.set_video_mute(false);
+        self.gui_voices.clear();
+        self.named.clear();
+        self.cutscene_voices.clear();
+        self.stinger = None;
+        self.death_trail = None;
+        self.music = None;
+        self.frontend_music = None;
+        self.fade = None;
+        self.layer = None;
+        self.script_intensity = 0;
+        self.music_state = None;
+        self.main_paused_by_state = false;
+        self.engine_combat = false;
+        self.foreground_scene = false;
+        self.party_down = false;
+        self.death_gain = 1.0;
+        self.line_voice = None;
+        self.line_speaker = None;
+        self.line_sample = None;
+        self.line_voice_left = 0.0;
+        self.line_voice_ended = false;
+        self.bark_voices.clear();
+        self.barks_paused = false;
+        self.counted_voices.clear();
+        self.ambient_voice_count = 0;
     }
 
     /// The command handle for the output, or None when there is no device to play through.
@@ -1496,6 +1547,22 @@ impl AppAudio {
         }
     }
 
+    /// Menu screens have their own music and can request GUI sounds without a world.
+    pub fn update_frontend(&mut self, creating: bool, dt: f32) {
+        let preset = if creating { CHARGEN_MUSIC } else { MENU_MUSIC };
+        if self.frontend_music != Some(preset) {
+            self.frontend_music = Some(preset);
+            self.music_state = None;
+            self.foreground_scene = false;
+            self.engine_combat = false;
+            self.play_music(preset);
+        }
+        self.last_tick = Instant::now();
+        self.advance_music(dt);
+        self.apply_gui();
+        self.mix_capture(dt);
+    }
+
     /// Play the requests the scripts made since the last frame, in order.
     pub fn apply(&mut self, requests: Vec<SoundRequest>, world: &World) {
         let now = Instant::now();
@@ -1518,6 +1585,10 @@ impl AppAudio {
             self.apply(requests, world);
         }
         self.set_listener(camera, world);
+        self.mix_capture(dt);
+    }
+
+    fn mix_capture(&mut self, dt: f32) {
         if let Some(capture) = &mut self.capture {
             if let Err(err) = capture.mix(dt) {
                 eprintln!("audio: cannot write the PCM capture: {err}");
@@ -1528,6 +1599,8 @@ impl AppAudio {
     }
 
     fn apply_elapsed(&mut self, requests: Vec<SoundRequest>, world: &World, dt: f32) {
+        self.foreground_scene = matches!(world.game_mode(), 4 | 5);
+        self.engine_combat = world.party_in_combat();
         self.advance_music(dt);
         if let Some(at) = world
             .party_leader()
@@ -1539,16 +1612,7 @@ impl AppAudio {
         self.advance_music_zone(dt);
         self.restart_ambient();
         self.spawn_ambient(dt);
-        self.apply_options();
-        for (sound_type, event) in take_gui_sounds() {
-            self.play_gui_sound(sound_type, &event);
-        }
-        let stops = std::mem::take(&mut *GUI_STOPS.lock().unwrap_or_else(|e| e.into_inner()));
-        for sound_type in stops {
-            for id in self.gui_voices.remove(&sound_type).unwrap_or_default() {
-                self.commands.stop(id);
-            }
-        }
+        self.apply_gui();
         for request in requests {
             match request {
                 SoundRequest::Play { source, sound } => {
@@ -1560,6 +1624,15 @@ impl AppAudio {
                     kind,
                 } => {
                     self.play_request(world, source, sound, Some(kind));
+                }
+                SoundRequest::StopCutscene { owner } => {
+                    for id in self.cutscene_voices.remove(&owner).unwrap_or_default() {
+                        self.counted_voices.remove(&id);
+                        self.commands.stop(id);
+                        for voices in self.named.values_mut() {
+                            voices.retain(|voice| *voice != id);
+                        }
+                    }
                 }
                 SoundRequest::Stop { sound } => {
                     for id in self.named.remove(&sound).unwrap_or_default() {
@@ -1608,9 +1681,21 @@ impl AppAudio {
         // The engine's combat layer: the music manager switches to the `combat` theme while the
         // party is in a fight and back to `main` when it is not, on the next frame (the decompile
         // of the update at 0x5bccd0 has no timer; the combat state itself is the scripts').
-        self.engine_combat = world.party_in_combat();
         self.sync_layer();
         self.sync_death(world.party_wiped());
+    }
+
+    fn apply_gui(&mut self) {
+        self.apply_options();
+        for (sound_type, event) in take_gui_sounds() {
+            self.play_gui_sound(sound_type, &event);
+        }
+        let stops = std::mem::take(&mut *GUI_STOPS.lock().unwrap_or_else(|e| e.into_inner()));
+        for sound_type in stops {
+            for id in self.gui_voices.remove(&sound_type).unwrap_or_default() {
+                self.commands.stop(id);
+            }
+        }
     }
 
     /// `PlaySound` and the port's own tagged sounds: the effect bus, the speaker's position. A footstep of a stealthy
@@ -1630,7 +1715,7 @@ impl AppAudio {
             Some(PlayKind::Footstep) if world.is_stealthy(source) => {
                 gain = 10f32.powf(self.stealth_ducking_db / 20.0);
             }
-            Some(PlayKind::Cutscene) => distance_scale = self.cutscene_radius,
+            Some(PlayKind::Cutscene(_)) => distance_scale = self.cutscene_radius,
             _ => {}
         }
         let played = self.play_event(
@@ -1654,6 +1739,12 @@ impl AppAudio {
             )
         });
         if let Some(id) = played {
+            if let Some(PlayKind::Cutscene(owner)) = kind {
+                // Only the current playback can subsequently be skipped. Older voices may
+                // finish naturally; their tracking is no longer needed.
+                self.cutscene_voices.retain(|&other, _| other == owner);
+                self.cutscene_voices.entry(owner).or_default().push(id);
+            }
             let voices = self.named.entry(sound).or_default();
             voices.push(id);
             if voices.len() > MAX_VOICES_PER_NAME {
@@ -1742,6 +1833,7 @@ impl AppAudio {
     }
 
     pub fn enter_area_with_saved_audio(&mut self, are: &str, saved: Option<&Record>) {
+        let leaving_frontend = self.frontend_music.take().is_some();
         self.stop_ambient();
         for (_, voice) in self.bark_voices.drain() {
             self.counted_voices.remove(&voice.id);
@@ -1765,12 +1857,22 @@ impl AppAudio {
             }
         };
         let top = gff.top();
-        if let Ok(Some(preset)) = top.get_string("MusicPreset") {
-            if !preset.is_empty() {
+        let preset = top
+            .get_string("MusicPreset")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
+        if let Some(preset) = preset {
+            let continues = self.music.as_ref().is_some_and(|(name, _)| {
+                name.eq_ignore_ascii_case(&preset)
+            });
+            if !continues {
                 self.music_state = Some(0.0);
                 self.play_music(&preset);
-                self.sync_music_state_gate();
             }
+            self.sync_music_state_gate();
+        } else if leaving_frontend {
+            self.stop_music();
         }
         self.area_reverb = top
             .get_string("ReverbPreset")
@@ -2460,6 +2562,16 @@ impl AppAudio {
     /// Play the voice-over of a conversation line, `source` speaking, and stop the line before it.
     /// A line with no sample plays nothing.
     fn play_line(&mut self, world: &World, source: nwscript::ObjectId, bank: &str, str_ref: u32) {
+        // A dialogue line and its cutscene statement can both request the same sample.
+        // Keep the voice already playing so the first syllable is not repeated.
+        if self.line_voice_playing()
+            && self.line_speaker == Some(source)
+            && self.line_sample.as_ref().is_some_and(|(playing, id)| {
+                *id == str_ref && playing.eq_ignore_ascii_case(bank)
+            })
+        {
+            return;
+        }
         // A line with no sample has no voice-over to wait for, and never ends one (the exe's `0x68ddd0` sends
         // `OnNPCLineFinished` only for a speaker with a sound handle, `0xa5c9d0`)
         self.line_voice_left = 0.0;
@@ -2475,7 +2587,17 @@ impl AppAudio {
         self.line_speaker = Some(source);
         if let Some((voice, seconds)) = self.speak_sample(world, source, &mix, &wave) {
             self.line_voice = Some(voice);
+            self.line_sample = Some((bank.to_owned(), str_ref));
             self.line_voice_left = seconds;
+        }
+    }
+
+    pub fn pause_barks(&mut self, paused: bool) {
+        if self.barks_paused != paused {
+            self.barks_paused = paused;
+            for voice in self.bark_voices.values() {
+                self.commands.pause(voice.id, paused);
+            }
         }
     }
 
@@ -2513,6 +2635,9 @@ impl AppAudio {
             self.line_speaker = None;
         }
         let (voice, seconds) = self.speak_sample(world, speaker, &mix, &wave)?;
+        if self.barks_paused {
+            self.commands.pause(voice, true);
+        }
         self.bark_voices.insert(
             speaker,
             BarkVoice {
@@ -2580,15 +2705,20 @@ impl AppAudio {
 
     /// Move the line voice's clock on by `dt` seconds of game time (the play view's frame time).
     pub fn advance_line_voice(&mut self, dt: f32) {
-        self.counted_voices.retain(|_, left| {
+        self.counted_voices.retain(|id, left| {
+            if self.barks_paused && self.bark_voices.values().any(|voice| voice.id == *id) {
+                return true;
+            }
             *left -= dt;
             *left > 0.0
         });
         self.ambient_voice_count = self.counted_voices.len();
-        self.bark_voices.retain(|_, voice| {
-            voice.left -= dt;
-            voice.left > 0.0
-        });
+        if !self.barks_paused {
+            self.bark_voices.retain(|_, voice| {
+                voice.left -= dt;
+                voice.left > 0.0
+            });
+        }
         let before = self.line_voice_left;
         self.line_voice_left = (before - dt).max(0.0);
         self.line_voice_ended |= before > 0.0 && self.line_voice_left == 0.0;
@@ -2637,8 +2767,8 @@ impl AppAudio {
         let track = self
             .music_index
             .as_ref()
-            .and_then(|m| m.track_event(music, false))
-            .map(|(group, wave)| (format!("music/{group}/main"), wave.clone()));
+            .and_then(|m| m.main_playback(music))
+            .map(|(event, wave)| (event, wave.clone()));
         let Some((event, wave)) = track else {
             self.warn_once(
                 music,
@@ -2825,11 +2955,7 @@ impl AppAudio {
     /// Bring the combat layer to what the script level and the fight ask for: intensified when
     /// either does. Starts the layer when it is needed, and fades it out when it is not.
     fn sync_layer(&mut self) {
-        let target = if self.engine_combat {
-            1.0
-        } else {
-            intensity_mix(self.script_intensity)
-        };
+        let target = combat_layer_target(self.foreground_scene, self.engine_combat, self.script_intensity);
         if let Some(layer) = self.layer.as_mut() {
             // The stingers mark the edge of the combat theme; a step between two levels is only a new blend
             let changed = (layer.target > 0.0) != (target > 0.0);
@@ -2837,7 +2963,9 @@ impl AppAudio {
             if changed {
                 audio_log(|| format!("combat layer {}", if target > 0.0 { "on" } else { "off" }));
                 // Leaving `main` for `combat` plays `from_main`, going back plays `to_main`.
-                self.play_stinger(if target > 0.0 { "from_main" } else { "to_main" });
+                if !self.foreground_scene {
+                    self.play_stinger(if target > 0.0 { "from_main" } else { "to_main" });
+                }
             }
             return;
         }
@@ -3582,6 +3710,34 @@ mod tests {
             0.5,
             "the dialog slider scales the voice bus"
         );
+    }
+
+    #[test]
+    fn combat_music_layer_waits_for_foreground_dialogue_and_cutscenes() {
+        assert_eq!(combat_layer_target(false, true, 0), 1.0);
+        assert_eq!(combat_layer_target(true, true, 2), 0.0);
+        assert_eq!(combat_layer_target(true, false, 2), 0.0);
+        assert_eq!(combat_layer_target(false, false, 0), 0.0);
+        assert!(combat_layer_target(false, false, 2) > 0.0);
+    }
+
+    #[test]
+    fn stopping_a_cutscene_only_stops_its_owned_voices() {
+        let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
+        let world = World::new(rm.clone());
+        let (mut audio, rx) = AppAudio::offline(rm, Arc::new(Vec::new()), BusGains::default());
+        let pcm = Arc::new(media::fsb::PcmBuffer { sample_rate: 44100, channels: 1, samples: vec![1; 44100] });
+        let owned = audio.commands.play(Source::Buffer(pcm.clone()), PlayParams::default());
+        let unrelated = audio.commands.play(Source::Buffer(pcm), PlayParams::default());
+        audio.cutscene_voices.insert(7, vec![owned]);
+        audio.named.insert("shared".into(), vec![owned, unrelated]);
+        let mut mixer = Mixer::new(44100, 2);
+        mixer.drain(&rx);
+        assert_eq!(mixer.active_voices(), 2);
+        audio.apply(vec![SoundRequest::StopCutscene { owner: 7 }], &world);
+        mixer.drain(&rx);
+        assert_eq!(mixer.active_voices(), 1);
+        assert_eq!(audio.named.get("shared"), Some(&vec![unrelated]));
     }
 
     /// Requests that cannot resolve, and requests this module does not play, must neither panic
@@ -4725,6 +4881,64 @@ mod tests {
                     "{area}: the mix clips ({clipped} samples)"
                 );
             }
+        }
+
+        #[test]
+        #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+        fn the_frontend_plays_the_menu_and_character_creation_music_events() {
+            let dir = game_dir().expect("DAO_PATH");
+            let (rm, names) = aurora::dao::index_dao_with_names(&dir).unwrap();
+            let (mut audio, rx) =
+                AppAudio::offline(Arc::new(rm), Arc::new(names), BusGains::default());
+            let mut mixer = Mixer::new(48_000, 2);
+
+            for (creating, event, track) in [
+                (false, "music/_menu/main", "Main_Theme"),
+                (true, "music/_menu/chargen", "chargen_stem"),
+                (false, "music/_menu/main", "Main_Theme"),
+            ] {
+                audio.update_frontend(creating, 2.0);
+                let (preset, _) = audio.music.as_ref().expect("a front-end music stream");
+                let index = audio.music_index.as_ref().unwrap();
+                let (path, wave) = index.main_playback(preset).unwrap();
+                assert_eq!(path, event);
+                assert!(wave.wave.to_ascii_lowercase().contains(&track.to_ascii_lowercase()));
+                mixer.drain(&rx);
+                let mut samples = vec![0.0; 48_000 * 2 * 3];
+                mixer.render(&mut samples);
+                assert!(samples.iter().any(|sample| sample.abs() > 0.001), "{path} is silent");
+            }
+        }
+
+        #[test]
+        #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+        fn leaving_gameplay_clears_paused_and_playing_voices_before_menu_music() {
+            let dir = game_dir().expect("DAO_PATH");
+            let (rm, names) = aurora::dao::index_dao_with_names(&dir).unwrap();
+            let rm = Arc::new(rm);
+            let world = World::new(rm.clone());
+            let (mut audio, rx) =
+                AppAudio::offline(rm, Arc::new(names), BusGains::default());
+            let mut mixer = Mixer::new(48_000, 2);
+            let speaker = ObjectId(1);
+            assert!(audio.play_bark(&world, speaker, "arl100cr_doomsayer", 165760).is_some());
+            audio.play_line(&world, ObjectId(2), "alistair_main", 234578);
+            audio.pause_barks(true);
+            mixer.drain(&rx);
+            assert_eq!(mixer.active_voices(), 2);
+
+            audio.leave_world();
+            mixer.drain(&rx);
+            assert_eq!(mixer.active_voices(), 0);
+            assert!(!audio.bark_playing(speaker));
+            assert!(!audio.line_voice_playing());
+
+            audio.update_frontend(false, 2.0);
+            mixer.drain(&rx);
+            assert_eq!(mixer.active_voices(), 1);
+            let mut samples = vec![0.0; 48_000 * 2 * 3];
+            mixer.render(&mut samples);
+            assert!(samples.iter().any(|sample| sample.abs() > 0.001));
         }
 
         #[test]
@@ -5882,6 +6096,14 @@ mod tests {
                 .is_none());
             assert_eq!(audio.line_voice_left, foreground_seconds);
             assert!(!audio.take_line_voice_end());
+            let remaining = audio.bark_voices[&b].left;
+            audio.pause_barks(true);
+            audio.advance_line_voice(0.1);
+            assert_eq!(audio.bark_voices[&b].left, remaining);
+            assert!(audio.line_voice_left < foreground_seconds, "the foreground clock is independent");
+            audio.pause_barks(false);
+            audio.advance_line_voice(0.1);
+            assert!(audio.bark_voices[&b].left < remaining);
             println!(
                 "Redcliffe voiced durations {first:.3}s and {second:.3}s; concurrent modal line {foreground_seconds:.3}s"
             );
@@ -6008,6 +6230,11 @@ mod tests {
                 "still speaking a tenth of a second on"
             );
             assert!(!audio.take_line_voice_end(), "not ended yet");
+            let voice = audio.line_voice;
+            let remaining = audio.line_voice_left;
+            audio.play_line(&world, ObjectId::INVALID, "alistair_main", 234578);
+            assert_eq!(audio.line_voice, voice);
+            assert_eq!(audio.line_voice_left, remaining);
             audio.advance_line_voice(600.0);
             assert!(!audio.line_voice_playing(), "the voice-over has ended");
             assert!(audio.take_line_voice_end(), "the end is told once");

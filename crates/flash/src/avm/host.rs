@@ -53,6 +53,10 @@ pub enum ClipProperty {
     TextLength,
     /// `textColor` of a TextField: the colour of its text, as 0xRRGGBB.
     TextColor,
+    /// Scaleform TextField extension for positioned copies of a glyph.
+    ShadowStyle,
+    /// Colour of the glyph shadow copies, as 0xRRGGBB.
+    ShadowColor,
     /// `autoSize` of a TextField: "none", "left", "right" or "center". An auto-sized field's `_width` is its text's.
     AutoSize,
     /// `wordWrap` of a TextField: whether a line too wide for the field breaks at a space.
@@ -73,6 +77,8 @@ impl ClipProperty {
             "htmlText" => ClipProperty::HtmlText,
             "length" => ClipProperty::TextLength,
             "textColor" => ClipProperty::TextColor,
+            "shadowStyle" => ClipProperty::ShadowStyle,
+            "shadowColor" => ClipProperty::ShadowColor,
             "autoSize" => ClipProperty::AutoSize,
             "wordWrap" => ClipProperty::WordWrap,
             "scroll" => ClipProperty::Scroll,

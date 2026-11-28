@@ -16,17 +16,59 @@ impl Play {
         self.cutscene.is_some()
     }
 
+    /// Whether a cinematic is active or is about to take control of the scene.
+    pub fn cinematic_active(&self) -> bool {
+        self.cutscene.is_some() || self.world.game().cutscene.is_some()
+    }
+
+    /// Keep menus usable while the cinematic owns the world.
+    pub fn cinematic_input_blocked(&self) -> bool {
+        self.cinematic_active() && !self.game_modal()
+    }
+
+    /// Dialogue and cinematics own the pointer; only their UI receives it.
+    pub(super) fn world_pointer_blocked(&self) -> bool {
+        self.cinematic_active() || self.dialogue_open()
+    }
+
+    /// World hover and selection presentation yield to both cinematics and modal screens.
+    pub(super) fn world_hover_blocked(&self) -> bool {
+        self.world_pointer_blocked() || self.game_modal()
+    }
+
+    /// Stop a cutscene's movie before an underlying screen can consume Escape.
+    pub fn skip_cinematic_movie(&mut self) -> bool {
+        if !self.cutscene.as_mut().is_some_and(|cutscene| cutscene.end_movie()) {
+            return false;
+        }
+        if let Some(cutscene) = self.cutscene.as_ref() {
+            cutscene.stop_started_sounds(&mut self.world);
+        }
+        // The movie holds the cutscene clock. Advance the enclosing cutscene as the same
+        // Escape does, so a movie-only intro does not leave its scene waiting in silence.
+        if self.cutscene.as_mut().is_some_and(|cutscene| cutscene.skip_to_marker(&mut self.world)) {
+            return true;
+        }
+        if let Some(cutscene) = self.cutscene.take() {
+            cutscene.skip(&mut self.world);
+        }
+        true
+    }
+
     pub fn player_saving_enabled(&self) -> bool {
         self.world.player_saving_enabled()
     }
 
     #[cfg(test)]
-    pub fn current_cutscene_name(&self) -> Option<&str> {
-        self.world
-            .game()
-            .cutscene
-            .as_ref()
-            .map(|cut| cut.name.as_str())
+    pub fn visible_reply_strrefs(&self) -> Vec<u32> {
+        self.talk.as_ref().filter(|_| self.dialogue_shown() && !self.voice_holds_talk())
+            .map(|talk| talk.replies.iter().map(|&i| talk.conv.nodes[i].text.strref).collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn current_cutscene(&self) -> Option<&dragonage::game_state::CutscenePlayback> {
+        self.world.game().cutscene.as_ref()
     }
 
     /// The world's clock, which stands still while the game is paused (the tests read it).

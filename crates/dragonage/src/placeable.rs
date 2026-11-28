@@ -66,6 +66,7 @@ pub mod action {
     pub const OPEN: i32 = 1;
     pub const UNLOCK: i32 = 3;
     pub const USE: i32 = 5;
+    pub const EXAMINE: i32 = 6;
     pub const DISARM: i32 = 7;
     pub const FLIP_COVER: i32 = 8;
     pub const LOOT: i32 = 11;
@@ -125,19 +126,13 @@ impl crate::world::World {
             return 0;
         }
         let base = crate::script::funcs_audit::placeable_base_type(self, id).unwrap_or(0);
-        let locked = self
-            .object(id)
-            .and_then(|o| o.overrides.placeable_state)
-            .is_some_and(|state| state == LOCKED_STATE);
+        let state = crate::script::funcs_query::placeable_state_of(self, id);
         // The state table's action for the current state (a door's Open or Close, a chest's Loot or
         // Unlock); the base-type table only when the state offers none.
-        let table_action = self
-            .object(id)
-            .and_then(|o| o.overrides.placeable_state)
-            .and_then(|from| {
-                let controller = crate::script::funcs_query::placeable_controller(self, id)?;
+        let table_action = crate::script::funcs_query::placeable_controller(self, id)
+            .and_then(|controller| {
                 let rm = self.resources.clone();
-                crate::placeable_state::StateTable::load(&rm, &controller)?.action(from)
+                crate::placeable_state::StateTable::load(&rm, &controller)?.action(state)
             });
         // A trap offers Disarm once a party member has found it, and Trigger Trap until then (see `trap`).
         let trap_action = (base == crate::trap::TRAP_BASE_TYPE).then(|| {
@@ -149,7 +144,14 @@ impl crate::world::World {
         });
         table_action
             .or(trap_action)
-            .unwrap_or_else(|| use_action(base, locked))
+            .unwrap_or_else(|| use_action(base, state == LOCKED_STATE))
+    }
+
+    /// Whether a usable placeable offers an examination in addition to its primary action.
+    pub fn has_secondary_examination(&mut self, id: nwscript::ObjectId) -> bool {
+        self.object(id).is_some_and(|o| o.usable)
+            && !crate::script::funcs_query::placeable_popup_text(self, id).is_empty()
+            && self.placeable_use_action(id) != action::EXAMINE
     }
 
     /// Set the action a creature's USE on placeable `id` is for, before its USE event runs, so

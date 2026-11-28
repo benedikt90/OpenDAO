@@ -61,9 +61,14 @@ fn fs_main(i: VsOut) -> @location(0) vec4<f32> {
         c = p.color;
     } else if (mode > 3.5) {
         // A glyph: the text colour, with the atlas's coverage as its alpha
-        c = vec4<f32>(p.color.rgb, p.color.a * sampled.a);
+        c = p.color;
     }
     var out = clamp(c * p.mul + p.add, vec4<f32>(0.0), vec4<f32>(1.0));
+    if (mode > 3.5) {
+        // Colour transforms apply to the glyph before rasterization. Even when
+        // alpha is added, transparent texels outside the glyph stay transparent.
+        out.a *= sampled.a;
+    }
     // Multiply blends premultiplied colour: dst * (1 - a + a * colour)
     if (p.info.w > 0.5) {
         out = vec4<f32>(out.rgb * out.a, out.a);

@@ -396,12 +396,14 @@ struct Phase {
     /// The clip's own length when the phase repeats it (a `.dura` phase runs its clip over and over while the effect
     /// lasts; pass 737), 0 for a phase that plays its clip once.
     cycle: f32,
+    clip_offset: f32,
+    clip_speed: f32,
 }
 
 impl Phase {
     /// The time into the clip at `age` seconds into the phase: wraps around [`Phase::cycle`] for a repeated clip.
     fn clip_time(&self, age: f32) -> f32 {
-        clip_time(age, self.cycle)
+        clip_time(self.clip_offset + age * self.clip_speed, self.cycle)
     }
 }
 
@@ -539,6 +541,9 @@ struct Effect {
     splats: Vec<EffectSplat>,
     /// Set for a projectile: the effect flies from `attach` to its target.
     flight: Option<Flight>,
+    /// Retained world position and authored landing phase after a projectile object is removed.
+    landing_anchor: Option<Mat4>,
+    landing_phase: Option<Phase>,
     /// The remote material of the effect's model (a decal on the creature's body), if it has one.
     remote: Option<EffectRemote>,
     /// The effect's user colour: its `vfx_base` row's `Tint` (`dragonage::vfx::tint_color`). Every emitter and mesh of the
@@ -708,6 +713,7 @@ struct Sim {
     emitter: particles::Emitter,
     /// Seconds since the emitter began, and the curves its fields follow (a phase's emitter).
     age: f32,
+    clip_speed: f32,
     curves: Vec<Curve>,
     /// A burst emitter's firing times (seconds of `age`) and how many have fired.
     bursts: Vec<f32>,
@@ -847,11 +853,9 @@ fn count_emitters(roots: &[ModelNode]) -> usize {
         .count()
 }
 
-/// The factor an emitter on `hook` puts on its quads: the square of the hook's scale (the cube root of
-/// its determinant, so a uniform model scale), `FUN_00550860` applying the owner's scale factor twice.
-/// 1 for a hook with no scale and for a degenerate one.
-fn hook_size_scale(hook: Mat4) -> f32 {
-    let scale = hook.determinant().abs().cbrt();
+/// The owner scale multiplies particle extents twice in the original quad builder.
+fn particle_size_scale(transform: Mat4) -> f32 {
+    let scale = transform.determinant().abs().cbrt();
     if scale.is_finite() && scale > 1e-3 {
         scale * scale
     } else {
@@ -875,6 +879,9 @@ pub type TrailEdge = (ObjectId, usize, u32, [Vec3; 2], f32);
 #[derive(Default)]
 pub struct VfxPlay {
     requests: Vec<Request>,
+    /// Mode-5 appearance crusts requested by scripts: appearance, row, running effect ID.
+    appearance_requests: HashMap<ObjectId, (i32, i32, Option<u32>)>,
+    cutscene_cues: HashMap<(u64, usize, usize), u32>,
     /// Time accumulated across effect phases and area changes, in seconds. This approximates
     /// the renderer's application-uptime uniform without restarting a scroll at each phase.
     elapsed: f64,
@@ -936,9 +943,25 @@ impl VfxPlay {
     /// Take the area of a new scene: its placed emitters start at the next frame, and the effects
     /// of the old area end.
     pub fn enter_area(&mut self, scene: &Scene) {
-        self.effects.clear();
-        self.sims.clear();
-        self.trails.clear();
+        self.replace_area_scene(scene, false);
+    }
+
+    /// Rebuild the same area's scene without losing script-owned visuals or pending appearance
+    /// effects. Draw indices and fixed area emitters are replaced; live creature effects continue.
+    pub fn rebuild_area_scene(&mut self, scene: &Scene) {
+        self.replace_area_scene(scene, true);
+    }
+
+    fn replace_area_scene(&mut self, scene: &Scene, same_area: bool) {
+        if same_area {
+            self.sims.retain(|sim| sim.owner.is_some());
+        } else {
+            self.effects.clear();
+            self.cutscene_cues.clear();
+            self.appearance_requests.clear();
+            self.sims.clear();
+            self.trails.clear();
+        }
         self.remote_draws.clear();
         self.area_pending.clear();
         self.area_mesh_pending.clear();
@@ -976,8 +999,7 @@ impl VfxPlay {
             sim.emitter
                 .fade_by_distance(camera.eye.distance(sim.local.w_axis.truncate()), dt);
         }
-        let (right, up) = particles::billboard_basis(camera.forward());
-        let mut batches = particles::batch(self.sims.iter().map(|s| &s.emitter), right, up);
+        let mut batches = particles::batch(self.sims.iter().map(|s| &s.emitter), camera);
         batches.extend(self.area_meshes.iter().cloned());
         live.set_layers(Layers {
             batches,
@@ -1046,6 +1068,113 @@ impl VfxPlay {
         });
     }
 
+    /// Apply script requests, including duration-5 appearance crusts.
+    fn script_visuals(
+        &mut self,
+        world: &World,
+        rm: &ResMan,
+        visuals: Vec<dragonage::effects_visual::VisualRequest>,
+    ) {
+        // The visuals the scripts applied (`ApplyEffectVisualEffect`). A visual already running on its target is
+        // not started again, so a script that applies one repeatedly does not stack copies of it.
+        let mut sheets = None;
+        for visual in visuals {
+            let appearance = if visual.duration_type == 5
+                && world
+                    .object(visual.target)
+                    .is_some_and(|o| o.object_type == dragonage::world::object_type::CREATURE)
+            {
+                Some(world.appearance_type(visual.target))
+            } else {
+                None
+            };
+            let is_appearance = appearance.is_some_and(|appearance| {
+                sheets
+                    .get_or_insert_with(|| crate::area_scene::Sheets::new(rm))
+                    .by_id(2)
+                    .and_then(|t| {
+                        t.find_row("ID", &appearance.to_string())
+                            .map(|r| r.int("Crust_Effect") == visual.vfx)
+                    })
+                    .unwrap_or(false)
+            });
+            if is_appearance {
+                let appearance = appearance.unwrap();
+                if let Some((old_appearance, old_row, old_effect)) =
+                    self.appearance_requests.get(&visual.target).copied()
+                {
+                    if (old_appearance, old_row) != (appearance, visual.vfx) {
+                        if let Some(effect) =
+                            self.effects.iter_mut().find(|e| Some(e.id) == old_effect)
+                        {
+                            effect.phases.clear();
+                            effect.wait = 0.0;
+                            effect.left = 0.0;
+                        }
+                        self.appearance_requests.remove(&visual.target);
+                    }
+                }
+                self.appearance_requests
+                    .entry(visual.target)
+                    .or_insert((appearance, visual.vfx, None));
+            } else if !self.playing(visual.target, visual.vfx) {
+                // Script duration type 3 is permanent. Like restored permanent visuals,
+                // retain the duration phase until its target leaves the world.
+                let duration = if visual.duration_type == 3 {
+                    WORN_VISUAL_SECONDS
+                } else {
+                    visual.duration
+                };
+                self.request(visual.target, visual.vfx, duration);
+            }
+        }
+        // The stock duration-5 record persists. Until the port models its removal/save lifecycle,
+        // keep the requested appearance visual while the same actor is active and visible.
+        let requested: Vec<_> = self
+            .appearance_requests
+            .iter()
+            .map(|(&id, &entry)| (id, entry))
+            .collect();
+        for (id, (appearance, row, running)) in requested {
+            let same = world.object(id).is_some() && world.appearance_type(id) == appearance;
+            let dead = same && world.is_dead(id);
+            let shown = same
+                && !dead
+                && world.object(id).is_some_and(|o| o.active)
+                && !world.is_cutscene_hidden(id)
+                && world.creature_alpha(id) > 0.0;
+            if !shown {
+                if let Some(effect) = self.effects.iter_mut().find(|e| Some(e.id) == running) {
+                    if dead {
+                        // The final phase is the installed cessation: it can contain burst events.
+                        let cessation = effect.phases.pop_back().filter(|phase| !phase.birth);
+                        effect.phases.clear();
+                        if let Some(mut phase) = cessation {
+                            phase.birth = true;
+                            effect.phases.push_back(phase);
+                        }
+                    } else {
+                        effect.phases.clear();
+                    }
+                    effect.wait = 0.0;
+                    effect.left = 0.0;
+                }
+                if same && !dead {
+                    self.appearance_requests.insert(id, (appearance, row, None));
+                } else {
+                    self.appearance_requests.remove(&id);
+                }
+            } else if running.is_none() {
+                let before = self.effects.len();
+                self.start_row(world, rm, row, id, 0.0, None, WORN_VISUAL_SECONDS);
+                if self.effects.len() > before {
+                    self.appearance_requests
+                        .insert(id, (appearance, row, Some(self.effects.last().unwrap().id)));
+                }
+            }
+        }
+    }
+
     /// End the worn visuals of row `vfx` on `target`: the effects a worn item started there stop (their emitters
     /// stop making particles, and the effect goes once its particles are gone).
     fn end_worn(&mut self, target: ObjectId, vfx: i32) {
@@ -1058,6 +1187,97 @@ impl VfxPlay {
             effect.phases.clear();
             effect.wait = 0.0;
             effect.left = 0.0;
+        }
+    }
+
+    /// Synchronize authored model-only cutscene tracks with the normal effect player.
+    /// Particle simulation remains in world time while controllers and events follow CUT clip time.
+    pub(crate) fn cutscene_models(
+        &mut self,
+        rm: &ResMan,
+        cues: &[crate::cutscene_play::CutsceneModelCue<'_>],
+    ) {
+        let active: std::collections::HashSet<_> = cues.iter()
+            .filter_map(|cue| cue.track.map(|track| (cue.owner, cue.actor, track)))
+            .collect();
+        let ended: Vec<_> = self
+            .cutscene_cues
+            .iter()
+            .filter(|(key, _)| !active.contains(key))
+            .map(|(key, id)| (*key, *id))
+            .collect();
+        for (key, id) in ended {
+            self.cutscene_cues.remove(&key);
+            if let Some(effect) = self.effects.iter_mut().find(|e| e.id == id) {
+                effect.phases.clear();
+                effect.left = 0.0;
+            }
+        }
+        for cue in cues {
+            let (Some(track), Some(animation)) = (cue.track, cue.animation) else {
+                // Static props use the same renderer as other scene meshes.
+                continue;
+            };
+            let key = (cue.owner, cue.actor, track);
+            let anchor = node_local(cue.position, cue.orientation);
+            if let Some(id) = self.cutscene_cues.get(&key) {
+                if let Some(effect) = self.effects.iter_mut().find(|e| e.id == *id) {
+                    effect.attach = cue.target.unwrap_or(ObjectId::INVALID);
+                    effect.landing_anchor = Some(anchor);
+                }
+                continue;
+            }
+            let Some(model) = self.model(rm, cue.model) else {
+                continue;
+            };
+            if self.effects.len() >= MAX_EFFECTS {
+                continue;
+            }
+            // CUT animation instances append an instance suffix to the phase resource name.
+            let name = animation.rsplit('.').next().unwrap_or(animation);
+            let phase_name = name.split_once("__").map_or(name, |(phase, _)| phase);
+            if phase_name.is_empty() {
+                continue;
+            }
+            let phase = Phase {
+                model,
+                length: cue.remaining.unwrap_or(3600.0).max(0.001),
+                birth: true,
+                sound: None,
+                curves: phase_curves(rm, cue.model, phase_name),
+                anim: phase_animation(rm, cue.model, phase_name),
+                bursts: phase_bursts(rm, cue.model, phase_name),
+                cycle: 0.0,
+                clip_offset: cue.clip_time.max(0.0),
+                clip_speed: cue.speed.max(0.0),
+            };
+            self.next_id = self.next_id.wrapping_add(1);
+            let id = self.next_id;
+            self.effects.push(Effect {
+                id,
+                attach: cue.target.unwrap_or(ObjectId::INVALID),
+                row: 0,
+                worn: false,
+                weapon_slot: None,
+                wait: 0.0,
+                phases: VecDeque::from([phase]),
+                current: None,
+                left: 0.0,
+                lights: Vec::new(),
+                meshes: Vec::new(),
+                splats: Vec::new(),
+                flight: None,
+                landing_anchor: Some(anchor),
+                landing_phase: None,
+                remote: None,
+                tint: [1.0; 4],
+            });
+            self.cutscene_cues.insert(key, id);
+            vlog!(
+                "cutscene model {} phase {} begins as effect {id}",
+                cue.model,
+                phase_name
+            );
         }
     }
 
@@ -1104,13 +1324,8 @@ impl VfxPlay {
                 });
             }
         }
-        // The visuals the scripts applied (`ApplyEffectVisualEffect`). A visual already running on its target is
-        // not started again, so a script that applies one repeatedly does not stack copies of it.
-        for visual in world.take_visual_requests() {
-            if !self.playing(visual.target, visual.vfx) {
-                self.request(visual.target, visual.vfx, visual.duration);
-            }
-        }
+        let visuals = world.take_visual_requests();
+        self.script_visuals(world, rm, visuals);
         // The model rides the projectile object, which the world moves.
         for flight in world.take_projectile_requests() {
             self.requests.push(Request::Shot {
@@ -1122,6 +1337,22 @@ impl VfxPlay {
             });
         }
         self.take_requests(world, rm);
+        for (object, position) in world.take_projectile_landings() {
+            for effect in self
+                .effects
+                .iter_mut()
+                .filter(|e| e.attach == object && e.flight.is_some())
+            {
+                if let Some(phase) = effect.landing_phase.take() {
+                    effect.landing_anchor = Some(Mat4::from_translation(Vec3::from(position)));
+                    effect.flight = None;
+                    effect.phases.clear();
+                    effect.phases.push_back(phase);
+                    effect.wait = 0.0;
+                    effect.left = 0.0;
+                }
+            }
+        }
 
         // Each effect's attach point, from its creature. An effect whose creature is gone ends.
         let mut attach: HashMap<u32, Mat4> = HashMap::default();
@@ -1138,6 +1369,8 @@ impl VfxPlay {
                     at.z += ATTACH_HEIGHT;
                 }
                 attach.insert(effect.id, node_local(at.to_array(), object.orientation));
+            } else if let Some(anchor) = effect.landing_anchor {
+                attach.insert(effect.id, anchor);
             }
         }
         for i in (0..self.effects.len()).rev() {
@@ -1173,7 +1406,7 @@ impl VfxPlay {
                 hooks.0 += 1;
                 hooks.1 += usize::from(on_hook.is_some());
             }
-            sim.age += dt;
+            sim.age += dt * sim.clip_speed;
             if let Some(owner) = sim.owner {
                 sim.emitter.target = aims
                     .get(&owner)
@@ -1191,12 +1424,20 @@ impl VfxPlay {
             }
             // The `.evt` events that name a burst emitter fire it (`FUN_00549800`)
             while sim.bursts.get(sim.fired).is_some_and(|&t| t <= clip) {
+                vlog!(
+                    "effect {:?}: burst {} at {:.2}s",
+                    sim.owner,
+                    sim.chain.last().map_or("", |n| n.name.as_str()),
+                    clip
+                );
                 sim.emitter.fire_burst();
                 sim.fired += 1;
             }
             // An emitter on a creature's hook is the creature's: its quads take the square of the hook's
             // scale, the creature's model scale (`particles::Emitter::size_scale`)
-            sim.emitter.size_scale = on_hook.map_or(1.0, hook_size_scale);
+            if sim.owner.is_some() {
+                sim.emitter.size_scale = on_hook.map_or(1.0, particle_size_scale);
+            }
             // The ground a physics emitter's pieces bounce on: the creature's feet
             sim.emitter.floor = sim
                 .owner
@@ -1290,8 +1531,7 @@ impl VfxPlay {
             }
         }
 
-        let (right, up) = particles::billboard_basis(camera.forward());
-        let mut batches = particles::batch(self.sims.iter().map(|s| &s.emitter), right, up);
+        let mut batches = particles::batch(self.sims.iter().map(|s| &s.emitter), camera);
         batches.extend(self.area_meshes.iter().cloned());
         self.mesh_batches(&attach, hook, world.area_collision(), &mut batches);
         self.trail_batches(dt, rm, live, trail_edges, &mut batches);
@@ -1307,13 +1547,23 @@ impl VfxPlay {
     }
 
     /// Ground reticles use the installed Selection_Reticules material textures.
-    fn reticle_batches(&mut self, rm: &ResMan, live: &Live<'_>, reticles: &[(Vec3, bool)], batches: &mut Vec<particles::ParticleBatch>) {
+    fn reticle_batches(
+        &mut self,
+        rm: &ResMan,
+        live: &Live<'_>,
+        reticles: &[(Vec3, bool)],
+        batches: &mut Vec<particles::ParticleBatch>,
+    ) {
         for &(p, party) in reticles {
             let name = if party { "vfx_selparty2" } else { "vfx_selbad" };
             let texture = match self.textures.get(name).copied() {
                 Some(id) => id,
                 None => match viewer::assets::decode_texture(rm, name) {
-                    Ok(image) => { let id = self.upload(live, &image); self.textures.insert(name.into(), id); id }
+                    Ok(image) => {
+                        let id = self.upload(live, &image);
+                        self.textures.insert(name.into(), id);
+                        id
+                    }
                     Err(_) => continue,
                 },
             };
@@ -1334,7 +1584,11 @@ impl VfxPlay {
                     color: [1.; 4],
                 });
             }
-            batches.push(particles::ParticleBatch { texture, blend: particles::ParticleBlend::Alpha, vertices });
+            batches.push(particles::ParticleBatch {
+                texture,
+                blend: particles::ParticleBlend::Alpha,
+                vertices,
+            });
         }
     }
 
@@ -1738,6 +1992,7 @@ impl VfxPlay {
                 source.blend,
                 seed,
             );
+            emitter.size_scale = particle_size_scale(source.transform);
             emitter.scroll_speed = speed;
             prewarm_area_emitter(&mut emitter);
             // Placed burst events are not read; retain the existing per-second approximation.
@@ -1750,6 +2005,7 @@ impl VfxPlay {
                 anim: None,
                 emitter,
                 age: 0.0,
+                clip_speed: 1.0,
                 curves: Vec::new(),
                 bursts: Vec::new(),
                 fired: 0,
@@ -1897,6 +2153,8 @@ impl VfxPlay {
             anim: phase_animation(rm, &name, "impa"),
             bursts: phase_bursts(rm, &name, "impa"),
             cycle: 0.0,
+            clip_offset: 0.0,
+            clip_speed: 1.0,
         });
         // A type F row runs its impact only, but three of them (1509, 1524, 4042) keep their events in the `dura` clip:
         // the duration phase plays once for them, as its sidecar's length, with no cessation (pass 737, GUESSED)
@@ -1916,6 +2174,8 @@ impl VfxPlay {
                 anim: phase_animation(rm, &name, "dura"),
                 bursts: phase_bursts(rm, &name, "dura"),
                 cycle: gad_length(rm, &name, "dura").unwrap_or(0.0),
+                clip_offset: 0.0,
+                clip_speed: 1.0,
             });
             if fire_dura {
                 // the single pass of an F row's duration clip
@@ -1932,6 +2192,8 @@ impl VfxPlay {
                     anim: phase_animation(rm, &name, "cess"),
                     bursts: phase_bursts(rm, &name, "cess"),
                     cycle: 0.0,
+                    clip_offset: 0.0,
+                    clip_speed: 1.0,
                 });
             }
         }
@@ -1959,6 +2221,8 @@ impl VfxPlay {
             meshes: Vec::new(),
             splats: Vec::new(),
             flight: None,
+            landing_anchor: None,
+            landing_phase: None,
             remote,
             tint: row.tint.unwrap_or([1.0; 4]),
         });
@@ -1985,15 +2249,31 @@ impl VfxPlay {
         vlog!("flight: {projectile} from {from:?} to {to:?} over {length:.2}s");
         let mut phases = VecDeque::new();
         phases.push_back(Phase {
-            model,
+            model: model.clone(),
             length,
             birth: true,
             sound: None,
-            curves: Vec::new(),
-            anim: None,
-            bursts: Vec::new(),
-            cycle: 0.0,
+            curves: phase_curves(rm, projectile, "dura"),
+            anim: phase_animation(rm, projectile, "dura"),
+            bursts: phase_bursts(rm, projectile, "dura"),
+            cycle: gad_length(rm, projectile, "dura").unwrap_or(0.0),
+            clip_offset: 0.0,
+            clip_speed: 1.0,
         });
+        let landing_phase = gad_length(rm, projectile, "cess")
+            .filter(|&v| v > 0.0)
+            .map(|length| Phase {
+                model,
+                length,
+                birth: true,
+                sound: None,
+                curves: phase_curves(rm, projectile, "cess"),
+                anim: phase_animation(rm, projectile, "cess"),
+                bursts: phase_bursts(rm, projectile, "cess"),
+                cycle: 0.0,
+                clip_offset: 0.0,
+                clip_speed: 1.0,
+            });
         self.next_id = self.next_id.wrapping_add(1);
         self.effects.push(Effect {
             id: self.next_id,
@@ -2013,6 +2293,8 @@ impl VfxPlay {
                 length,
                 elapsed: 0.0,
             }),
+            landing_anchor: None,
+            landing_phase,
             remote: None,
             // The projectile's model is the `PRJ_base` row's, not a visual row's: no tint
             tint: [1.0; 4],
@@ -2065,6 +2347,13 @@ impl VfxPlay {
         // The phase's emitters: started, under a hook, and the ones that did not start, by reason
         let (mut started, mut hooked, mut distortion, mut capped) = (0, 0, 0, 0);
         for (path, hook_index, node) in emitter_paths(&phase.model.roots) {
+            // Model-only cutscene actors have no creature skeleton. Their entire node path is
+            // relative to the authored actor transform, even when a node is named like a hook.
+            let hook_index = if attach == ObjectId::INVALID {
+                None
+            } else {
+                hook_index
+            };
             let world = path_product(&path, None, 0.0);
             // Placed from its hook (the hook's own transform is the creature's node), or from the
             // model's root
@@ -2186,6 +2475,7 @@ impl VfxPlay {
             for curve in &curves {
                 curve.apply(&mut params, 0.0);
             }
+            viewer::assets::configure_emitter_uv(rm, &mut params);
             vlog!(
                 "effect {id}: emitter {} (material {}, texture {texture}, blend {blend:?}, birth {} (range {}, {} curves), life {:.2}, spread {:?}, scale {:.2}, colour {:?}, colour multiplier {:?}) at {:.2?}, under hook {:?}",
                 node.name,
@@ -2219,7 +2509,8 @@ impl VfxPlay {
                 chain,
                 anim: phase.anim.clone(),
                 emitter,
-                age: 0.0,
+                age: phase.clip_offset,
+                clip_speed: phase.clip_speed,
                 curves,
                 bursts: phase
                     .bursts
@@ -2550,7 +2841,7 @@ mod tests {
         assert!(bytes > 0 && bytes < unshared_bytes);
     }
     use super::{
-        decal_target, decal_tint, emitter_paths, gore_material, hook_size_scale, hooked_nodes,
+        decal_target, decal_tint, emitter_paths, gore_material, particle_size_scale, hooked_nodes,
         is_crust_hook, light_colour, parse_effect_model, path_product, path_transform,
         phase_animation, phase_curves, Curve, EmitterField, PathNode, GORE_OPACITY,
     };
@@ -2760,9 +3051,9 @@ mod tests {
     fn a_hook_with_a_model_scale_shrinks_its_emitters_quads_by_the_square() {
         let dwarf = glam::Mat4::from_scale(Vec3::splat(0.73))
             * glam::Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
-        assert!((hook_size_scale(dwarf) - 0.5329).abs() < 1e-3);
-        assert!((hook_size_scale(glam::Mat4::from_translation(Vec3::X)) - 1.0).abs() < 1e-6);
-        assert_eq!(hook_size_scale(glam::Mat4::ZERO), 1.0);
+        assert!((particle_size_scale(dwarf) - 0.5329).abs() < 1e-3);
+        assert!((particle_size_scale(glam::Mat4::from_translation(Vec3::X)) - 1.0).abs() < 1e-6);
+        assert_eq!(particle_size_scale(glam::Mat4::ZERO), 1.0);
     }
 
     /// Pass 292: the decal's colour is the record's tint times the effect's user colour (the row's `Tint`), as
@@ -2855,7 +3146,8 @@ mod tests {
             let local = path_product(&path[hook..], None, 0.0);
             let displacement = Vec3::new(3.0, -2.0, 1.0);
             let a = local.transform_point3(Vec3::ZERO);
-            let b = (glam::Mat4::from_translation(displacement) * local).transform_point3(Vec3::ZERO);
+            let b =
+                (glam::Mat4::from_translation(displacement) * local).transform_point3(Vec3::ZERO);
             assert!((b - a - displacement).length() < 1e-5);
         }
         let mut lights = emitter_paths(&model.roots)
@@ -3171,6 +3463,34 @@ mod tests {
             "the aura's two rings come from fx_l_plane"
         );
         assert_eq!(aura.meshes[0].material_name, "fx_aura_circle");
+    }
+
+    /// The lightning flare has stale sheet dimensions, while the bolt's fire trail really
+    /// uses a contact sheet. Both must follow their material's shader, not just the MMH fields.
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn lightning_flare_uses_the_whole_texture_and_contact_sheets_stay_tiled() {
+        let game = std::path::PathBuf::from(std::env::var("DAO_PATH").expect("set DAO_PATH"));
+        let (rm, _) = aurora::dao::index_dao_with_names(&game).expect("index the install");
+        let mmh = aurora::filetype::from_extension("mmh").unwrap();
+        for (model_name, node_name, expected) in [
+            ("fxa_lit_imp_c", "limpC_flare", (1, 1)),
+            ("fxa_arc_bolt_p", "FireTrail", (4, 4)),
+        ] {
+            let model = super::parse_effect_model(&rm, &rm.get(model_name, mmh).unwrap()).unwrap();
+            let mut emitter = super::emitter_paths(&model.roots)
+                .into_iter()
+                .find_map(|(_, _, node)| {
+                    node.name
+                        .eq_ignore_ascii_case(node_name)
+                        .then(|| node.emitter.clone())
+                        .flatten()
+                })
+                .expect("the authored emitter");
+            assert_eq!((emitter.flipbook_rows, emitter.flipbook_columns), (4, 4));
+            viewer::assets::configure_emitter_uv(&rm, &mut emitter);
+            assert_eq!((emitter.flipbook_rows, emitter.flipbook_columns), expected);
+        }
     }
 
     /// Print the node tree of the model in env `DAO_VFX_MODEL` (default the heal impact): names,
@@ -3718,6 +4038,170 @@ mod tests {
                 "{hand} is a bone of the armour"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn arcane_bolt_projectile_retains_authored_impact_bursts() {
+        let game = std::path::PathBuf::from(std::env::var("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&game).unwrap();
+        let mut visual = super::VfxPlay::default();
+        visual.start_flight(
+            &rm,
+            "fxa_arc_bolt_p",
+            nwscript::ObjectId(10),
+            nwscript::ObjectId(10),
+            10.0,
+            0.0,
+        );
+        let effect = visual.effects.first().expect("installed projectile model");
+        let landing = effect.landing_phase.as_ref().expect("authored cessation");
+        for name in ["firebase_impact", "glow_impact", "shockwave_impact"] {
+            assert!(
+                landing
+                    .bursts
+                    .iter()
+                    .any(|(_, node)| node.eq_ignore_ascii_case(name)),
+                "missing {name}"
+            );
+        }
+        assert!(effect.phases.front().unwrap().bursts.is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn cutscene_model_tracks_use_authored_phase_and_timing() {
+        let game = std::path::PathBuf::from(std::env::var("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&game).unwrap();
+        let cue = crate::cutscene_play::CutsceneModelCue {
+            owner: 1,
+            actor: 1,
+            track: Some(2),
+            target: Some(nwscript::ObjectId(42)),
+            model: "fxm_mercury_c",
+            animation: Some("fxm_mercury_c.impa__1"),
+            clip_time: 0.0,
+            speed: 0.0724635,
+            remaining: Some(2.3),
+            position: [1.0, 2.0, 3.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+        };
+        let mut visual = super::VfxPlay::default();
+        visual.cutscene_models(&rm, std::slice::from_ref(&cue));
+        assert_eq!(visual.effects.len(), 1);
+        let effect = &visual.effects[0];
+        assert_eq!(effect.attach, nwscript::ObjectId(42), "the cut's target owns crust hooks");
+        let phase = effect.phases.front().unwrap();
+        assert!(
+            phase.anim.is_some(),
+            "the installed impact animation was found"
+        );
+        assert!((phase.clip_time(2.3) - 1.0 / 6.0).abs() < 0.0001);
+        let id = effect.id;
+        visual.cutscene_models(&rm, std::slice::from_ref(&cue));
+        assert_eq!(visual.effects.len(), 1);
+        assert_eq!(visual.effects[0].id, id);
+        let replacement = crate::cutscene_play::CutsceneModelCue { owner: 2, ..cue };
+        visual.cutscene_models(&rm, std::slice::from_ref(&replacement));
+        assert!(visual.effects[0].phases.is_empty());
+        assert_eq!(visual.effects.len(), 2);
+        assert_ne!(visual.effects[1].id, id);
+        visual.cutscene_models(&rm, &[]);
+        assert!(visual.effects[1].phases.is_empty());
+    }
+
+    #[test]
+    fn permanent_script_visual_keeps_its_duration_phase() {
+        let rm = std::sync::Arc::new(aurora::resman::ResMan::new(aurora::hash::HashAlgo::Djb2));
+        let mut world = dragonage::world::World::new(rm.clone());
+        let target = world.create_fake_pc();
+        let mut visual = super::VfxPlay::default();
+        let request = dragonage::effects_visual::VisualRequest {
+            target, vfx: 1117, duration: 0.0, duration_type: 3, worn: false,
+        };
+        visual.script_visuals(&world, &rm, vec![request]);
+        assert!(matches!(visual.requests.as_slice(), [super::Request::Visual { duration, .. }] if *duration == super::WORN_VISUAL_SECONDS));
+        visual.requests.clear();
+        visual.script_visuals(&world, &rm, vec![dragonage::effects_visual::VisualRequest { duration_type: 2, duration: 3.0, ..request }]);
+        assert!(matches!(visual.requests.as_slice(), [super::Request::Visual { duration, .. }] if *duration == 3.0));
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn script_requested_wisp_crust_follows_actor_activity() {
+        let game = std::path::PathBuf::from(std::env::var("DAO_PATH").unwrap());
+        let (rm, names) = aurora::dao::index_dao_with_names(&game).unwrap();
+        let rm = std::sync::Arc::new(rm);
+        let mut world = dragonage::world::World::new(rm.clone());
+        world.set_resource_names(&names);
+        let actor = world.create_fake_pc();
+        world.object_mut(actor).unwrap().resref = "bhm600cr_wispwraith".into();
+        let request = dragonage::effects_visual::VisualRequest {
+            target: actor,
+            vfx: 3006,
+            duration: 0.0,
+            duration_type: 5,
+            worn: false,
+        };
+        let mut visual = super::VfxPlay::default();
+        let other_row = dragonage::effects_visual::VisualRequest {
+            vfx: 3007,
+            ..request
+        };
+        visual.script_visuals(&world, &rm, vec![other_row]);
+        assert!(
+            !visual.appearance_requests.contains_key(&actor),
+            "only the authored appearance row persists"
+        );
+        assert_eq!(
+            visual.requests.len(),
+            1,
+            "other visual keeps its normal request"
+        );
+        visual.requests.clear();
+        visual.script_visuals(&world, &rm, vec![request]);
+        assert_eq!(visual.effects.len(), 1);
+        assert_eq!(visual.effects[0].row, 3006);
+        let first = visual.effects[0].id;
+        visual.script_visuals(&world, &rm, vec![request]);
+        assert_eq!(visual.effects.len(), 1, "repeat request does not duplicate");
+        let scene = viewer::scene::Scene::new(Vec::new(), Vec::new());
+        visual.rebuild_area_scene(&scene);
+        assert_eq!(
+            visual.effects[0].id, first,
+            "same-area scene rebuild keeps running effects"
+        );
+        assert_eq!(visual.appearance_requests[&actor].2, Some(first));
+        world.object_mut(actor).unwrap().active = false;
+        visual.script_visuals(&world, &rm, vec![]);
+        assert!(visual.effects[0].phases.is_empty());
+        assert_eq!(visual.appearance_requests[&actor].2, None);
+        visual.rebuild_area_scene(&scene);
+        assert_eq!(
+            visual.appearance_requests[&actor].2, None,
+            "inactive appearance requests survive a rebuild"
+        );
+        world.object_mut(actor).unwrap().active = true;
+        visual.script_visuals(&world, &rm, vec![]);
+        assert_ne!(visual.appearance_requests[&actor].2, Some(first));
+        assert_eq!(visual.effects.last().unwrap().row, 3006);
+        assert!(world.kill_creature(actor, actor));
+        visual.script_visuals(&world, &rm, vec![]);
+        assert!(!visual.appearance_requests.contains_key(&actor));
+        let death = visual.effects.last().unwrap();
+        assert_eq!(death.phases.len(), 1, "only cessation remains");
+        let cessation = death.phases.front().unwrap();
+        assert!(cessation.birth);
+        assert!(cessation
+            .bursts
+            .iter()
+            .any(|(_, name)| name.eq_ignore_ascii_case("expiration")));
+        visual.script_visuals(&world, &rm, vec![]);
+        assert!(
+            !visual.appearance_requests.contains_key(&actor),
+            "corpse does not restart the glow"
+        );
     }
 
     /// The real crust's hooks bind to the armour's skeleton: `CrustHook7` hangs from the right

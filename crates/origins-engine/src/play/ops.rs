@@ -833,6 +833,7 @@ pub fn parse_script(text: &str) -> Result<Vec<(u64, Op)>> {
                         eye: glam::Vec3::new(x, y, z),
                         yaw: yaw.to_radians(),
                         pitch: pitch.to_radians(),
+                        roll: 0.0,
                         near,
                         far,
                         projection: viewer::camera::Projection::Perspective,

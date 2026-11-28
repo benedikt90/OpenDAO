@@ -11,7 +11,7 @@
 //!   applied after the origin orientation: orientation = origin_ori * Rz * Rx * Ry (verified: it
 //!   equals every actor's stored `FinalOri`, see the ignored test `the_tracks_end_on_the_stored_final_place_in_the_install`).
 //!   The camera looks along the orientation's +Y, as every object faces +Y; curve 1 is its
-//!   pitch and curve 2 its roll (not drawn). Its field of view (13) is in degrees. A jump to a
+//!   pitch and curve 2 its roll. Its field of view (13) is in degrees. A jump to a
 //!   stage camera (24) takes that camera's place and orientation (also +Y forward) instead.
 //! - A move (17) sets an actor's position from its curves: rotated by the actor's origin orientation
 //!   and offset by its origin (verified 0x7d32f0, and against every actor's stored `FinalPos`). A
@@ -20,33 +20,31 @@
 //! - Snap to the walkmesh (38) and auto-adjust height (43) put the actor on the floor under it, the
 //!   nearest upward surface of the area's collision (apply unverified). Orientation follows the
 //!   curve (39) faces the move's velocity (apply unverified).
-//! - A shake (20) moves the camera's eye while it runs, when its actor is the active camera (verified
-//!   0x7d0ed0: the amplitudes are the curves; the noise shape is a guess, see [`shake_offset`]).
+//! - A shake (20) rotates the camera for type 1 or translates its node for type 2
+//!   (verified 0x7d0ed0; the noise shape is approximated, see [`shake_sample`]).
 //! - Lights (33 to 35) change the scene's point lights within [`LIGHT_REACH`] of the actor: radius, and
 //!   colour times intensity (verified the curves' targets; the mapping to the point lights is a guess).
 //! - Head tracking (28) turns the head of an actor whose animation plays toward its target's object
 //!   (first version: the head bone's subtree is turned about the head's joint, up to [`MAX_HEAD_TURN`];
-//!   the speed and the realign flags are not used, see [`aim_head`]; the target is turned into the looker's model space,
+//!   the turn follows the target's posed eyes and leaves body realignment to the authored tracks;
 //!   the space of its palettes).
-//! - A link to an actor (27) places the actor at its target's node while the track is on: the bone `link_bone` names
-//!   (the crust hook's bone, from the target's palettes of the last pose; `0x7d3cf0` attaches the model to the node, the
-//!   mapping of node ids to bones is GUESSED, the offset is not used). With no bone it takes the target's origin.
+//! - A link to an actor (27) attaches a model to the target's posed node. The retail action
+//!   (`0x7d3cf0`) uses the Weapon Parts worksheet for named nodes or the target model's crust
+//!   part IDs. The move and rotate curves supply the local transform when the action uses offsets.
 //! - Blood and gore (45) set the creature's gore level, as SetCreatureGoreLevel does (pass 798: drawn as a dark red decal over the body, `vfx_play::gore_material`, GUESSED look).
 //! - Fog (46) sets the area's fog from the track's start until the cutscene ends (first version: colour,
 //!   density and cap as `AtmoData` has them; the track's zenith value is not used, see [`CutscenePlay::fog`]).
-//! - A face animation (44) plays the FaceFX animation of the talk line it names on the actor's face bones,
-//!   from the track's start for the length of the animation (first version: added to the actor's pose by
-//!   [`face_palette_into`], as a speaker's is; the head move is not used, and only an actor whose animation
-//!   plays has its face shown; see [`CutscenePlay::posed_faces`]).
-//! - A movie (42) pauses the cutscene while the Bink movie it names plays, drawn over the scene by the play
-//!   code ([`CutscenePlay::movie`]). Escape ends it (see [`CutscenePlay::end_movie`]); with `--skip-videos` it is
-//!   logged and the cutscene goes on.
+//! - A face animation (44) and a spoken statement (23) address the same facial player on
+//!   the bound actor. A successful start replaces its previous expression or speech animation.
+//!   The pose is sampled even when the actor has no body animation track.
+//! - A movie (42) covers its authored interval. The live scene resumes at the end of that interval;
+//!   cues inside the movie's interval are not replayed over it.
 //! - The skip marker (47) does nothing while the cutscene plays (verified: its apply `0x738c90` is a bare return);
 //!   Escape runs the clock to the next one before it ends the cutscene ([`CutscenePlay::skip_to_marker`], GUESSED); the
 //!   state tracks on the way (places, weapons, visibility, gore) apply, the sounds, voices and movies do not (pass 798).
 //! - An animation (4) plays its clip on the actor's models from the track's start, at its speed.
-//!   The weight curve (curve 0 over 100, verified `0x7db400`) cross-fades it with the animation before it while it is
-//!   below 1 (a per-bone lerp of the two palettes, GUESSED); the blend tree is not used. An actor's own idle is kept otherwise.
+//!   Its weight curve (curve 0 over 100, 0x7db400) weights each keyed component against the
+//!   other clips. The base pose contributes unused weight and additive offsets follow.
 //! - A frame buffer effect `da_colorfade` (19) fades the screen; depth of field, bloom and `da_hsvmatrix` (the colour
 //!   matrix of the main view's final pass) are played. `da_motionblur` mixes the previous frame in (`viewer::gamma`).
 //! - A sound (31) and a spoken line (23) queue a sound request when they start; a spoken line's voice-over is queued
@@ -69,21 +67,23 @@ use dragonage::cutscene::{
     Action, Actor, Curve, Cutscene, EffectParam, EventKind, Fog, Stage, Track,
 };
 use dragonage::events::{Event, EventType};
-use dragonage::facefx::{AnimSet, BoneDelta};
-use dragonage::facing;
+use dragonage::facefx::{Anim, BoneDelta};
 use dragonage::game_state::{PlayKind, SoundRequest};
 use dragonage::physics::Hit;
 use dragonage::spawn::Placement;
 use dragonage::world::World;
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use media::mixer::Commands;
 use nwscript::ObjectId;
-use render::anim_dragonage::{skin_palette_planned, AnimData, Mat4 as Bone, Skeleton, SkinPlan};
+use render::anim_dragonage::{
+    cutscene_root_pose, cutscene_stationary_root_pose, death_root_pose, skin_palette_cutscene_planned_with,
+    AnimData, Mat4 as Bone, RootPose, Skeleton, SkinPlan,
+};
 use viewer::camera::Camera;
 use viewer::scene::{PointLightSource, Scene};
 use viewer::window::Live;
 
-use crate::face::{face_palette_into, FaceDriver};
+use crate::face::{apply_delta, node_deltas, FaceDriver};
 use crate::video::Playlist;
 
 /// The tracks at or past this stop time hold until the cutscene ends.
@@ -118,7 +118,53 @@ struct Shot {
     eye: Vec3,
     yaw: f32,
     pitch: f32,
+    roll: f32,
     fov: f32,
+}
+
+/// A visible model-only cutscene actor, for the effect player.
+pub(crate) struct CutsceneModelCue<'a> {
+    pub owner: u64,
+    pub actor: usize,
+    pub track: Option<usize>,
+    pub target: Option<ObjectId>,
+    pub model: &'a str,
+    pub animation: Option<&'a str>,
+    pub clip_time: f32,
+    pub speed: f32,
+    pub remaining: Option<f32>,
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+    pub scale: f32,
+}
+
+/// Static props explicitly identify themselves with a link track. Other unbound actors may be
+/// helper nodes or effect models that only exist while an animation is playing.
+pub(crate) fn static_props(cut: &Cutscene) -> impl Iterator<Item = (usize, &str)> {
+    cut.actors.iter().enumerate().filter_map(|(index, actor)| {
+        is_static_prop(actor).then_some((index, actor.model.as_str()))
+    })
+}
+
+fn is_static_prop(actor: &Actor) -> bool {
+    actor.creature.is_empty()
+        && !actor.model.is_empty()
+        && !actor.model.eq_ignore_ascii_case("tools_null")
+        && actor.tracks.iter().any(|tr| matches!(tr.action, Action::LinkToActor { .. }))
+        && !actor.tracks.iter().any(|tr| matches!(tr.action, Action::Animation(_)))
+}
+
+enum LinkNode {
+    Root,
+    Named(String),
+    Crust(u32),
+}
+
+struct ActorLink {
+    actor: usize,
+    target: usize,
+    offset: Mat4,
+    node: LinkNode,
 }
 
 /// A stage's coordinate system as placed in the area.
@@ -154,6 +200,12 @@ impl FixedStage {
     }
 }
 
+struct FaceExpression {
+    start: f32,
+    actor: Arc<dragonage::facefx::Actor>,
+    anim: Anim,
+}
+
 /// A cutscene being played.
 pub struct CutscenePlay {
     rm: Arc<ResMan>,
@@ -164,6 +216,8 @@ pub struct CutscenePlay {
     moves_actors: bool,
     /// The object that started the cutscene. The end script runs for it.
     started_by: ObjectId,
+    /// Unique owner for the sound instances started by this playback.
+    sound_owner: u64,
     /// Set while Escape runs the clock to a skip marker: the stretch's sounds, voices and movies are not played.
     skipping: bool,
     /// Per actor of the cutscene: the world object it drives, if the area has it.
@@ -174,6 +228,8 @@ pub struct CutscenePlay {
     owned: Vec<ObjectId>,
     /// Per actor: the scene poses of its models.
     poses: Vec<Vec<usize>>,
+    /// Bound positions at scene start, used as a stable base for GAD on actors without a move track.
+    gad_bases: Vec<Option<([f32; 3], [f32; 4])>>,
     /// Seconds into the cutscene.
     time: f32,
     shot: Option<Shot>,
@@ -181,18 +237,21 @@ pub struct CutscenePlay {
     hidden: Vec<ObjectId>,
     /// The creatures a draw-weapon track armed, holstered again when the cutscene ends.
     armed: Vec<ObjectId>,
-    /// The animations playing this frame: the actor's index, its clip, and the time in the clip.
-    anims: Vec<(usize, Arc<AnimData>, f32)>,
+    /// The active body and additive facial animation layers for each actor.
+    anims: Vec<(usize, Vec<(Arc<AnimData>, f32, f32, bool, f32, f32, f32, bool)>)>,
+    /// CUB animation names for each actor's authored starting pose.
+    base_poses: Vec<Option<String>>,
     /// The sampling plan of each clip on each skeleton it poses, by the addresses of the two, with
     /// the skeleton's node count to check the plan still fits (see `pose`). Built once: a plan
     /// looks up each node's track, which the uncached sampling did by name for every node of every
     /// pose every frame.
     plans: RefCell<HashMap<(usize, usize), (usize, SkinPlan)>>,
-    /// Scratch space of the sampling, kept between frames.
-    scratch: RefCell<Vec<Bone>>,
     /// The screen fade this frame, as a colour with alpha, if one has been set.
     fade: Option<[f32; 4]>,
     clips: HashMap<String, Option<Arc<AnimData>>>,
+    /// Content classification of each loaded clip, computed once rather than every frame.
+    gesture_cache: HashMap<usize, bool>,
+    loop_cache: HashMap<usize, bool>,
     fader: Option<Fader>,
     /// The player's subtitle setting (`GameOptions.SubtitlesLevel`): 0 hides the text of a voiced line only.
     subtitles: i32,
@@ -208,27 +267,32 @@ pub struct CutscenePlay {
     motion_blur: Option<f32>,
     /// The light tracks of the actors this frame (see [`ActorLight`]).
     lights: Vec<ActorLight>,
-    /// Per actor with two animations running: the older clip, its time, and the weight of the newer one (the blend).
-    under: HashMap<usize, (Arc<AnimData>, f32, f32)>,
     /// Per actor this frame: where its head track looks, the target's head in the looker's model space (the space of
     /// its palettes), if one is on.
-    aims: Vec<Option<Vec3>>,
+    head_targets: Vec<Option<(usize, f32)>>,
+    /// Per actor, the gaze rotation relative to the animated head and its last turn rate.
+    head_motion: RefCell<(f32, Vec<(Quat, f32)>)>,
     /// Per actor after this frame's tracks: its place in the world, a position and an orientation (the model's transform).
     places: Vec<Option<(Vec3, Quat)>>,
-    /// The link tracks (27) on this frame: the linked actor, its target actor and the bone of the target they hang from.
-    links: Vec<(usize, usize, &'static str)>,
-    /// Per linked actor: the world place of its link's bone, from the target's palette of the last pose (see `pose`).
-    link_points: RefCell<HashMap<usize, Vec3>>,
+    /// The link tracks (27) on this frame, with the target and the local offset on its node.
+    links: Vec<ActorLink>,
+    /// Attachment names from the Weapon Parts worksheet.
+    weapon_parts: Option<Rc<aurora::gda::Table>>,
+    /// The linked actor's world transform from the target's current pose, written before the model cues are drawn.
+    link_points: RefCell<HashMap<usize, Mat4>>,
     /// The cutscene time of the last shot logged (see [`CutscenePlay::log_shot`]).
     logged: f32,
     /// The movie a movie track (42) started, while it plays: the cutscene waits for it to end.
     movie: Option<Playlist>,
+    /// Cutscene time at which control returns from the movie to the live scene.
+    movie_end: Option<f32>,
     /// The audio the movies play through, if the play has any.
     audio: Option<Commands>,
-    /// Plays the face tracks' bone deltas (the FaceFX actors are cached in it), and the face animation
-    /// sets they read, by talk string ref (`None` for a line with no `.fxe`).
+    /// Caches the FaceFX actor rigs for voice and expression tracks.
     faces: FaceDriver,
-    face_sets: HashMap<u32, Option<Arc<AnimSet>>>,
+    /// Expressions currently owned by an AnimateFace track. A valid new statement's FaceFX replaces
+    /// the old expression, and a valid new expression replaces the passing speech pose.
+    expressions: HashMap<ObjectId, FaceExpression>,
     /// Per actor this frame: the FaceFX actor and the bone deltas of its face track, if one plays (see `apply`).
     posed_faces: Vec<Option<(Arc<dragonage::facefx::Actor>, Vec<BoneDelta>)>>,
     /// The fog this frame: colour, density and cap, if a fog track has started (see [`CutscenePlay::fog`]).
@@ -270,6 +334,7 @@ impl CutscenePlay {
                 |(stage, placement)| (Some(stage), Some(placement)),
             );
 
+        let hide_hero = playback.moves_actors && uncast_area_hero(&cut);
         let objects = bind_actors(world, &cut, tracked);
         // The native auto-binding path (0x7e30b0, 0x7e3832) saves the object's old
         // transform as a restore record. Use that path for full cuts without a stage.
@@ -307,6 +372,11 @@ impl CutscenePlay {
                 })
             })
             .collect();
+        let gad_bases = objects.iter().map(|id| world.object((*id)?).map(|o| (o.position, o.orientation))).collect();
+        let pose_names = cutscene_pose_names(&rm, &cut.blendtree);
+        let base_poses = cut.actors.iter().map(|actor| {
+            actor.base_pose.and_then(|id| pose_names.get(&format!("pose_{id}")).cloned())
+        }).collect();
         // The cutscene moves the actors, so the commands they were given before it started stop. The
         // ones its script gave after LoadCutscene stay (the party's jump in the third door's trigger).
         for id in objects.iter().flatten() {
@@ -314,6 +384,13 @@ impl CutscenePlay {
         }
         world.hold_commands_for_cutscene(objects.iter().flatten().copied().collect());
 
+        let mut hidden = Vec::new();
+        if hide_hero {
+            if let Some(hero) = world.hero().filter(|&hero| !world.is_cutscene_hidden(hero)) {
+                world.set_cutscene_hidden(hero, true);
+                hidden.push(hero);
+            }
+        }
         let mapped = objects.iter().flatten().count();
         println!(
             "[cutscene] {name}: {:.1} s, {} actors ({mapped} in the area), stage {:?}",
@@ -329,6 +406,14 @@ impl CutscenePlay {
             }
         }
 
+        let use_weapon_parts = cut.actors.iter().flat_map(|actor| &actor.tracks).any(|track| {
+            matches!(track.action, Action::LinkToActor { target_is_crust: false, .. })
+        });
+        let weapon_parts = if use_weapon_parts {
+            crate::area_scene::Sheets::new(rm).by_id(crate::creature_model::WORKSHEET_WEAPON_PARTS)
+        } else {
+            None
+        };
         Some(CutscenePlay {
             rm: rm.clone(),
             cut,
@@ -337,20 +422,27 @@ impl CutscenePlay {
             fixed_stage,
             world_line,
             started_by,
-            hidden: Vec::new(),
+            sound_owner: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            hidden,
             skipping: false,
             armed: Vec::new(),
             objects,
             actor_placements,
             owned: Vec::new(),
             poses,
+            gad_bases,
             time: 0.0,
             shot: None,
             anims: Vec::new(),
+            base_poses,
             plans: RefCell::new(HashMap::default()),
-            scratch: RefCell::new(Vec::new()),
             fade: None,
             clips: HashMap::default(),
+            gesture_cache: HashMap::default(),
+            loop_cache: HashMap::default(),
             fader: None,
             subtitles,
             subtitle: None,
@@ -359,16 +451,18 @@ impl CutscenePlay {
             colour: None,
             motion_blur: None,
             lights: Vec::new(),
-            under: HashMap::default(),
-            aims: Vec::new(),
+            head_targets: Vec::new(),
+            head_motion: RefCell::new((0.0, Vec::new())),
             places: Vec::new(),
             links: Vec::new(),
+            weapon_parts,
             link_points: RefCell::new(HashMap::default()),
             logged: -1.0,
             movie: None,
+            movie_end: None,
             audio,
             faces: FaceDriver::default(),
-            face_sets: HashMap::default(),
+            expressions: HashMap::default(),
             posed_faces: Vec::new(),
             fog: None,
         })
@@ -382,25 +476,31 @@ impl CutscenePlay {
         // would move the new cutscene's clock, and its tracks would be applied by the old player.
         if let Some(playback) = world.game().cutscene.as_ref() {
             if !Rc::ptr_eq(&playback.cutscene, &self.cut) {
-                for id in self.hidden.drain(..) {
-                    world.set_cutscene_hidden(id, false);
-                }
-                for id in self.armed.drain(..) {
-                    world.set_cutscene_armed(id, false);
-                }
-                self.restore_actor_placements(world);
+                self.restore_actors(world);
                 self.release(world);
                 return false;
             }
         }
-        // A movie the cutscene started holds its clock until the movie is over, or skipped
+        // Keep the live shot frozen while the movie owns the screen.
         if let Some(movie) = self.movie.as_mut() {
             movie.update(dt);
             if movie.is_active() {
                 return true;
             }
             self.movie = None;
+            if let Some(end) = self.movie_end.take().filter(|end| *end > self.time) {
+                self.skipping = true;
+                let live = self.advance_tracks(world, end - self.time);
+                self.skipping = false;
+                if !live {
+                    return false;
+                }
+            }
         }
+        self.advance_tracks(world, dt)
+    }
+
+    fn advance_tracks(&mut self, world: &mut World, dt: f32) -> bool {
         let from = self.time;
         let end = world.advance_cutscene(dt);
         // A cutscene that ends takes its playback with it, so its last events are all due.
@@ -420,9 +520,10 @@ impl CutscenePlay {
             match &event.track.action {
                 Action::Sound { name } if !self.skipping => self.sound(world, object, name),
                 Action::SpokenLine(line) if !self.skipping => {
-                    // The voice is `<strref>_m` of the line's bank (the engine's rule)
                     if let Some(id) = object {
-                        world.queue_spoken_line_voice(id, line);
+                        if world.queue_spoken_line_voice(id, line) {
+                            self.expressions.remove(&id);
+                        }
                     }
                 }
                 Action::JumpToPlace { place, .. } => {
@@ -441,22 +542,23 @@ impl CutscenePlay {
                         }
                     }
                 }
-                // Draw or holster the weapons: the creature stands ready, as in combat (`Play::update_stance`)
+                // The retail action updates each hand's draw state (`0x7d1210`).
                 Action::DrawWeapon { main, off } => {
                     if let Some(id) = object {
                         println!(
                             "[cutscene] {} weapons: main {main}, off {off}, at {:.1} s",
                             cut.actors[index].name, event.time
                         );
-                        world.set_cutscene_armed(id, *main || *off);
-                        self.armed.retain(|&a| a != id);
-                        if *main || *off {
+                        world.set_cutscene_weapons(id, Some([*main, *off]));
+                        if !self.armed.contains(&id) {
                             self.armed.push(id);
                         }
                     }
                 }
-                // A face: its line's `.fxe` is read by `faces_at`, each frame
                 Action::AnimateFace { text, .. } => {
+                    if let Some(id) = object {
+                        self.start_expression(world, id, text.strref, event.time);
+                    }
                     println!(
                         "[cutscene] {} face of line {} at {:.1} s",
                         cut.actors[index].name, text.strref, event.time
@@ -468,6 +570,14 @@ impl CutscenePlay {
                         "[cutscene] {} movie {name} at {:.1} s",
                         cut.actors[index].name, event.time
                     );
+                    self.movie_end = crate::video::duration(&self.rm, name).map(|duration| {
+                        let end = event.time + duration;
+                        if event.track.stop > event.time {
+                            end.min(event.track.stop)
+                        } else {
+                            end
+                        }
+                    });
                     self.movie = Some(Playlist::new(
                         self.rm.clone(),
                         &[name.as_str()],
@@ -501,13 +611,7 @@ impl CutscenePlay {
             if end.is_some() && (self.fixed_stage.is_some() || self.world_line) {
                 self.apply_actor_transforms(world, cut.duration);
             }
-            for id in self.hidden.drain(..) {
-                world.set_cutscene_hidden(id, false);
-            }
-            for id in self.armed.drain(..) {
-                world.set_cutscene_armed(id, false);
-            }
-            self.restore_actor_placements(world);
+            self.restore_actors(world);
             if let Some(script) = end {
                 let event =
                     Event::new(EventType::INVALID, self.started_by, self.started_by).into_value();
@@ -522,14 +626,15 @@ impl CutscenePlay {
 
     /// The camera for this frame, if the cutscene has one. The play code calls this after it has
     /// placed the play camera on the hero.
-    pub fn camera(&self, camera: &mut Camera) {
+    pub fn camera(&self, camera: &mut Camera, size: (u32, u32)) {
         let Some(shot) = self.shot else {
             return;
         };
         camera.eye = shot.eye;
         camera.yaw = shot.yaw.to_radians();
         camera.pitch = shot.pitch.to_radians();
-        camera.fov_y = shot.fov.to_radians();
+        camera.roll = shot.roll;
+        camera.fov_y = crate::conversation_camera::stage_vertical_fov(shot.fov.to_radians(), size);
     }
 
     /// The scene poses that `pose` writes this frame. The play code does not sample them itself,
@@ -537,120 +642,229 @@ impl CutscenePlay {
     pub fn driven_poses(&self) -> dragonage::det::HashSet<usize> {
         self.anims
             .iter()
-            .flat_map(|(actor, _, _)| self.poses[*actor].iter().copied())
+            .flat_map(|(actor, _)| self.poses[*actor].iter().copied())
             .collect()
+    }
+
+    /// The render state of the last sampled frame, after gameplay's overrides have been restored.
+    pub(crate) fn actor_weapons(&self, id: ObjectId) -> Option<[bool; 2]> {
+        let track = self.actor_track(id, |action| matches!(action, Action::DrawWeapon { .. }))?;
+        match track.action {
+            Action::DrawWeapon { main, off } => Some([main, off]),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn actor_hidden(&self, id: ObjectId) -> bool {
+        self.actor_track(id, |action| matches!(action, Action::ChangeVisibility { .. }))
+            .is_some_and(|track| {
+                matches!(track.action, Action::ChangeVisibility { visible: false })
+            })
+    }
+
+    pub(crate) fn actor_transform(&self, id: ObjectId) -> Option<Mat4> {
+        let actor = self.objects.iter().position(|&object| object == Some(id))?;
+        let (at, turn) = self.places.get(actor).copied().flatten()?;
+        Some(Mat4::from_rotation_translation(turn, at))
+    }
+
+    fn actor_track(&self, id: ObjectId, select: impl Fn(&Action) -> bool) -> Option<&Track> {
+        self.objects
+            .iter()
+            .zip(&self.cut.actors)
+            .filter(|(object, _)| **object == Some(id))
+            .flat_map(|(_, actor)| &actor.tracks)
+            .filter(|track| track.start < self.time && select(&track.action))
+            .max_by(|a, b| a.start.total_cmp(&b.start))
+    }
+
+    /// Models that have no area object, including static props and animated effects.
+    pub(crate) fn model_cues(&self) -> Vec<CutsceneModelCue<'_>> {
+        let t = self.time;
+        let links = self.link_points.borrow();
+        let mut out = Vec::new();
+        for (index, actor) in self.cut.actors.iter().enumerate() {
+            if self.objects[index].is_some()
+                || actor.model.is_empty()
+                || actor.model.eq_ignore_ascii_case("tools_null")
+            {
+                continue;
+            }
+            if last_started(&actor.tracks, t, |a| matches!(a, Action::ChangeVisibility { .. }))
+                .is_some_and(|tr| matches!(tr.action, Action::ChangeVisibility { visible: false }))
+            {
+                continue;
+            }
+            let (position, orientation) = if let Some(frame) = links.get(&index) {
+                let (_, orientation, position) = frame.to_scale_rotation_translation();
+                (position.to_array(), orientation.to_array())
+            } else if on_track(&actor.tracks, t, RAW_LINK_TO_ACTOR).is_some() {
+                // A pose is needed for a linked prop. Its separate origin may be offstage.
+                continue;
+            } else {
+                let (position, orientation) = model_actor_transform(actor, t);
+                self.fixed_stage.as_ref().map_or((position, orientation), |stage| {
+                    (stage.point(position), stage.direction(orientation))
+                })
+            };
+            let cue = CutsceneModelCue {
+                owner: self.sound_owner,
+                actor: index,
+                track: None,
+                target: actor.crust_target.and_then(|id| self.actor_object(&self.cut, id as u64)),
+                model: &actor.model,
+                animation: None,
+                clip_time: 0.0,
+                speed: 1.0,
+                remaining: None,
+                position,
+                orientation,
+                scale: if actor.model_scale > 0.0 { actor.model_scale } else { 1.0 },
+            };
+            if is_static_prop(actor) {
+                out.push(cue);
+                continue;
+            }
+            for (track_index, track) in actor.tracks.iter().enumerate() {
+                let Action::Animation(anim) = &track.action else {
+                    continue;
+                };
+                if t < track.start || (track.stop < UNBOUNDED && t >= track.stop) {
+                    continue;
+                }
+                let Some(sample) = track.animation_at(t) else {
+                    continue;
+                };
+                out.push(CutsceneModelCue {
+                    track: Some(track_index),
+                    animation: Some(&anim.name),
+                    clip_time: sample.clip_time,
+                    speed: anim.speed,
+                    remaining: (track.stop < UNBOUNDED).then_some((track.stop - t).max(0.0)),
+                    ..cue
+                });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn prop_bow_nock(&self, actor: usize) -> Option<Vec3> {
+        let holder = self.links.iter().find(|link| link.actor == actor)?.target;
+        self.arrow_nock(|target| target == holder)
+    }
+
+    pub(crate) fn equipped_bow_nock(&self, object: ObjectId) -> Option<Vec3> {
+        self.arrow_nock(|target| self.objects[target] == Some(object))
+    }
+
+    fn arrow_nock(&self, belongs_to: impl Fn(usize) -> bool) -> Option<Vec3> {
+        let points = self.link_points.borrow();
+        self.links.iter().filter(|link| belongs_to(link.target)).find_map(|link| {
+            let actor = &self.cut.actors[link.actor];
+            // The cinematic arrow has its shaft along +Y with the nock at the model origin.
+            // Use its pose only when the visible arrow was attached to a hand.
+            if !actor.model.to_ascii_lowercase().starts_with("plc_arrow_")
+                || !matches!(&link.node, LinkNode::Named(node) if node.eq_ignore_ascii_case("Prop01"))
+                || last_started(&actor.tracks, self.time, |a| matches!(a, Action::ChangeVisibility { .. }))
+                    .is_some_and(|track| matches!(track.action, Action::ChangeVisibility { visible: false }))
+            {
+                return None;
+            }
+            Some(points.get(&link.actor)?.w_axis.truncate())
+        })
     }
 
     /// Write the palettes of the animated actors. The play code calls this after it has posed the
     /// models, so these palettes are the ones drawn.
     pub fn pose(&self, live: &Live<'_>, scene: &Scene, mirror: &mut [Bone]) {
         let mut plans = self.plans.borrow_mut();
-        let mut world = self.scratch.borrow_mut();
-        // The first pose of each skeleton, clip and time: the others of the same copy its palette
-        let mut first: HashMap<(usize, usize, u32), usize> = HashMap::default();
-        // The palettes written this frame: their mirror ranges
         let mut spans: Vec<(usize, usize)> = Vec::new();
-        for (actor, clip, local) in &self.anims {
+        for (actor, clips) in &self.anims {
             for &p in &self.poses[*actor] {
                 let Some(pose) = scene.poses.get(p) else {
                     continue;
                 };
                 let skeleton = &pose.animation.skeleton;
-                let bones = skeleton.bone_count();
-                let end = pose.base + bones;
+                let end = pose.base + skeleton.bone_count();
                 if end > mirror.len() {
                     continue;
                 }
                 let skeleton_key = Arc::as_ptr(&pose.animation) as usize;
-                let clip_key = Arc::as_ptr(clip) as usize;
-                // A posed head is turned at its own target, so its palettes are not a copy of another pose's
-                let aim = self.aims.get(*actor).copied().flatten();
-                let face = self.posed_faces.get(*actor).and_then(Option::as_ref);
-                let blend = self.under.get(actor);
-                let shared = first
-                    .get(&(skeleton_key, clip_key, local.to_bits()))
-                    .copied()
-                    .filter(|_| aim.is_none() && face.is_none() && blend.is_none());
-                match shared {
-                    Some(at) => mirror.copy_within(at..at + bones, pose.base),
-                    None => {
-                        let entry = plans.entry((skeleton_key, clip_key)).or_insert_with(|| {
+                let (layers, body_from, additive_from) =
+                    cutscene_layers(&pose.animation.clip, self.time, clips);
+                let layer_plans: Vec<SkinPlan> = layers
+                    .iter()
+                    .map(|(clip, _, _)| {
+                        let key = (skeleton_key, *clip as *const AnimData as usize);
+                        let entry = plans.entry(key).or_insert_with(|| {
                             (skeleton.nodes.len(), SkinPlan::new(skeleton, clip))
                         });
-                        // A key is an object's address, which another clip can take once this one is freed.
                         if entry.0 != skeleton.nodes.len() || !entry.1.fits(skeleton, clip) {
                             *entry = (skeleton.nodes.len(), SkinPlan::new(skeleton, clip));
                         }
-                        match face {
-                            Some((face_actor, deltas)) => face_palette_into(
-                                skeleton,
-                                &entry.1,
-                                clip,
-                                face_actor,
-                                deltas,
-                                *local,
-                                &mut world,
-                                &mut mirror[pose.base..end],
-                            ),
-                            None => skin_palette_planned(
-                                skeleton,
-                                &entry.1,
-                                clip,
-                                *local,
-                                &mut world,
-                                &mut mirror[pose.base..end],
-                            ),
-                        }
-                        if let Some((older, older_local, weight)) = blend {
-                            let key = (skeleton_key, Arc::as_ptr(older) as usize);
-                            let under = plans.entry(key).or_insert_with(|| {
-                                (skeleton.nodes.len(), SkinPlan::new(skeleton, older))
-                            });
-                            if under.0 != skeleton.nodes.len() || !under.1.fits(skeleton, older) {
-                                *under = (skeleton.nodes.len(), SkinPlan::new(skeleton, older));
-                            }
-                            let mut other = vec![Bone::default(); bones];
-                            skin_palette_planned(
-                                skeleton,
-                                &under.1,
-                                older,
-                                *older_local,
-                                &mut world,
-                                &mut other,
-                            );
-                            for (mix, old) in mirror[pose.base..end].iter_mut().zip(&other) {
-                                for (m, o) in mix.iter_mut().zip(old) {
-                                    *m = o + (*m - o) * weight;
+                        entry.1.clone()
+                    })
+                    .collect();
+                let refs: Vec<&SkinPlan> = layer_plans.iter().collect();
+                let facial = self
+                    .posed_faces
+                    .get(*actor)
+                    .and_then(Option::as_ref)
+                    .map(|(face, deltas)| node_deltas(face, skeleton, deltas));
+                // If there is no moving position spline, the clip's own root supplies the
+                // authored walk. Avoid applying it as well as a separate world-space path.
+                let root = clips.iter().rev().find(|c| !c.3 && c.2 > 0.0 && c.0.track("root").is_some()).and_then(|c| {
+                    if c.7 {
+                        death_root_pose(skeleton, &pose.animation.clip, &c.0, c.1, c.2)
+                    } else {
+                        cutscene_stationary_root_pose(skeleton, &pose.animation.clip, &c.0, c.1, c.2)
+                            .or_else(|| {
+                                if actor_has_moving_spline(&self.cut.actors[*actor], c.5, c.6) {
+                                    return None;
                                 }
-                            }
-                        }
-                        match aim {
-                            Some(target) => aim_head(skeleton, &mut mirror[pose.base..end], target),
-                            None if blend.is_some() => {}
-                            None => {
-                                first.insert((skeleton_key, clip_key, local.to_bits()), pose.base);
-                            }
-                        }
+                                posed_root_state(skeleton, &pose.animation.clip, &c.0, c.1, c.2)
+                                    .or_else(|| cutscene_root_pose(skeleton, &c.0, c.1, c.4, c.2))
+                            })
                     }
-                }
+                });
+                let palette = skin_palette_cutscene_planned_with(
+                    skeleton,
+                    &refs,
+                    &layers,
+                    body_from,
+                    additive_from,
+                    root.as_ref(),
+                    |node, local| {
+                        facial
+                            .as_ref()
+                            .map_or(local, |d| apply_delta(d, node, local))
+                    },
+                );
+                mirror[pose.base..end].copy_from_slice(&palette);
                 spans.push((pose.base, end));
             }
         }
-        viewer::profile::count("cutscene palettes sampled", first.len() as u32);
-        // The link tracks' bones, in the world, from the palettes just written (the linked actor reads them next frame)
+        drop(plans);
+        self.pose_headtracks(scene, mirror);
+        viewer::profile::count("cutscene palettes sampled", spans.len() as u32);
+        // Props use the same pose the target will be drawn with, including its rotation.
         let mut points = self.link_points.borrow_mut();
-        for &(actor, target, bone) in &self.links {
-            let (Some(&p), Some(Some((at, turn)))) =
-                (self.poses[target].first(), self.places.get(target))
-            else {
+        points.clear();
+        for link in &self.links {
+            let Some(Some((at, turn))) = self.places.get(link.target) else {
                 continue;
             };
-            let Some(pose) = scene.poses.get(p) else {
-                continue;
+            let local = match link.node {
+                LinkNode::Root => Some(Mat4::IDENTITY),
+                _ => self.poses[link.target].iter().find_map(|&p| {
+                    let pose = scene.poses.get(p)?;
+                    let palette = mirror.get(pose.base..)?;
+                    link_node_frame(&pose.animation.skeleton, palette, &link.node)
+                }),
             };
-            let skeleton = &pose.animation.skeleton;
-            if let Some(point) = bone_point(skeleton, &mirror[pose.base..], bone) {
-                points.insert(actor, *at + *turn * point);
+            if let Some(local) = local {
+                let target = Mat4::from_rotation_translation(*turn, *at);
+                points.insert(link.actor, target * local * link.offset);
             }
         }
         drop(points);
@@ -672,6 +886,71 @@ impl CutscenePlay {
                 }
             }
         });
+    }
+
+    /// Sample the facial rig when available, or the head joint of a simpler rig.
+    fn actor_head_pose(&self, index: usize, scene: &Scene, mirror: &[Bone]) -> Option<(Vec3, Quat)> {
+        let mut fallback = None;
+        for pose in self.poses[index].iter().filter_map(|&i| scene.poses.get(i)) {
+            let skeleton = &pose.animation.skeleton;
+            let Some(palette) = mirror.get(pose.base..pose.base + skeleton.bone_count()) else {
+                continue;
+            };
+            let Some((_, frame, basis)) = head_frame(skeleton, palette) else {
+                continue;
+            };
+            if let Some(eyes) = eye_centre(skeleton, palette) {
+                return Some((eyes, basis));
+            }
+            fallback.get_or_insert((frame.w_axis.truncate(), basis));
+        }
+        fallback
+    }
+
+    /// Resolve the two faces after all base animations and FaceFX have been sampled.
+    /// Every rig on the same actor uses one correction so hair and faces stay aligned.
+    fn pose_headtracks(&self, scene: &Scene, mirror: &mut [Bone]) {
+        let mut motion = self.head_motion.borrow_mut();
+        let (last, turns) = &mut *motion;
+        let dt = (self.time - *last).max(0.0);
+        *last = self.time;
+        turns.resize(self.poses.len(), (Quat::IDENTITY, 1.0));
+
+        // Read every target from its unmodified pose before turning either participant.
+        let targets: Vec<_> = self.head_targets.iter().map(|target| {
+            let (index, speed) = (*target)?;
+            let (position, orientation) = self.places.get(index).copied().flatten()?;
+            let face = self.actor_head_pose(index, scene, mirror)
+                .map_or(Vec3::Z * HEAD_HEIGHT, |(point, _)| point);
+            Some((position + orientation * face, speed))
+        }).collect();
+
+        for &(index, _) in &self.anims {
+            let (current, speed) = &mut turns[index];
+            let target = targets.get(index).copied().flatten();
+            if target.is_none() && *current == Quat::IDENTITY {
+                continue;
+            }
+            let Some((position, orientation)) = self.places[index] else { continue };
+            let Some((eyes, basis)) = self.actor_head_pose(index, scene, mirror) else { continue };
+            let desired = target.map_or(Quat::IDENTITY, |(point, rate)| {
+                if rate.is_finite() && rate > 0.0 {
+                    *speed = rate;
+                }
+                let model_target = orientation.inverse() * (point - position);
+                head_turn(basis.inverse() * (model_target - eyes))
+            });
+            *current = smooth_head_turn(*current, desired, *speed * dt);
+            let turn = basis * *current * basis.inverse();
+            for &i in &self.poses[index] {
+                let Some(pose) = scene.poses.get(i) else { continue };
+                let skeleton = &pose.animation.skeleton;
+                let Some(palette) = mirror.get_mut(pose.base..pose.base + skeleton.bone_count()) else {
+                    continue;
+                };
+                turn_head(skeleton, palette, turn);
+            }
+        }
     }
 
     /// Draw the screen fade over the frame, if one is set and not clear.
@@ -714,7 +993,7 @@ impl CutscenePlay {
 
     /// End the cutscene now, as a skip does, and run its end script.
     pub fn skip(mut self, world: &mut World) {
-        self.restore_actor_placements(world);
+        self.restore_actors(world);
         if let Some(script) = world.end_cutscene() {
             let event =
                 Event::new(EventType::INVALID, self.started_by, self.started_by).into_value();
@@ -730,7 +1009,13 @@ impl CutscenePlay {
     }
 
     /// The native cleanup restores the binding's saved transform (0x7e1513) before the game resumes.
-    fn restore_actor_placements(&mut self, world: &mut World) {
+    fn restore_actors(&mut self, world: &mut World) {
+        for id in self.hidden.drain(..) {
+            world.set_cutscene_hidden(id, false);
+        }
+        for id in self.armed.drain(..) {
+            world.set_cutscene_weapons(id, None);
+        }
         for (id, placement) in self.actor_placements.drain(..) {
             if self.owned.contains(&id) {
                 continue;
@@ -763,7 +1048,7 @@ impl CutscenePlay {
         world.request_sound(SoundRequest::PlayAs {
             source: object.unwrap_or(ObjectId::INVALID),
             sound: name.to_string(),
-            kind: PlayKind::Cutscene,
+            kind: PlayKind::Cutscene(self.sound_owner),
         });
     }
 
@@ -771,40 +1056,47 @@ impl CutscenePlay {
         if !self.moves_actors {
             return;
         }
-        for (actor, object) in self.cut.actors.iter().zip(&self.objects) {
+        for (index, (actor, object)) in self.cut.actors.iter().zip(&self.objects).enumerate() {
             if let Some(id) = *object {
                 // The last move and rotate that have started, held after their last key.
-                if let Some(track) =
-                    last_started(&actor.tracks, t, |a| matches!(a, Action::MoveSpline))
+                let mut moved = false;
+                let mut oriented = false;
+                if actor.name.eq_ignore_ascii_case("MASTER")
+                    && actor.model.eq_ignore_ascii_case("tools_null")
                 {
-                    // A move with no keys on its three curves holds nothing to move to (the intro
-                    // cutscene's hero track is like that), so the actor stays where it stands.
-                    // Guess: the engine's treatment of an empty move is not decoded.
-                    let keyed = track.curves.iter().take(3).any(|c| !c.keys.is_empty());
-                    if track.curves.len() >= 3 && keyed {
-                        let mut position = placed(actor, &track.curves, t);
-                        if let Some(stage) = &self.fixed_stage {
-                            position = stage.point(position);
-                        }
-                        if let Some(o) = world.object_mut(id) {
-                            o.position = position;
-                        }
+                    // Scene tracks use the hero for events such as narration. The helper's
+                    // transform is independent of the hero's authored PLAYER actor.
+                    continue;
+                }
+                if let Some(track) = active_actor_move(actor, t).filter(|tr| tr.curves.len() >= 3) {
+                    let mut position = placed(actor, &track.curves, t);
+                    if let Some(stage) = &self.fixed_stage {
+                        position = stage.point(position);
+                    }
+                    if let Some(o) = world.object_mut(id) {
+                        o.position = position;
+                        moved = true;
                     }
                 }
                 if let Some(track) = last_started(&actor.tracks, t, |a| matches!(a, Action::Rotate))
                 {
-                    if let Some(stage) = &self.fixed_stage {
-                        // An empty rotate on a placed stage lets the stage place set facing.
-                        if track.curves.iter().any(|curve| !curve.keys.is_empty()) {
-                            if let Some(object) = world.object_mut(id) {
-                                object.orientation =
-                                    stage.direction(euler_at(actor, &track.curves, t).to_array());
-                            }
-                        }
+                    let jump = last_started(&actor.tracks, t, |a| {
+                        matches!(a, Action::JumpToPlace { .. })
+                    });
+                    let rotation_key = latest_curve_key(track, t);
+                    if jump.is_some_and(|j| {
+                        j.start >= track.start && rotation_key.is_none_or(|key| key <= j.start)
+                    }) {
+                        // The newer stage jump supplies the actor's orientation.
                     } else if !track.curves.is_empty() {
-                        let direction =
-                            facing::forward(euler_at(actor, &track.curves, t).to_array());
-                        world.face_direction(id, direction);
+                        let orientation = euler_at(actor, &track.curves, t).to_array();
+                        let orientation = self.fixed_stage.as_ref().map_or(orientation, |stage| {
+                            stage.direction(orientation)
+                        });
+                        if let Some(object) = world.object_mut(id) {
+                            object.orientation = orientation;
+                            oriented = true;
+                        }
                     }
                 }
                 // Facing the way the move goes (39): the move's velocity, placed like the move.
@@ -820,8 +1112,69 @@ impl CutscenePlay {
                             let [x, y, z] = slope;
                             if x.hypot(y) > 1e-6 || z.abs() > 1e-6 {
                                 world.face_direction(id, [x, y, 0.0]);
+                                oriented = true;
                             }
                         }
+                    }
+                }
+                if let Some((offset, rotation)) = actor_gad(actor, t) {
+                    let offset = if let Some(stage) = &self.fixed_stage {
+                        stage.rotation * offset
+                    } else {
+                        offset
+                    };
+                    let rotation = if let Some(stage) = &self.fixed_stage {
+                        stage.rotation * rotation * stage.rotation.inverse()
+                    } else {
+                        rotation
+                    };
+                    let base = if moved {
+                        None
+                    } else {
+                        last_started(&actor.tracks, t, |a| {
+                            matches!(a, Action::JumpToPlace { .. })
+                        })
+                        .and_then(|tr| match &tr.action {
+                            Action::JumpToPlace { place, .. } => self
+                                .stage
+                                .as_ref()?
+                                .places
+                                .iter()
+                                .find(|p| p.name.eq_ignore_ascii_case(place))
+                                .map(|p| p.position),
+                            _ => None,
+                        })
+                        .or(self.gad_bases[index].map(|base| base.0))
+                    };
+                    let base_orientation = if oriented {
+                        None
+                    } else {
+                        last_started(&actor.tracks, t, |a| {
+                            matches!(a, Action::JumpToPlace { .. })
+                        })
+                        .and_then(|tr| match &tr.action {
+                            Action::JumpToPlace { place, .. } => self
+                                .stage
+                                .as_ref()?
+                                .places
+                                .iter()
+                                .find(|p| p.name.eq_ignore_ascii_case(place))
+                                .map(|p| p.orientation),
+                            _ => None,
+                        })
+                        .or(self.gad_bases[index].map(|base| base.1))
+                    };
+                    if let Some(o) = world.object_mut(id) {
+                        if let Some(base) = base {
+                            o.position = base;
+                        }
+                        if let Some(base) = base_orientation {
+                            o.orientation = base;
+                        }
+                        o.position = (Vec3::from(o.position) + offset).to_array();
+                        o.orientation = (rotation * Quat::from_array(o.orientation))
+                            .normalize()
+                            .to_array();
                     }
                 }
                 // Standing on the floor (38 and 43): the height is the floor under the actor.
@@ -845,13 +1198,33 @@ impl CutscenePlay {
         let t = self.time;
         let cut = Rc::clone(&self.cut);
         self.apply_actor_transforms(world, t);
+        self.head_targets = cut.actors.iter().map(|actor| {
+            let track = on_track(&actor.tracks, t, RAW_HEADTRACK)?;
+            let Action::Headtrack { target_id, speed, .. } = &track.action else {
+                return None;
+            };
+            let target = cut.actors.iter().position(|actor| actor.id as u64 == *target_id)?;
+            self.objects[target].map(|_| (target, *speed))
+        }).collect();
+        self.posed_faces = self.faces_at(world, t);
         self.anims.clear();
         for (index, actor) in cut.actors.iter().enumerate() {
             let object = self.objects[index];
-            // The animation that started last and is still running plays; while its weight curve is below 1 the one
-            // before it shows through (the blend, as the engine's blend weight of `0x7db400`; the mix is GUESSED
-            // to be a plain per-bone lerp of the two palettes).
-            let mut running: Vec<(f32, Arc<AnimData>, f32, f32)> = Vec::new();
+            // Retain all active tracks: scenes combine full-body clips, partial gestures,
+            // and additive eye/lid animations at the same time.
+            let mut running: Vec<(f32, Arc<AnimData>, f32, f32, bool, f32, f32, bool)> = Vec::new();
+            if object.is_some() {
+                if let Some(name) = self.base_poses[index].clone() {
+                    if let Some(clip) = self.clip(&name) {
+                        let clip_time = if clip.duration > 0.0 {
+                            (t * actor.pose_speed).rem_euclid(clip.duration)
+                        } else {
+                            0.0
+                        };
+                        running.push((f32::NEG_INFINITY, clip, clip_time, 1.0, false, 0.0, UNBOUNDED, true));
+                    }
+                }
+            }
             for track in &actor.tracks {
                 let Action::Animation(anim) = &track.action else {
                     continue;
@@ -860,32 +1233,53 @@ impl CutscenePlay {
                 if object.is_none() || anim.name.is_empty() || t < track.start || over {
                     continue;
                 }
-                // The clip time as the engine's apply computes it (verified 0x7db400)
                 let Some(sample) = track.animation_at(t) else {
                     continue;
                 };
                 if let Some(clip) = self.clip(&anim.name) {
-                    running.push((track.start, clip, sample.clip_time, sample.weight));
+                    let looping = *self.loop_cache.entry(Arc::as_ptr(&clip) as usize)
+                        .or_insert_with(|| closes_as_loop(&clip));
+                    // A track spanning at least two cycles plus matching endpoints is evidence
+                    // of a loop. Short closed gestures can intentionally hold their last pose.
+                    let spans_cycles = (track.stop - track.start) * anim.speed.abs() >= 2.0 * clip.duration;
+                    let clip_time = if looping && spans_cycles {
+                        sample.clip_time.rem_euclid(clip.duration)
+                    } else {
+                        sample.clip_time
+                    };
+                    let additive = additive_cutscene_clip(&anim.name)
+                        || *self
+                            .gesture_cache
+                            .entry(Arc::as_ptr(&clip) as usize)
+                            .or_insert_with(|| neutral_gesture(&clip));
+                    running.push((
+                        track.start,
+                        clip,
+                        clip_time,
+                        sample.weight,
+                        additive,
+                        anim.start_offset,
+                        track.stop,
+                        anim.play_gad && (!anim.gad_positions.is_empty() || !anim.gad_rotations.is_empty()),
+                    ));
                 }
             }
             running.sort_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((_, clip, local, weight)) = running.pop() {
-                // A weight of 0 is a track that has not faded in yet: it blends in from nothing, not out to the other
-                match running.pop() {
-                    Some((_, older, older_local, _)) if weight < 1.0 => {
-                        self.under.insert(index, (older, older_local, weight));
-                    }
-                    _ => {
-                        self.under.remove(&index);
-                    }
-                }
-                self.anims.push((index, clip, local));
-            } else {
-                self.under.remove(&index);
+            // Face and head tracks can pose an actor independently of its body animation.
+            // Sample the idle beneath them, including while a head turn eases back.
+            let turning_head = self.head_targets[index].is_some()
+                || self.head_motion.borrow().1.get(index).is_some_and(|(turn, _)| *turn != Quat::IDENTITY);
+            if !running.is_empty() || turning_head || self.posed_faces[index].is_some() {
+                self.anims.push((
+                    index,
+                    running
+                        .into_iter()
+                        .map(|(track_start, c, t, w, a, start, stop, gad)| (c, t, w, a, start, track_start, stop, gad))
+                        .collect(),
+                ));
             }
         }
-        // A link (27) places its actor at the target's node, and a head track (28) aims at the target's head.
-        // Both read the targets after this frame's moves, so they follow the shot's own places.
+        // Resolve the current link tracks. Model cues consume the actual node matrices after posing.
         self.links.clear();
         for (index, actor) in cut.actors.iter().enumerate() {
             let Some(track) = on_track(&actor.tracks, t, RAW_LINK_TO_ACTOR) else {
@@ -895,56 +1289,47 @@ impl CutscenePlay {
                 target_id,
                 node_id,
                 target_is_crust,
-                ..
+                use_offset,
             } = &track.action
             else {
                 continue;
             };
-            let place = self
-                .actor_object(&cut, *target_id as u64)
-                .and_then(|target| world.object(target).map(|o| o.position));
-            // The node's bone, as the last pose of the target placed it, when the target is animated; else its origin
-            let node = cut.actors.iter().position(|a| a.id == *target_id as _);
-            let bone = link_bone(*node_id, *target_is_crust);
-            if let (Some(node), Some(bone)) = (node, bone) {
-                self.links.push((index, node, bone));
-            }
-            let place = self
-                .link_points
-                .borrow()
-                .get(&index)
-                .map(|p| p.to_array())
-                .or(place);
-            if let (Some(id), Some(place)) =
-                (self.objects[index].filter(|_| self.moves_actors), place)
+            let Some(target) = cut.actors.iter().position(|a| a.id == *target_id) else {
+                continue;
+            };
+            let node = if *node_id < 0 {
+                LinkNode::Root
+            } else if *target_is_crust {
+                LinkNode::Crust(*node_id as u32)
+            } else if let Some(name) = self.weapon_parts.as_deref()
+                .and_then(|parts| crate::creature_model::attach_node_of(parts, *node_id as i32))
             {
-                if let Some(o) = world.object_mut(id) {
-                    o.position = place;
+                LinkNode::Named(name)
+            } else {
+                LinkNode::Root
+            };
+            let offset = if *use_offset {
+                link_offset(actor, t)
+            } else {
+                Mat4::IDENTITY
+            };
+            self.links.push(ActorLink { actor: index, target, offset, node });
+            if self.moves_actors {
+                let point = self.link_points.borrow().get(&index).copied().or_else(|| {
+                    let target = world.object(self.objects[target]?)?;
+                    Some(Mat4::from_rotation_translation(
+                        Quat::from_array(target.orientation), Vec3::from(target.position),
+                    ) * offset)
+                });
+                if let (Some(point), Some(id)) = (point, self.objects[index]) {
+                    if let Some(o) = world.object_mut(id) {
+                        let (_, orientation, position) = point.to_scale_rotation_translation();
+                        o.position = position.to_array();
+                        o.orientation = orientation.to_array();
+                    }
                 }
             }
         }
-        {
-            let links = &self.links;
-            self.link_points
-                .borrow_mut()
-                .retain(|actor, _| links.iter().any(|l| l.0 == *actor));
-        }
-        self.aims = cut
-            .actors
-            .iter()
-            .enumerate()
-            .map(|(index, actor)| {
-                let track = on_track(&actor.tracks, t, RAW_HEADTRACK)?;
-                let Action::Headtrack { target_id, .. } = &track.action else {
-                    return None;
-                };
-                let target = self.actor_object(&cut, *target_id)?;
-                let me = world.object(self.objects[index]?)?;
-                let head = Vec3::from(world.object(target)?.position) + Vec3::Z * HEAD_HEIGHT;
-                // The palettes are in the looker's model space: the target goes there from the world
-                Some(Quat::from_array(me.orientation).inverse() * (head - Vec3::from(me.position)))
-            })
-            .collect();
         self.places = self
             .objects
             .iter()
@@ -953,16 +1338,16 @@ impl CutscenePlay {
                 Some((Vec3::from(o.position), Quat::from_array(o.orientation)))
             })
             .collect();
-        self.posed_faces = self.faces_at(world, &cut, t);
         self.fog = self.fog_at(t);
         let anchor = if self.moves_actors {
             None
         } else {
             self.stage_anchor(world)
         };
-        self.shot = self.camera_shot(t, anchor.as_ref());
+        let camera = cut.active_camera(t);
+        self.shot = camera.map(|actor| self.camera_shot(actor, t, anchor.as_ref()));
         self.fade = self.fade_at(t);
-        self.dof = self.dof_at(t);
+        self.dof = camera.and_then(|actor| cut.depth_of_field(actor, t));
         self.bloom = self.bloom_at(t);
         self.colour = self.colour_at(t);
         let blur = self.motion_blur_at(t);
@@ -1138,10 +1523,22 @@ impl CutscenePlay {
         }
     }
 
+    /// Whether a movie currently covers the world cutscene.
+    pub fn movie_playing(&self) -> bool {
+        self.movie.as_ref().is_some_and(Playlist::is_active)
+    }
+
+    /// Stop sounds this cutscene has already started when its movie and scene are skipped.
+    /// Movie soundtracks can also be authored as independent sound tracks at time zero.
+    pub fn stop_started_sounds(&self, world: &mut World) {
+        world.request_sound(SoundRequest::StopCutscene { owner: self.sound_owner });
+    }
+
     /// End the movie the cutscene plays, as Escape does. True when a movie was playing.
     pub fn end_movie(&mut self) -> bool {
         let playing = self.movie.as_ref().is_some_and(Playlist::is_active);
         self.movie = None;
+        self.movie_end = None;
         playing
     }
 
@@ -1189,44 +1586,20 @@ impl CutscenePlay {
         })
     }
 
-    /// The camera at time `t`, from the actor the last active camera track names.
-    fn camera_shot(&self, t: f32, anchor: Option<&StageAnchor>) -> Option<Shot> {
-        let cut = &self.cut;
-        let mut active: Option<(f32, i64)> = None;
-        for actor in &cut.actors {
-            for track in &actor.tracks {
-                if let Action::ActiveCamera { actor_id } = track.action {
-                    if track.start <= t && active.is_none_or(|(s, _)| track.start >= s) {
-                        active = Some((track.start, actor_id));
-                    }
-                }
-            }
-        }
-        let (_, actor_id) = active?;
-        let actor = cut.actors.iter().find(|a| a.id == actor_id)?;
-
+    /// The world-space shot of the active camera at time `t`.
+    fn camera_shot(&self, actor: &Actor, t: f32, anchor: Option<&StageAnchor>) -> Shot {
         let jump = last_started(&actor.tracks, t, |a| {
             matches!(a, Action::JumpToCamera { .. })
         });
         let stage_camera = match jump.map(|track| &track.action) {
             Some(Action::JumpToCamera { camera, .. }) => {
-                self.stage.as_ref().and_then(|s| s.camera(camera))
+                self.stage.as_ref().and_then(|s| stage_camera(s, camera))
             }
             _ => None,
         };
 
-        let (eye, yaw, pitch) = match stage_camera {
-            Some(c) => {
-                let (yaw, pitch) = heading_pitch(c.orientation);
-                match anchor {
-                    Some(a) => (
-                        a.point(Vec3::from(c.position)),
-                        yaw + a.yaw.to_degrees(),
-                        pitch,
-                    ),
-                    None => (Vec3::from(c.position), yaw, pitch),
-                }
-            }
+        let (mut eye, mut orientation) = match stage_camera {
+            Some(c) => (Vec3::from(c.position), Quat::from_array(c.orientation)),
             None => {
                 let mut eye =
                     match last_started(&actor.tracks, t, |a| matches!(a, Action::MoveSpline)) {
@@ -1237,21 +1610,41 @@ impl CutscenePlay {
                     };
                 let mut orientation =
                     match last_started(&actor.tracks, t, |a| matches!(a, Action::Rotate)) {
-                        Some(track) if !track.curves.is_empty() => {
-                            euler_at(actor, &track.curves, t).to_array()
-                        }
-                        _ => actor.origin_ori,
+                        Some(track) if !track.curves.is_empty() => euler_at(actor, &track.curves, t),
+                        _ => Quat::from_array(actor.origin_ori),
                     };
                 if let Some(stage) = &self.fixed_stage {
                     eye = Vec3::from(stage.point(eye.to_array()));
-                    orientation = stage.direction(orientation);
+                    orientation = stage.rotation * orientation;
                 }
-                let (yaw, pitch) = heading_pitch(orientation);
-                (eye, yaw, pitch)
+                (eye, orientation)
             }
         };
-        // The camera's own shakes move its eye (see `shake_offset`)
-        let eye = eye + Vec3::from(shake_offset(actor, t));
+        if let Some(anchor) = anchor.filter(|_| self.fixed_stage.is_none()) {
+            // A dynamic stage carries camera splines and named cameras into the speakers' frame.
+            eye = anchor.point(eye);
+            orientation = Quat::from_rotation_z(anchor.yaw) * orientation;
+        }
+        for track in &actor.tracks {
+            let Action::Shake(shake) = &track.action else { continue };
+            let Some(sample) = shake_sample(track, shake, t) else { continue };
+            match shake.shake_type {
+                1 => orientation *= euler_rotation(sample),
+                2 => {
+                    let rotation = self.fixed_stage.as_ref().map_or(Quat::IDENTITY, |stage| stage.rotation);
+                    let rotation = anchor.map_or(rotation, |a| Quat::from_rotation_z(a.yaw));
+                    eye += rotation * sample;
+                }
+                _ => {}
+            }
+        }
+        let orientation = orientation.normalize();
+        let (yaw, pitch) = heading_pitch(orientation.to_array());
+        let forward = orientation * Vec3::Y;
+        let up = orientation * Vec3::Z;
+        let (sin_yaw, cos_yaw) = yaw.to_radians().sin_cos();
+        let upright = Vec3::new(sin_yaw, -cos_yaw, 0.0).cross(forward);
+        let roll = forward.dot(upright.cross(up)).atan2(upright.dot(up));
 
         let fov = match last_started(&actor.tracks, t, |a| matches!(a, Action::Fov)) {
             Some(track) if !track.curves.is_empty() => track.curves[0].value_at(t),
@@ -1260,12 +1653,13 @@ impl CutscenePlay {
                 |c| if c.fov > 0.0 { c.fov } else { DEFAULT_FOV },
             ),
         };
-        Some(Shot {
+        Shot {
             eye,
             yaw,
             pitch,
+            roll,
             fov,
-        })
+        }
     }
 
     /// The light tracks of the actors at `t` (types 33 to 35, see [`ActorLight`]), with the place of
@@ -1367,21 +1761,6 @@ impl CutscenePlay {
         }
     }
 
-    /// The depth of field at `t`: the last `da_dof` track that has started and not stopped, with its
-    /// parameters read from its curves (or its values when a parameter has no curve). Defaults are used
-    /// for a parameter the track does not name.
-    fn dof_at(&self, t: f32) -> Option<[f32; 5]> {
-        let (track, params) = self.effect_track_at(DOF_EFFECT, t)?;
-        let value = |name: &str, default: f32| Self::effect_value(track, params, name, default, t);
-        Some([
-            value("FocusDistance", 1.0),
-            value("FocalRadius", 0.0),
-            value("NearFade", 1.0),
-            value("FarFade", 1.0),
-            value("MaxBlur", 1.0),
-        ])
-    }
-
     /// The bloom at `t`: the last `da_bloom` track on, its parameters over the effect file's defaults (the names
     /// are the area list's, `viewer::assets::read_bloom`).
     fn bloom_at(&self, t: f32) -> Option<viewer::bloom::BloomParams> {
@@ -1433,6 +1812,10 @@ impl CutscenePlay {
         self.bloom
     }
 
+    pub fn has_camera(&self) -> bool {
+        self.shot.is_some()
+    }
+
     /// The depth of field this frame, for the renderer (`viewer::dof`), in a frame of `size`. None when
     /// the cutscene has no depth of field or no camera.
     pub fn dof(&self, size: (u32, u32)) -> Option<viewer::dof::DofParams> {
@@ -1448,41 +1831,47 @@ impl CutscenePlay {
         })
     }
 
-    /// The face of each actor at `t`: the FaceFX actor and the bone deltas of the face track on it (see
-    /// [`face_time`]). The track's line is the talk string it names, its `.fxe` (`World::line_face_set`).
-    /// None for an actor with no face track on, a line with no `.fxe`, or a face past its end.
+    /// Both type-23 and type-44 tracks start the same retail facial player (`0x7cf992`, `0x7cea38`).
+    /// Its start (`0x84eef0`) stops the previous animation before playing the new one.
+    fn start_expression(&mut self, world: &mut World, object: ObjectId, str_ref: u32, start: f32) {
+        let Some(set) = world.line_face_set(str_ref) else {
+            return;
+        };
+        let Some(actor) = self.faces.actor_for(world, &set.group) else {
+            return;
+        };
+        let Some(anim) = set.anims.into_iter().next() else {
+            return;
+        };
+        if let Some(speech) = world.speaking_line(object).cloned() {
+            world.stop_line_face(&speech);
+        }
+        self.expressions.insert(object, FaceExpression { start, actor, anim });
+    }
+
+    /// The face of each actor at `t`, using the active expression or the statement's speech clock.
     fn faces_at(
         &mut self,
-        world: &World,
-        cut: &Cutscene,
+        world: &mut World,
         t: f32,
     ) -> Vec<Option<(Arc<dragonage::facefx::Actor>, Vec<BoneDelta>)>> {
-        let mut out = Vec::with_capacity(cut.actors.len());
-        for actor in &cut.actors {
-            let track = actor
-                .tracks
-                .iter()
-                .rev()
-                .find(|tr| tr.raw_type == RAW_ANIMATE_FACE && tr.start <= t);
-            let Some(Action::AnimateFace { text, .. }) = track.map(|tr| &tr.action) else {
-                out.push(None);
-                continue;
-            };
-            let set = self
-                .face_sets
-                .entry(text.strref)
-                .or_insert_with(|| world.line_face_set(text.strref).map(Arc::new))
-                .clone();
-            let posed = set.and_then(|set| {
-                let anim = set.anims.first()?;
-                let local = face_time(track?.start, t, anim.duration())?;
-                let face = self.faces.actor_for(world, &set.group)?;
-                let deltas = face.pose_at(anim, local);
-                Some((face, deltas))
-            });
-            out.push(posed);
-        }
-        out
+        let now = world.now();
+        let lines = world.speaking_lines().to_vec();
+        self.objects.iter().map(|object| {
+            let object = (*object)?;
+            self.expressions.get(&object)
+                .and_then(|expression| {
+                    let anim = &expression.anim;
+                    let local = face_time(expression.start, t, anim.duration())?;
+                    Some((expression.actor.clone(), expression.actor.pose_at(anim, local)))
+                })
+                .or_else(|| {
+                    let line = lines.iter().find(|line| line.object == object)?;
+                    let face = self.faces.actor_for(world, &line.anims.group)?;
+                    let deltas = face.pose_at(line.anim()?, line.time_at(now));
+                    Some((face, deltas))
+                })
+        }).collect()
     }
 
     /// The fog at `t`: the last set-fog track that has started, which holds until the cutscene ends.
@@ -1575,6 +1964,109 @@ impl CutscenePlay {
     }
 }
 
+/// Cutscene and dialogue animation trees use the same state list. The `pose_N` state
+/// identifies the animation for an actor's authored starting pose.
+fn cutscene_pose_names(rm: &ResMan, tree: &str) -> HashMap<String, String> {
+    let tree = if tree.contains('.') { tree.to_ascii_lowercase() } else { format!("{tree}.cub") };
+    crate::creature_model::anb_states(rm, &tree).unwrap_or_default()
+}
+
+fn additive_cutscene_clip(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("mh_o.eyejitter")
+        || name.starts_with("mh_o.eyelids")
+        || name.starts_with("cs_player_face.")
+}
+
+/// Partial gestures whose keyed joints return to identity at both ends are offsets from the body
+/// pose. Treating these keys as absolute pulls the shoulders and eyes away from their body pose.
+/// Closed clips can repeat when a CUT track outlasts the ANI. Compare every animated
+/// channel, so a one-shot holds its authored final pose instead of jumping to its start.
+fn closes_as_loop(clip: &AnimData) -> bool {
+    !clip.tracks.is_empty() && clip.tracks.iter().all(|track| {
+        let position = track.positions.first().zip(track.positions.last()).is_none_or(|(a, b)| {
+            a.1.iter().zip(b.1).map(|(x, y)| (x - y) * (x - y)).sum::<f32>() < 1e-6
+        });
+        let rotation = track.rotations.first().zip(track.rotations.last()).is_none_or(|(a, b)| {
+            let dot = a.1.iter().zip(b.1).map(|(x, y)| x * y).sum::<f32>().abs();
+            // Compressed walk clips can have a small end-pose difference (the shipped
+            // mov.walkf left toe is about 1.15 degrees between the first and last key).
+            dot >= 1.0_f32.to_radians().cos()
+        });
+        let scale = track.scales.first().zip(track.scales.last()).is_none_or(|(a, b)| {
+            a.1.iter().zip(b.1).map(|(x, y)| (x - y) * (x - y)).sum::<f32>() < 1e-6
+        });
+        position && rotation && scale
+    })
+}
+
+fn neutral_gesture(clip: &AnimData) -> bool {
+    if clip.tracks.is_empty() || clip.tracks.len() > 64 {
+        return false;
+    }
+    let mut rotations = 0;
+    for track in &clip.tracks {
+        if let (Some((_, first)), Some((_, last))) =
+            (track.rotations.first(), track.rotations.last())
+        {
+            rotations += 1;
+            if [first, last].iter().any(|q| q[3].abs() < 0.9999) {
+                return false;
+            }
+        }
+        if track
+            .positions
+            .first()
+            .into_iter()
+            .chain(track.positions.last())
+            .any(|(_, p)| p.iter().any(|v| v.abs() > 0.0001))
+        {
+            return false;
+        }
+        if !track.scales.is_empty() {
+            return false;
+        }
+    }
+    rotations > 0
+}
+
+/// Layer a cutscene's partial clips over the actor's regular idle. Facial jitter and lid
+/// clips are offsets, so they follow the absolute body and gesture layers.
+fn cutscene_layers<'a>(
+    idle: &'a AnimData,
+    time: f32,
+    clips: &'a [(Arc<AnimData>, f32, f32, bool, f32, f32, f32, bool)],
+) -> (Vec<(&'a AnimData, f32, f32)>, usize, usize) {
+    let idle_time = if idle.duration > 0.0 {
+        time.rem_euclid(idle.duration)
+    } else {
+        0.0
+    };
+    let mut layers = vec![(idle, idle_time, 1.0)];
+    // The authored base pose is queued first. Its channels are used when a
+    // running clip leaves weight available, like those of the ordinary idle.
+    layers.extend(
+        clips.iter().take_while(|c| c.5 == f32::NEG_INFINITY)
+            .map(|c| (c.0.as_ref(), c.1, c.2)),
+    );
+    let body_from = layers.len();
+    layers.extend(
+        clips
+            .iter()
+            .skip(body_from - 1)
+            .filter(|c| !c.3)
+            .map(|c| (c.0.as_ref(), c.1, c.2)),
+    );
+    let additive_from = layers.len();
+    layers.extend(
+        clips
+            .iter()
+            .filter(|c| c.3)
+            .map(|c| (c.0.as_ref(), c.1, c.2)),
+    );
+    (layers, body_from, additive_from)
+}
+
 /// The text of the spoken line on at `t` (a type 23 track from its start to its stop, the last one
 /// that started): its own text, or the talk table's string when it has none. None when no line is on.
 /// Where a line cut's stage stands in the world: a turn about Z and a move that carry the stage place `actor1` onto
@@ -1597,7 +2089,19 @@ impl StageAnchor {
     }
 }
 
-/// Bind named actors first, then assign a placed dialogue's numbered henchman roles from the
+/// Full, area-bound films without a PLAYER actor only use MASTER for scene
+/// actions such as cuts and narration. Keep the exploration hero out of those shots.
+fn uncast_area_hero(cut: &Cutscene) -> bool {
+    cut.stage.is_empty()
+        && cut.area_required
+        && cut.active_camera(0.0).is_some()
+        && cut.actors.iter().any(|actor| {
+            actor.name.eq_ignore_ascii_case("MASTER") && actor.model.eq_ignore_ascii_case("tools_null")
+        })
+        && !cut.actors.iter().any(|actor| actor_key(actor).eq_ignore_ascii_case("PLAYER"))
+}
+
+/// Bind named actors first, then assign numbered henchman roles from the
 /// remaining active companions. Fixed stages use PLAYER for the hero and MASTER for scene tracks.
 fn bind_actors(
     world: &World,
@@ -1631,22 +2135,17 @@ fn bind_scene_actors(
 ) -> Vec<Option<ObjectId>> {
     const HENCHMAN_ROLES: [&str; 3] = ["HENCHMAN 1", "HENCHMAN 2", "HENCHMAN 3"];
     let hero = world.hero();
-    let followers: Vec<_> = if fixed {
-        world
-            .party()
-            .into_iter()
-            .filter(|id| Some(*id) != hero)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let followers: Vec<_> = world
+        .party()
+        .into_iter()
+        .filter(|id| Some(*id) != hero)
+        .collect();
     let mut bound: Vec<Option<ObjectId>> = Vec::with_capacity(actors.len());
     for actor in actors {
         let key = actor_key(actor);
-        if fixed
-            && HENCHMAN_ROLES
-                .iter()
-                .any(|name| key.eq_ignore_ascii_case(name))
+        if HENCHMAN_ROLES
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
         {
             bound.push(None);
             continue;
@@ -1661,7 +2160,7 @@ fn bind_scene_actors(
             line_owner
         } else if let Some((_, name)) = key
             .split_once(':')
-            .filter(|(prefix, _)| fixed && prefix.eq_ignore_ascii_case("HENCH"))
+            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("HENCH"))
         {
             followers.iter().copied().filter(free).find(|id| {
                 world.object(*id).is_some_and(|o| {
@@ -1687,16 +2186,14 @@ fn bind_scene_actors(
         });
         bound.push(found);
     }
-    if fixed {
-        let mut remaining = followers;
-        remaining.retain(|id| !bound.contains(&Some(*id)));
-        for (id, name) in remaining.into_iter().zip(HENCHMAN_ROLES) {
-            if let Some(index) = actors
-                .iter()
-                .position(|actor| actor_key(actor).eq_ignore_ascii_case(name))
-            {
-                bound[index] = Some(id);
-            }
+    let mut remaining = followers;
+    remaining.retain(|id| !bound.contains(&Some(*id)));
+    for (id, name) in remaining.into_iter().zip(HENCHMAN_ROLES) {
+        if let Some(index) = actors
+            .iter()
+            .position(|actor| actor_key(actor).eq_ignore_ascii_case(name))
+        {
+            bound[index] = Some(id);
         }
     }
     bound
@@ -1747,10 +2244,28 @@ pub(crate) fn place_dialogue_actors(
 /// Resolve a placed stage's camera, including a place whose tag names its camera.
 pub(crate) fn dialogue_stage_camera(rm: &ResMan, instance: &StageInstance, name: &str) -> Option<dragonage::cutscene::StageCamera> {
     let (stage, _) = FixedStage::load(rm, instance)?;
+    stage_camera(&stage, name).cloned()
+}
+
+/// A camera action can name either a stage camera or a place whose tag names that camera.
+fn stage_camera<'a>(stage: &'a Stage, name: &str) -> Option<&'a dragonage::cutscene::StageCamera> {
     stage.camera(name).or_else(|| {
         let place = stage.places.iter().find(|p| p.name.eq_ignore_ascii_case(name))?;
         stage.camera(&place.tag)
-    }).cloned()
+    })
+}
+
+/// Resolve the objects and authored animation states of the actors on an embedded dialogue stage.
+pub(crate) fn dialogue_base_poses(
+    world: &World,
+    actors: &[Actor],
+    tracked: &[(ObjectId, Vec<usize>)],
+    owner: ObjectId,
+) -> Vec<(ObjectId, String, f32)> {
+    let bound = bind_scene_actors(world, actors, tracked, true, Some(owner));
+    actors.iter().zip(bound).filter_map(|(actor, id)| {
+        Some((id?, format!("pose_{}", actor.base_pose?), actor.pose_speed))
+    }).collect()
 }
 
 /// Bind the explicitly authored headtrack actors and their target actors for a dialogue line.
@@ -1843,10 +2358,123 @@ fn last_started(tracks: &[Track], t: f32, kind: impl Fn(&Action) -> bool) -> Opt
         .last()
 }
 
+fn latest_curve_key(track: &Track, t: f32) -> Option<f32> {
+    let keys = || track
+        .curves
+        .iter()
+        .take(3)
+        .flat_map(|c| &c.keys);
+    keys()
+        .filter(|key| key.time <= t)
+        .map(|key| key.time)
+        .max_by(f32::total_cmp)
+        .or_else(|| keys().map(|key| key.time).min_by(f32::total_cmp))
+}
+
+/// A later stage jump replaces a held move, including a jump on the last movement key.
+fn active_actor_move(actor: &Actor, t: f32) -> Option<&Track> {
+    let track = last_started(&actor.tracks, t, |a| matches!(a, Action::MoveSpline))?;
+    let key_time = latest_curve_key(track, t).unwrap_or(track.start);
+    let jump = last_started(&actor.tracks, t, |a| {
+        matches!(a, Action::JumpToPlace { .. })
+    });
+    (!jump.is_some_and(|j| j.start >= track.start && key_time <= j.start)).then_some(track)
+}
+
+/// Sample authored animation displacement in CUT time, independently of the skeletal clip.
+fn actor_gad(actor: &Actor, t: f32) -> Option<(Vec3, Quat)> {
+    let (mut finished, active): (Vec<_>, Vec<_>) = actor
+        .tracks
+        .iter()
+        .filter_map(|track| {
+            let Action::Animation(anim) = &track.action else {
+                return None;
+            };
+            let ended = track.stop < UNBOUNDED && t >= track.stop;
+            (anim.play_gad
+                && track.start <= t
+                && (!ended || anim.extend_gad)
+                && (!anim.gad_positions.is_empty() || !anim.gad_rotations.is_empty()))
+            .then_some((track, anim))
+        })
+        .partition(|(track, _)| track.stop < UNBOUNDED && t >= track.stop);
+    if finished.is_empty() && active.is_empty() {
+        return None;
+    }
+    // Sample the finished extensions first to reconstruct the basis the live actions read.
+    // Only unblended extensions with ApplyFutureGADs turn that basis (0x7d3a90, 0x7d3c80).
+    finished.sort_by(|a, b| a.0.stop.total_cmp(&b.0.stop));
+    let mut basis = Quat::IDENTITY;
+    let mut offset = Vec3::ZERO;
+    let mut direct = [Quat::IDENTITY; 2];
+    let mut blended = [Vec::new(), Vec::new()];
+    for (ended, (track, anim)) in finished
+        .into_iter()
+        .map(|pair| (true, pair))
+        .chain(active.into_iter().map(|pair| (false, pair)))
+    {
+        let local = if ended { f32::INFINITY } else { t - track.start };
+        let Some((point, turn)) = anim.gad_at(local) else {
+            continue;
+        };
+        let point = basis * Vec3::from(point);
+        let turn = Quat::from_array(turn);
+        let group = usize::from(ended);
+        if anim.blend_gad {
+            let sample_time = if ended { track.stop } else { t };
+            let weight = track.animation_at(sample_time).unwrap().weight;
+            blended[group].push((point, turn, weight));
+        } else {
+            // The direct path adds the sample at full strength (0x7d92e0).
+            offset += point;
+            direct[group] = turn * direct[group];
+            if ended && anim.apply_future_gads {
+                basis = turn * basis;
+            }
+        }
+    }
+    // Retail applies extensions after live actions (0x7d8610), then normalizes
+    // the queued blended weights to their own sum (0x7d8240).
+    let [live_rotation, extended_rotation] = direct;
+    let mut rotation = extended_rotation * live_rotation;
+    let total: f32 = blended.iter().flatten().map(|(_, _, weight)| weight).sum();
+    if total > 1e-6 {
+        for (point, turn, weight) in blended.into_iter().flatten() {
+            let share = weight / total;
+            offset += point * share;
+            rotation = Quat::IDENTITY.slerp(turn, share) * rotation;
+        }
+    }
+    Some((offset, rotation.normalize()))
+}
+
+fn actor_has_moving_spline(actor: &Actor, start: f32, stop: f32) -> bool {
+    actor
+        .tracks
+        .iter()
+        .filter(|track| {
+            matches!(track.action, Action::MoveSpline) && track.start < stop && track.stop > start
+        })
+        .any(|track| {
+            track.curves.iter().take(3).any(|curve| {
+                curve.keys.windows(2).enumerate().any(|(i, keys)| {
+                    if keys[0].time >= stop || keys[1].time <= start {
+                        return false;
+                    }
+                    (keys[1].value - keys[0].value).abs() > 1e-4
+                        || curve.transitions.get(i).is_some_and(|transition| {
+                            transition.kind == dragonage::cutscene::TRANSITION_BEZIER
+                                && ((transition.control1.value - keys[0].value).abs() > 1e-4
+                                    || (transition.control2.value - keys[0].value).abs() > 1e-4)
+                        })
+                })
+            })
+        })
+}
+
 /// The track types of the ones that are applied here but have no [`Action`] variant of their own.
 const RAW_LINK_TO_ACTOR: u8 = 27;
 const RAW_HEADTRACK: u8 = 28;
-const RAW_ANIMATE_FACE: u8 = 44;
 const RAW_SNAP_TO_WALKMESH: u8 = 38;
 const RAW_ORIENTATION_FOLLOWS_CURVE: u8 = 39;
 const RAW_AUTO_ADJUST_HEIGHT: u8 = 43;
@@ -1926,32 +2554,30 @@ fn heading_pitch(orientation: [f32; 4]) -> (f32, f32) {
     let forward = q * Vec3::Y;
     (
         forward.y.atan2(forward.x).to_degrees(),
-        forward.z.asin().to_degrees(),
+        forward.z.clamp(-1.0, 1.0).asin().to_degrees(),
     )
 }
 
-/// The camera shake of the actor's shake tracks (type 20) at `t`, in metres, added to the eye.
-/// Verified (0x7d0ed0): a track applies while its local time is within its length; its three
-/// curves are amplitudes; and the shake moves the actor's own object, the camera record's offset when
-/// the actor is the active camera (shake type 1) or its node (type 2). The per-axis noise is not
-/// decoded (the constructor builds its tables), so the shape here is a guess: a smooth value noise
-/// seeded by the track's seed, at the track's frequency in hertz.
-fn shake_offset(actor: &Actor, t: f32) -> [f32; 3] {
-    let mut offset = [0.0f32; 3];
-    for track in &actor.tracks {
-        let Action::Shake(shake) = &track.action else {
-            continue;
-        };
-        let local = t - track.start;
-        if local < 0.0 || local > track.stop - track.start {
-            continue;
-        }
-        for (axis, value) in offset.iter_mut().enumerate() {
-            let amplitude = track.curves.get(axis).map_or(0.0, |c| c.value_at(t));
-            *value += amplitude * value_noise(shake.seed, shake.frequency, axis as u64, t);
-        }
+/// Retail 0x7da990 builds amplitude-weighted samples every .01 seconds. The apply
+/// path selects the sample at the current track-local time. The waveform remains approximate.
+fn shake_sample(track: &Track, shake: &dragonage::cutscene::Shake, t: f32) -> Option<Vec3> {
+    let local = t - track.start;
+    let duration = track.stop - track.start;
+    if !(0.0..=duration).contains(&local) {
+        return None;
     }
-    offset
+    let sample_time = (local * 100.0).floor() * 0.01;
+    let envelope = |left: f32, length: f32| {
+        if length > 0.0 { (left / length).clamp(0.0, 1.0) } else { 1.0 }
+    };
+    let gain = envelope(sample_time, shake.ramp_in)
+        * envelope(duration - sample_time, shake.ramp_out);
+    let sample = std::array::from_fn(|axis| {
+        let amplitude = track.curves.get(axis).map_or(0.0, |c| c.value_at(track.start + sample_time));
+        let noise_axis = if shake.correlated { 0 } else { axis as u64 };
+        amplitude * gain * value_noise(shake.seed, shake.frequency, noise_axis, sample_time)
+    });
+    Some(Vec3::from_array(sample))
 }
 
 /// A smooth noise in [-1, 1] over time: the values at the whole periods around `t` are hashed from
@@ -1982,40 +2608,88 @@ fn euler_at(actor: &Actor, curves: &[Curve], t: f32) -> Quat {
             .get(c)
             .map_or(0.0, |curve| curve.value_at(t).to_radians())
     };
-    Quat::from_array(actor.origin_ori)
-        * Quat::from_rotation_z(angle(0))
-        * Quat::from_rotation_x(angle(1))
-        * Quat::from_rotation_y(angle(2))
+    Quat::from_array(actor.origin_ori) * euler_rotation_radians(Vec3::new(angle(0), angle(1), angle(2)))
 }
 
-/// Turn the head of a posed model toward `target` (metres, in the world), for a head track (28). The head is the
-/// first bone node named like `head`; the palettes of its subtree are turned about its joint, by the angle from its
-/// forward (+Y, as every object faces) to the target, up to [`MAX_HEAD_TURN`]. The body's bones are not touched.
-/// Guess: the engine's head tracking solves its own angles and speed (not decoded); the head is found by name.
-fn aim_head(skeleton: &Skeleton, palettes: &mut [Bone], target: Vec3) {
-    let Some(head) = skeleton
-        .nodes
-        .iter()
-        .position(|n| n.bone.is_some() && n.name.to_ascii_lowercase().contains("head"))
-    else {
-        return;
-    };
-    let Some(bone) = skeleton.nodes[head].bone else {
-        return;
-    };
-    let world = glam::Mat4::from_cols_array(&palettes[bone])
-        * glam::Mat4::from_cols_array(&skeleton.inverse_bind[bone]).inverse();
-    let joint = world.transform_point3(Vec3::ZERO);
-    let forward = world.transform_vector3(Vec3::Y).normalize_or_zero();
-    let toward = (target - joint).normalize_or_zero();
-    if forward == Vec3::ZERO || toward == Vec3::ZERO {
-        return;
+fn euler_rotation(degrees: Vec3) -> Quat {
+    euler_rotation_radians(degrees * (std::f32::consts::PI / 180.0))
+}
+
+fn euler_rotation_radians(radians: Vec3) -> Quat {
+    Quat::from_rotation_z(radians.x)
+        * Quat::from_rotation_x(radians.y)
+        * Quat::from_rotation_y(radians.z)
+}
+
+/// An animation that begins or ends far from upright supplies its own root pose.
+/// This preserves a lying or fallen starting pose when the animation first takes
+/// over, even when the separate camera stage already places the actor.
+fn posed_root_state(
+    skeleton: &Skeleton,
+    idle: &AnimData,
+    clip: &AnimData,
+    time: f32,
+    weight: f32,
+) -> Option<RootPose> {
+    let tipped = [0.0, clip.duration].into_iter().any(|frame| {
+        death_root_pose(skeleton, idle, clip, frame, weight).is_some_and(|root| {
+            let bind = Quat::from_array(skeleton.nodes[root.node].bind.rotation);
+            let tilt = Quat::from_array(root.local.rotation) * bind.inverse();
+            (tilt * Vec3::Z).z < std::f32::consts::FRAC_1_SQRT_2
+        })
+    });
+    if tipped {
+        death_root_pose(skeleton, idle, clip, time, weight)
+    } else {
+        None
     }
-    let angle = forward.angle_between(toward);
-    let turn = Quat::IDENTITY.slerp(
-        Quat::from_rotation_arc(forward, toward),
-        (MAX_HEAD_TURN / angle).min(1.0),
-    );
+}
+
+/// Recover the posed joint and the rotation from the model's neutral facing.
+fn head_frame(skeleton: &Skeleton, palette: &[Bone]) -> Option<(usize, glam::Mat4, Quat)> {
+    let head = skeleton.nodes.iter().position(|node| {
+        node.bone.is_some() && node.name.to_ascii_lowercase().contains("head")
+    })?;
+    let bone = skeleton.nodes[head].bone?;
+    let skin = glam::Mat4::from_cols_array(palette.get(bone)?);
+    let world = skin * glam::Mat4::from_cols_array(skeleton.inverse_bind.get(bone)?).inverse();
+    let (_, basis, _) = skin.to_scale_rotation_translation();
+    (basis.is_finite() && world.is_finite()).then_some((head, world, basis.normalize()))
+}
+
+fn eye_centre(skeleton: &Skeleton, palette: &[Bone]) -> Option<Vec3> {
+    let left = bone_point(skeleton, palette, "Eye_Left")?;
+    let right = bone_point(skeleton, palette, "Eye_Right")?;
+    Some((left + right) * 0.5)
+}
+
+fn head_turn(direction: Vec3) -> Quat {
+    let Some(toward) = direction.try_normalize() else { return Quat::IDENTITY };
+    let turn = Quat::from_rotation_arc(Vec3::Y, toward);
+    smooth_head_turn(Quat::IDENTITY, turn, MAX_HEAD_TURN)
+}
+
+/// Ease a correction in head-local space so changes to the underlying pose carry the gaze.
+fn smooth_head_turn(previous: Quat, desired: Quat, limit: f32) -> Quat {
+    let angle = previous.angle_between(desired);
+    if angle <= limit || angle < 1e-5 {
+        desired
+    } else {
+        previous.slerp(desired, limit / angle)
+    }
+}
+
+#[cfg(test)]
+fn aim_head(skeleton: &Skeleton, palette: &mut [Bone], target: Vec3) {
+    let Some((_, head, basis)) = head_frame(skeleton, palette) else { return };
+    let offset = target - head.w_axis.truncate();
+    let turn = basis * head_turn(basis.inverse() * offset) * basis.inverse();
+    turn_head(skeleton, palette, turn);
+}
+
+fn turn_head(skeleton: &Skeleton, palettes: &mut [Bone], turn: Quat) {
+    let Some((head, world, _)) = head_frame(skeleton, palettes) else { return };
+    let joint = world.w_axis.truncate();
     let about = glam::Mat4::from_translation(joint)
         * glam::Mat4::from_quat(turn)
         * glam::Mat4::from_translation(-joint);
@@ -2029,16 +2703,34 @@ fn aim_head(skeleton: &Skeleton, palettes: &mut [Bone], target: Vec3) {
     }
 }
 
-/// The bone a link track (27) hangs its actor from: the target's node `node` (a crust hook when the target is a crust,
-/// `crust_hook_bone`'s table; the hands, hooks 10 and 14, and every non-crust node, are GUESSED to be the same table).
-fn link_bone(node: i64, crust: bool) -> Option<&'static str> {
-    let _ = crust;
-    match node {
-        10 => Some("RightWrist"),
-        14 => Some("LeftWrist"),
-        n if n > 0 => crate::creature_model::crust_hook_bone(&format!("CrustHook{n}")),
-        _ => None,
-    }
+fn model_actor_transform(actor: &Actor, time: f32) -> ([f32; 3], [f32; 4]) {
+    let position = last_started(&actor.tracks, time, |a| matches!(a, Action::MoveSpline))
+        .filter(|tr| tr.curves.len() >= 3)
+        .map_or(actor.origin_pos, |tr| placed(actor, &tr.curves, time));
+    let orientation = last_started(&actor.tracks, time, |a| matches!(a, Action::Rotate))
+        .map_or(actor.origin_ori, |tr| euler_at(actor, &tr.curves, time).to_array());
+    (position, orientation)
+}
+
+fn link_offset(actor: &Actor, time: f32) -> Mat4 {
+    let (position, orientation) = model_actor_transform(actor, time);
+    let origin = Quat::from_array(actor.origin_ori);
+    let position = origin.inverse() * (Vec3::from(position) - Vec3::from(actor.origin_pos));
+    let orientation = origin.inverse() * Quat::from_array(orientation);
+    Mat4::from_rotation_translation(orientation, position)
+}
+
+fn link_node_frame(skeleton: &Skeleton, palette: &[Bone], node: &LinkNode) -> Option<Mat4> {
+    let target = match node {
+        LinkNode::Named(name) => skeleton.nodes.iter().find(|n| n.name.eq_ignore_ascii_case(name))?,
+        LinkNode::Crust(part) => skeleton.nodes.iter().find(|n| n.crust_part == Some(*part))?,
+        LinkNode::Root => return Some(Mat4::IDENTITY),
+    };
+    let point = crate::creature_model::attach_point(skeleton, &target.name)?;
+    let skin = target.bone.or(point.bone)
+        .and_then(|bone| palette.get(bone))
+        .map_or(Mat4::IDENTITY, Mat4::from_cols_array);
+    Some(skin * point.bind)
 }
 
 /// Where the node named `name` of `skeleton` is in the model's space, from the palettes (a bone's palette is its
@@ -2251,6 +2943,577 @@ impl Fader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn installed_cutscene_base_pose_uses_its_cub_state() {
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let cut_type = aurora::filetype::from_extension("cut").unwrap();
+        let cut = Cutscene::parse(&rm.get("36451", cut_type).unwrap()).unwrap();
+        let player = cut.actors.iter().find(|a| a.mapping_tag == "PLAYER").unwrap();
+        assert_eq!(player.base_pose, Some(59));
+        let poses = cutscene_pose_names(&rm, &cut.blendtree);
+        assert_eq!(poses.get("pose_59").map(|s| s.to_ascii_lowercase()), Some("mh.wi_ly_lp.ani".to_owned()));
+        assert!(viewer::assets::load_anim(&rm, &poses["pose_59"]).is_ok());
+        let intro = Cutscene::parse(&rm.get("bhmcs_intro", cut_type).unwrap()).unwrap();
+        let guard = intro.actors.iter().find(|a| a.name == "bhm200cr_templar").unwrap();
+        let segment = guard.tracks.iter().find(|track| {
+            matches!(&track.action, Action::Animation(anim) if anim.name == "cs_guard.idle__2")
+        }).unwrap();
+        let Action::Animation(anim) = &segment.action else { unreachable!() };
+        assert!(anim.start_offset > segment.stop - segment.start);
+        let from = actor_gad(guard, segment.start + 0.1).unwrap().0;
+        let later = actor_gad(guard, segment.start + 2.0).unwrap().0;
+        assert!(from.distance(later) > 0.2, "guard GAD should move: {from:?} {later:?}");
+    }
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn the_get_up_clip_starts_in_its_lying_root_pose() {
+        use render::anim_dragonage::{SkeletonNode, Transform, MAT4_IDENTITY};
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let rest = viewer::assets::load_anim(&rm, "mh.po_pose_a").unwrap();
+        let lying = viewer::assets::load_anim(&rm, "mh.wi_ly_lp").unwrap();
+        let get_up = viewer::assets::load_anim(&rm, "mh.wi_ly_ex").unwrap();
+        let skeleton = Skeleton {
+            animation_scale: [1.0; 3],
+            nodes: vec![SkeletonNode {
+                name: "root".into(),
+                parent: None,
+                bone: Some(0),
+                crust_part: None,
+                bind: Transform::default(),
+            }],
+            bone_nodes: vec![0],
+            inverse_bind: vec![MAT4_IDENTITY],
+        };
+        let before = death_root_pose(&skeleton, &rest, &lying, 0.0, 1.0).unwrap();
+        let start = posed_root_state(&skeleton, &rest, &get_up, 0.0, 1.0).unwrap();
+        let end = posed_root_state(&skeleton, &rest, &get_up, get_up.duration, 1.0).unwrap();
+        assert!(Vec3::from(start.local.translation)
+            .abs_diff_eq(Vec3::from(before.local.translation), 1e-4));
+        assert!(Quat::from_array(start.local.rotation)
+            .dot(Quat::from_array(before.local.rotation)).abs() > 0.999);
+        assert!((Quat::from_array(end.local.rotation) * Vec3::Z).z > 0.99);
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn dalish_cutscenes_run_both_movement_channels_and_cast_party_roles() {
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let rm = Arc::new(rm);
+        let cut_type = aurora::filetype::from_extension("cut").unwrap();
+        let intro = Cutscene::parse(&rm.get("bed100cs_intro", cut_type).unwrap()).unwrap();
+        let player = intro.actors.iter().find(|a| actor_key(a) == "PLAYER").unwrap();
+        let (point, _) = actor_gad(player, 41.0).unwrap();
+        assert!(point.x > 2.4 && point.y > 3.0, "first movement branch was lost: {point:?}");
+
+        let mirror = Cutscene::parse(&rm.get("bed110cs_mirror_broken", cut_type).unwrap()).unwrap();
+        let mut world = World::new(rm);
+        let hero = world.create_fake_pc();
+        world.enter_module(hero);
+        let followers = [world.create_fake_pc(), world.create_fake_pc()];
+        for &id in &followers {
+            world.join_party(id);
+        }
+        let roles = bind_scene_actors(&world, &mirror.actors, &[], false, None);
+        for (id, name) in followers.into_iter().zip(["HENCHMAN 1", "HENCHMAN 2"]) {
+            let index = mirror.actors.iter().position(|a| actor_key(a) == name).unwrap();
+            assert_eq!(roles[index], Some(id));
+            assert!(active_actor_move(&mirror.actors[index], 1.0).is_some());
+        }
+    }
+
+    #[test]
+    fn gad_uses_a_stable_scene_base_instead_of_accumulating_each_frame() {
+        use aurora::hash::HashAlgo;
+        let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
+        let mut world = World::new(rm.clone());
+        let hero = world.create_fake_pc();
+        world.enter_module(hero);
+        let animation = dragonage::cutscene::Animation {
+            play_gad: true,
+            speed: 1.0,
+            gad_positions: vec![(0.0, [0.0; 3]), (2.0, [0.0, 4.0, 0.0])],
+            ..Default::default()
+        };
+        let cut = Cutscene {
+            duration: 3.0,
+            actors: vec![Actor {
+                name: "PLAYER".into(),
+                origin_ori: Quat::IDENTITY.to_array(),
+                tracks: vec![
+                    track(
+                        Action::MoveSpline,
+                        0.0,
+                        UNBOUNDED,
+                        vec![
+                            curve(&[(0.0, 0.0)]),
+                            curve(&[(0.0, 0.0)]),
+                            curve(&[(0.0, 0.0)]),
+                        ],
+                    ),
+                    track(Action::Animation(animation), 0.0, 2.0, vec![]),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        world.start_cutscene_with("test", hero, cut, true);
+        let play = CutscenePlay::begin(&mut world, &rm, &[], 0, None).unwrap();
+        play.apply_actor_transforms(&mut world, 1.0);
+        let first = world.object(hero).unwrap().position;
+        play.apply_actor_transforms(&mut world, 1.0);
+        assert_eq!(world.object(hero).unwrap().position, first);
+        assert!((first[1] - 2.0).abs() < 1e-5, "{first:?}");
+    }
+    #[test]
+    fn head_target_turns_at_a_bounded_frame_independent_rate() {
+        let target = Quat::from_rotation_arc(Vec3::Y, Vec3::X);
+        let once = smooth_head_turn(Quat::IDENTITY, target, 0.5);
+        let first = smooth_head_turn(Quat::IDENTITY, target, 0.25);
+        let twice = smooth_head_turn(first, target, 0.25);
+        assert!(once.abs_diff_eq(twice, 1e-5));
+        assert!(((once * Vec3::Y).angle_between(Vec3::Y) - 0.5).abs() < 1e-5);
+        assert_eq!(smooth_head_turn(once, Quat::IDENTITY, 0.51), Quat::IDENTITY);
+    }
+    #[test]
+    fn gad_uses_track_time_independent_of_clip_offset_and_speed() {
+        let mut actor = Actor {
+            tracks: vec![track(
+                Action::Animation(dragonage::cutscene::Animation {
+                    play_gad: true,
+                    speed: 2.0,
+                    start_offset: 6.666,
+                    gad_positions: vec![(0.0, [0.0, 0.0, 0.0]), (2.0, [0.0, 4.0, 0.0])],
+                    ..Default::default()
+                }),
+                0.0,
+                2.0,
+                vec![],
+            )],
+            ..Default::default()
+        };
+        assert!((actor_gad(&actor, 0.5).unwrap().0.y - 1.0).abs() < 1e-5);
+        assert!(actor_gad(&actor, 2.0).is_none());
+        if let Action::Animation(anim) = &mut actor.tracks[0].action {
+            anim.extend_gad = true;
+        }
+        assert!((actor_gad(&actor, 2.5).unwrap().0.y - 4.0).abs() < 1e-5);
+    }
+    #[test]
+    fn gad_combines_live_tracks_and_keeps_authored_offsets() {
+        let movement = |offset, start, stop, weight, blend_gad, extend_gad| {
+            track(Action::Animation(dragonage::cutscene::Animation {
+                play_gad: true,
+                gad_positions: vec![(0.0, offset)],
+                blend_gad,
+                extend_gad,
+                ..Default::default()
+            }), start, stop, vec![curve(&[(start, weight)])])
+        };
+        let actor = Actor {
+            tracks: vec![
+                movement([2.0, 0.0, 0.0], 0.0, 2.0, 0.0, false, true),
+                movement([3.0, 0.0, 0.0], 1.0, 4.0, 50.0, false, false),
+                movement([0.0, 8.0, 0.0], 1.0, 4.0, 10.0, true, false),
+                movement([0.0, 0.0, 4.0], 1.0, 4.0, 30.0, true, false),
+            ],
+            ..Default::default()
+        };
+        for t in [1.5, 2.5] {
+            let (offset, _) = actor_gad(&actor, t).unwrap();
+            assert!(offset.abs_diff_eq(Vec3::new(5.0, 2.0, 3.0), 1e-5));
+        }
+        assert_eq!(actor_gad(&actor, 4.0).unwrap().0, Vec3::new(2.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn an_extended_gad_turn_can_reorient_later_motion() {
+        let quarter_turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let mut actor = Actor {
+            tracks: vec![
+                track(Action::Animation(dragonage::cutscene::Animation {
+                    play_gad: true,
+                    extend_gad: true,
+                    apply_future_gads: true,
+                    gad_rotations: vec![(1.0, quarter_turn.to_array())],
+                    ..Default::default()
+                }), 0.0, 1.0, vec![]),
+                track(Action::Animation(dragonage::cutscene::Animation {
+                    play_gad: true,
+                    gad_positions: vec![(0.0, [0.0, 1.0, 0.0])],
+                    ..Default::default()
+                }), 1.0, 2.0, vec![]),
+            ],
+            ..Default::default()
+        };
+        let (offset, rotation) = actor_gad(&actor, 1.5).unwrap();
+        assert!(offset.abs_diff_eq(-Vec3::X, 1e-5));
+        assert!(rotation.abs_diff_eq(quarter_turn, 1e-5));
+        if let Action::Animation(anim) = &mut actor.tracks[0].action {
+            anim.apply_future_gads = false;
+        }
+        let (offset, rotation) = actor_gad(&actor, 1.5).unwrap();
+        assert!(offset.abs_diff_eq(Vec3::Y, 1e-5));
+        assert!(rotation.abs_diff_eq(quarter_turn, 1e-5));
+    }
+
+    #[test]
+    fn actor_spline_uses_unkeyed_defaults_and_full_rotation() {
+        let rm = Arc::new(ResMan::new(aurora::hash::HashAlgo::Djb2));
+        let mut world = World::new(rm.clone());
+        let hero = world.create_fake_pc();
+        world.enter_module(hero);
+        let cut = Cutscene {
+            duration: 3.0,
+            actors: vec![Actor {
+                name: "PLAYER".into(),
+                origin_ori: Quat::IDENTITY.to_array(),
+                tracks: vec![
+                    track(Action::MoveSpline, 0.0, UNBOUNDED, vec![held(3.0), held(4.0), held(5.0)]),
+                    track(Action::Rotate, 0.0, UNBOUNDED, vec![held(45.0), held(20.0), held(10.0)]),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        world.start_cutscene_with("test", hero, cut, true);
+        let play = CutscenePlay::begin(&mut world, &rm, &[], 0, None).unwrap();
+        play.apply_actor_transforms(&mut world, 1.0);
+        let actor = world.object(hero).unwrap();
+        assert_eq!(actor.position, [3.0, 4.0, 5.0]);
+        assert!(Quat::from_array(actor.orientation).abs_diff_eq(
+            euler_rotation(Vec3::new(45.0, 20.0, 10.0)),
+            1e-6,
+        ));
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn dwarf_scene_uses_the_authored_crowd_and_dialogue_poses() {
+        use dragonage::conversation::Conversation;
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let cut_type = aurora::filetype::from_extension("cut").unwrap();
+        let intro = Cutscene::parse(&rm.get("bdccs_intro", cut_type).unwrap()).unwrap();
+        assert!(uncast_area_hero(&intro));
+        let crouch = viewer::assets::load_anim(&rm, "cs_dwrfbg2.beg").unwrap();
+        let neutral = viewer::assets::load_anim(&rm, "mh.po_pose_a").unwrap();
+        let skeleton = Skeleton {
+            nodes: vec![render::anim_dragonage::SkeletonNode {
+                name: "Root".into(),
+                parent: None,
+                bone: Some(0),
+                crust_part: None,
+                bind: render::anim_dragonage::Transform::default(),
+            }],
+            bone_nodes: vec![0],
+            inverse_bind: vec![render::anim_dragonage::MAT4_IDENTITY],
+            animation_scale: [1.0; 3],
+        };
+        let root = cutscene_stationary_root_pose(&skeleton, &neutral, &crouch, 2.0, 1.0)
+            .expect("the paired crowd pose has an absolute root offset");
+        assert!(Vec3::from(root.local.translation).length() > 0.7);
+
+        let dlg_type = aurora::filetype::from_extension("dlg").unwrap();
+        let conv = Conversation::parse(&rm.get("bdc210_beraht", dlg_type).unwrap()).unwrap();
+        let stage = conv.nodes.iter().find(|line| line.text.strref == 39412)
+            .and_then(|line| line.placed_stage.as_ref()).unwrap();
+        let rica = stage.actors.iter().find(|actor| actor.mapping_tag == "bdc210cr_rica").unwrap();
+        assert_eq!(rica.base_pose, Some(130));
+        let trees = crate::creature_model::anb_states(&rm, &stage.blendtree).unwrap();
+        assert_eq!(trees["pose_130"], "fh.wi_sit_lp_cs.ani");
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn dwarf_intro_walk_repeats_for_the_whole_track() {
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let walk = viewer::assets::load_anim(&rm, "mov.walkf").unwrap();
+        assert!(closes_as_loop(&walk));
+    }
+
+    #[test]
+    fn held_move_does_not_override_a_later_stage_jump() {
+        let actor = Actor {
+            tracks: vec![
+                track(
+                    Action::MoveSpline,
+                    0.0,
+                    UNBOUNDED,
+                    vec![curve(&[(0.0, 1.0)])],
+                ),
+                track(
+                    Action::JumpToPlace {
+                        place: "next".into(),
+                        look_at: "".into(),
+                    },
+                    11.0,
+                    UNBOUNDED,
+                    vec![],
+                ),
+            ],
+            ..Default::default()
+        };
+        assert!(active_actor_move(&actor, 10.0).is_some());
+        assert!(active_actor_move(&actor, 11.0).is_none());
+        let boundary = Actor {
+            tracks: vec![
+                track(Action::MoveSpline, 0.0, UNBOUNDED, vec![curve(&[(0.0, 0.0), (2.0, 1.0)])]),
+                track(Action::JumpToPlace { place: "end".into(), look_at: "".into() }, 2.0, UNBOUNDED, vec![]),
+            ],
+            ..Default::default()
+        };
+        assert!(active_actor_move(&boundary, 1.9).is_some());
+        assert!(active_actor_move(&boundary, 2.0).is_none());
+        let future = Actor {
+            tracks: vec![track(
+                Action::MoveSpline,
+                0.0,
+                UNBOUNDED,
+                vec![curve(&[(8.95, 1.0), (9.0, 2.0)])],
+            )],
+            ..Default::default()
+        };
+        assert!(active_actor_move(&future, 8.0).is_some());
+        assert!(!actor_has_moving_spline(&future, 0.0, 8.0));
+        assert!(actor_has_moving_spline(&future, 8.0, 10.0));
+        assert!(active_actor_move(&future, 9.0).is_some());
+        assert!(!actor_has_moving_spline(&future, 10.0, 11.0));
+    }
+
+    #[test]
+    fn head_aim_uses_model_forward_at_rotated_bind() {
+        use render::anim_dragonage::{SkeletonNode, Transform, MAT4_IDENTITY};
+        let bind_rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let bind = glam::Mat4::from_quat(bind_rotation);
+        let skeleton = Skeleton {
+            animation_scale: [1.0; 3],
+            nodes: vec![SkeletonNode {
+                name: "Head".into(),
+                parent: None,
+                bone: Some(0),
+                crust_part: None,
+                bind: Transform {
+                    rotation: bind_rotation.to_array(),
+                    ..Transform::default()
+                },
+            }],
+            bone_nodes: vec![0],
+            inverse_bind: vec![bind.inverse().to_cols_array()],
+        };
+        let mut palette = vec![MAT4_IDENTITY];
+        aim_head(&skeleton, &mut palette, Vec3::Y * 2.0);
+        for (a, b) in palette[0].iter().zip(MAT4_IDENTITY) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+    #[test]
+    fn only_matching_clip_endpoints_are_loop_candidates() {
+        use render::anim_dragonage::Track as BoneTrack;
+        let mut clip = AnimData {
+            name: "cycle".into(), duration: 1.0, ignore_scale: false,
+            tracks: vec![BoneTrack {
+                bone: "foot".into(),
+                positions: vec![(0.0, [0.0; 3]), (0.5, [1.0, 0.0, 0.0]), (1.0, [0.0; 3])],
+                ..Default::default()
+            }], skipped: vec![], index: Default::default(),
+        };
+        assert!(closes_as_loop(&clip));
+        clip.tracks[0].positions[2].1 = [0.1, 0.0, 0.0];
+        assert!(!closes_as_loop(&clip));
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn retail_cutscene_arms_share_the_authored_crossfade_weights() {
+        use render::anim_dragonage::{skin_palette_layers_planned, quat_slerp};
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let rm = Arc::new(rm);
+        let cut_type = aurora::filetype::from_extension("cut").unwrap();
+        let idle = viewer::assets::load_anim(&rm, "mh_m.p").unwrap();
+
+        for (name, tag, model, times, expected_clips) in [
+            ("bed100cs_intro", "bed100cr_hunter1", "hm_cth_comb", [49.42, 49.87, 50.32], 2),
+            ("bed100cs_intro", "PLAYER", "hm_arm_dwpa_0", [39.42, 40.87, 42.32], 2),
+            ("bhmcs_intro", "bhm100cr_door_templar_1", "hm_arm_dwpa_0", [49.42, 49.87, 50.32], 1),
+        ] {
+            let skeleton = viewer::assets::load_skeleton(&rm, model).unwrap().unwrap();
+            let cut = Cutscene::parse(&rm.get(name, cut_type).unwrap()).unwrap();
+            let actor = cut.actors.iter().position(|actor| actor_key(actor) == tag).unwrap();
+            let mut world = World::new(rm.clone());
+            let hero = world.create_fake_pc();
+            world.enter_module(hero);
+            let object = world.create_fake_pc();
+            world.object_mut(object).unwrap().tag = tag.into();
+            world.start_cutscene_with(name, hero, cut, true);
+            let mut play = CutscenePlay::begin(&mut world, &rm, &[(object, vec![])], 0, None).unwrap();
+            let wrists = ["LeftWrist", "RightWrist"];
+            let mut moved_wrist = 0.0_f32;
+            for time in times {
+                play.time = time;
+                play.apply(&mut world);
+                let (_, clips) = play.anims.iter().find(|(i, _)| *i == actor).unwrap();
+                let (layers, body_from, additive_from) = cutscene_layers(&idle, time, clips);
+                let body = &layers[body_from..additive_from];
+                assert_eq!(body.len(), expected_clips);
+                let plans: Vec<_> = layers.iter().map(|(clip, _, _)| SkinPlan::new(&skeleton, clip)).collect();
+                let refs: Vec<_> = plans.iter().collect();
+                let sampled = std::cell::RefCell::new(Vec::new());
+                let palette = skin_palette_cutscene_planned_with(
+                    &skeleton, &refs, &layers, body_from, additive_from, None,
+                    |index, local| {
+                        sampled.borrow_mut().push(local);
+                        assert_eq!(sampled.borrow().len(), index + 1);
+                        local
+                    },
+                );
+                let old = skin_palette_layers_planned(&skeleton, &refs, &layers, additive_from, None);
+                for joint in ["LeftShoulder", "RightShoulder", "LeftElbow", "RightElbow", "LeftWrist", "RightWrist"] {
+                    let node = skeleton.nodes.iter().position(|n| n.name.eq_ignore_ascii_case(joint)).unwrap();
+                    let a = body[0].0.sample_channels(joint, body[0].1).unwrap().rotation.unwrap();
+                    let expected = if body.len() == 2 {
+                        let total = body[0].2 + body[1].2;
+                        assert!(total >= 0.99);
+                        let b = body[1].0.sample_channels(joint, body[1].1).unwrap().rotation.unwrap();
+                        quat_slerp(a, b, body[1].2 / total)
+                    } else {
+                        a
+                    };
+                    let dot = Quat::from_array(expected).dot(Quat::from_array(sampled.borrow()[node].rotation)).abs();
+                    assert!(dot > 0.99999, "{name} {joint} at {time}: {dot}");
+                }
+                for wrist in wrists {
+                    let before = bone_point(&skeleton, &old, wrist).unwrap();
+                    let after = bone_point(&skeleton, &palette, wrist).unwrap();
+                    let distance = before.distance(after);
+                    moved_wrist = moved_wrist.max(distance);
+                    eprintln!("{name} {tag} {time:.2} {wrist}: {distance:.4} m, from {before:?} to {after:?}");
+                }
+            }
+            if expected_clips == 2 {
+                assert!(moved_wrist > 0.02, "the wrong idle contribution moved a wrist by {moved_wrist}");
+            } else {
+                assert!(moved_wrist < 1e-4, "a single full-strength pose changed by {moved_wrist}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_eye_clip_preserves_idle_body_and_eye_bind() {
+        use render::anim_dragonage::{SkeletonNode, Track as BoneTrack, Transform, MAT4_IDENTITY};
+        assert!(additive_cutscene_clip("mh_o.eyejitter__1"));
+        assert!(additive_cutscene_clip("cs_player_face.harrow__1"));
+        assert!(!additive_cutscene_clip("cs_player.harrow__1"));
+        let q = [
+            0.0,
+            0.0,
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        let skeleton = Skeleton {
+            animation_scale: [1.0; 3],
+            nodes: vec![
+                SkeletonNode {
+                    name: "arm".into(),
+                    parent: None,
+                    bone: Some(0),
+                    crust_part: None,
+                    bind: Transform::default(),
+                },
+                SkeletonNode {
+                    name: "eye_left".into(),
+                    parent: None,
+                    bone: Some(1),
+                    crust_part: None,
+                    bind: Transform {
+                        rotation: q,
+                        ..Transform::default()
+                    },
+                },
+            ],
+            bone_nodes: vec![0, 1],
+            inverse_bind: vec![
+                MAT4_IDENTITY,
+                [
+                    0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+                ],
+            ],
+        };
+        let clip = |name: &str, track: BoneTrack| AnimData {
+            name: name.into(),
+            duration: 1.0,
+            tracks: vec![track],
+            ignore_scale: false,
+            skipped: vec![],
+            index: Default::default(),
+        };
+        let idle = clip(
+            "idle",
+            BoneTrack {
+                bone: "arm".into(),
+                rotations: vec![(0.0, q)],
+                ..Default::default()
+            },
+        );
+        let eye = Arc::new(clip(
+            "eye",
+            BoneTrack {
+                bone: "eye_left".into(),
+                rotations: vec![(0.0, [0.0, 0.0, 0.0, 1.0])],
+                ..Default::default()
+            },
+        ));
+        let neutral = clip(
+            "gesture",
+            BoneTrack {
+                bone: "arm".into(),
+                rotations: vec![
+                    (0.0, [0.0, 0.0, 0.0, 1.0]),
+                    (0.5, q),
+                    (1.0, [0.0, 0.0, 0.0, 1.0]),
+                ],
+                ..Default::default()
+            },
+        );
+        assert!(neutral_gesture(&neutral));
+        assert!(!neutral_gesture(&idle));
+        let clips = vec![(
+            eye,
+            0.0,
+            1.0,
+            additive_cutscene_clip("mh_o.eyejitter__1"),
+            0.0,
+            0.0,
+            1.0,
+            false,
+        )];
+        let (layers, body_from, additive_from) = cutscene_layers(&idle, 0.0, &clips);
+        let plans: Vec<_> = layers
+            .iter()
+            .map(|(c, _, _)| SkinPlan::new(&skeleton, c))
+            .collect();
+        let refs: Vec<_> = plans.iter().collect();
+        let palette = skin_palette_cutscene_planned_with(
+            &skeleton,
+            &refs,
+            &layers,
+            body_from,
+            additive_from,
+            None,
+            |_, local| local,
+        );
+        assert!(palette[0][1] > 0.99, "the idle arm stays rotated");
+        assert!(
+            (palette[1][0] - 1.0).abs() < 1e-5 && palette[1][1].abs() < 1e-5,
+            "identity jitter leaves the eye at bind"
+        );
+    }
+
     use super::*;
     use aurora::hash::HashAlgo;
     use dragonage::cutscene::{Actor, Curve, EffectParam, Key, Shake, SpokenLine};
@@ -2491,6 +3754,33 @@ mod tests {
     }
 
     #[test]
+    fn cutscene_camera_can_name_a_stage_place() {
+        let stage = Stage {
+            places: vec![dragonage::cutscene::StagePlace { name: "actor2".into(), tag: "closeup".into(), ..Default::default() }],
+            cameras: vec![dragonage::cutscene::StageCamera { name: "closeup".into(), ..Default::default() }],
+        };
+        assert_eq!(stage_camera(&stage, "actor2").unwrap().name, "closeup");
+    }
+
+    #[test]
+    fn animated_camera_spline_is_placed_in_a_dynamic_dialogue_stage() {
+        let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
+        let mut world = World::new(rm.clone());
+        let play = started(&mut world, &rm);
+        let actor = play.cut.active_camera(1.0).unwrap();
+        let local = play.camera_shot(actor, 1.0, None);
+        let anchor = StageAnchor {
+            stage: Vec3::new(1.0, 2.0, 0.0),
+            world: Vec3::new(160.0, 100.0, 25.0),
+            yaw: std::f32::consts::FRAC_PI_2,
+        };
+        let placed = play.camera_shot(actor, 1.0, Some(&anchor));
+        assert!(placed.eye.abs_diff_eq(anchor.point(local.eye), 1e-5));
+        assert!((placed.yaw - local.yaw - 90.0).abs() < 1e-4);
+        assert_eq!(placed.pitch, local.pitch);
+    }
+
+    #[test]
     fn camera_moves_between_its_keys_and_the_cutscene_ends() {
         let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
         let mut world = World::new(rm.clone());
@@ -2499,18 +3789,18 @@ mod tests {
         let mut camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 10.0, 100.0);
 
         assert!(play.advance(&mut world, 1.0));
-        play.camera(&mut camera);
+        play.camera(&mut camera, (1280, 800));
         assert!(
             (camera.eye.x - 12.5).abs() < 1e-4,
             "x at one second: {}",
             camera.eye.x
         );
         assert_eq!((camera.eye.y, camera.eye.z), (5.0, 3.0));
-        assert!((camera.fov_y.to_degrees() - 60.0).abs() < 1e-3);
+        assert!((camera.fov_y.to_degrees() - 37.5).abs() < 1e-3);
         assert_eq!(play.fade, None, "the fade starts at two seconds");
 
         assert!(play.advance(&mut world, 1.0));
-        play.camera(&mut camera);
+        play.camera(&mut camera, (1280, 800));
         assert!(
             (camera.eye.x - 15.0).abs() < 1e-4,
             "x at two seconds: {}",
@@ -2611,44 +3901,40 @@ mod tests {
     }
 
     #[test]
-    fn a_shake_moves_the_eye_within_its_amplitudes_while_it_runs() {
-        let shake = Track {
-            raw_type: 20,
-            action: Action::Shake(Shake {
-                seed: 7,
-                frequency: 0.6,
-                ..Default::default()
-            }),
-            start: 1.0,
-            stop: 3.0,
-            category: 0,
-            curves: vec![held(0.1), held(0.2), held(0.3)],
-        };
-        let actor = Actor {
-            id: 7,
-            tracks: vec![shake],
+    fn shake_type_selects_rotation_or_translation() {
+        let rm = Arc::new(ResMan::new(aurora::hash::HashAlgo::Djb2));
+        let mut world = World::new(rm.clone());
+        let play = started(&mut world, &rm);
+        let mut actor = Actor {
+            origin_ori: Quat::IDENTITY.to_array(),
+            tracks: vec![Track {
+                raw_type: 20,
+                action: Action::Shake(Shake {
+                    shake_type: 1,
+                    seed: 7,
+                    frequency: 0.6,
+                    ..Default::default()
+                }),
+                start: 1.0,
+                stop: 3.0,
+                category: 0,
+                curves: vec![held(5.0), held(5.0), held(5.0)],
+            }],
             ..Default::default()
         };
-        assert_eq!(shake_offset(&actor, 0.5), [0.0; 3], "before the shake");
-        assert_eq!(shake_offset(&actor, 3.5), [0.0; 3], "after the shake");
-        let mut moved = false;
-        for step in 0..60 {
-            let t = 1.0 + step as f32 * 0.033;
-            let o = shake_offset(&actor, t);
-            for (axis, amplitude) in [0.1f32, 0.2, 0.3].iter().enumerate() {
-                assert!(
-                    o[axis].abs() <= *amplitude + 1e-6,
-                    "axis {axis} at {t}: {o:?}"
-                );
-            }
-            moved |= o.iter().any(|v| v.abs() > 1e-4);
-        }
-        assert!(moved, "the shake moves the eye while it runs");
-        assert_eq!(
-            shake_offset(&actor, 2.0),
-            shake_offset(&actor, 2.0),
-            "deterministic"
-        );
+        let base = play.camera_shot(&actor, 0.5, None);
+        let rotated = play.camera_shot(&actor, 2.0, None);
+        assert_eq!(rotated.eye, base.eye);
+        assert_ne!((rotated.yaw, rotated.pitch, rotated.roll), (base.yaw, base.pitch, base.roll));
+        assert_eq!(play.camera_shot(&actor, 3.5, None), base);
+
+        let Action::Shake(shake) = &mut actor.tracks[0].action else { unreachable!() };
+        shake.shake_type = 2;
+        let moved = play.camera_shot(&actor, 2.0, None);
+        assert_eq!((moved.yaw, moved.pitch, moved.roll), (base.yaw, base.pitch, base.roll));
+        assert_ne!(moved.eye, base.eye);
+        assert!((moved.eye - base.eye).abs().max_element() <= 5.0);
+        assert_eq!(play.camera_shot(&actor, 2.0, None), moved);
     }
 
     /// A conversation line without a placed stage leaves the hero at their gameplay position.
@@ -2949,6 +4235,8 @@ mod tests {
                         vec![curve(&[(0.0, 10.0), (4.0, 20.0)]), held(5.0), held(3.0)],
                     ),
                     track(Action::Rotate, 0.0, UNBOUNDED, vec![held(45.0)]),
+                    track(Action::ChangeVisibility { visible: false }, 0.5, 0.5, Vec::new()),
+                    track(Action::ChangeVisibility { visible: true }, 4.0, 4.0, Vec::new()),
                 ],
                 ..Default::default()
             }],
@@ -2967,11 +4255,39 @@ mod tests {
                 play.skip(&mut world);
             } else {
                 assert!(!play.advance(&mut world, 3.0));
+                assert!(play.actor_hidden(hero));
+                assert_eq!(
+                    play.actor_transform(hero).unwrap().w_axis.truncate(),
+                    Vec3::new(12.5, 5.0, 3.0)
+                );
             }
             let object = world.object(hero).unwrap();
             assert_eq!(object.position, position);
             assert_eq!(object.orientation, orientation);
+            assert!(!world.is_cutscene_hidden(hero));
         }
+    }
+
+    #[test]
+    fn standalone_cutscenes_bind_numbered_and_named_party_roles() {
+        let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
+        let mut world = World::new(rm);
+        let hero = world.create_fake_pc();
+        world.enter_module(hero);
+        let followers = ["first", "second", "named"].map(|tag| {
+            let id = world.create_fake_pc();
+            world.object_mut(id).unwrap().tag = tag.into();
+            world.join_party(id);
+            id
+        });
+        let actors = ["HENCHMAN 2", "hench:named", "PLAYER", "HENCHMAN 1"].map(|key| Actor {
+            mapping_tag: key.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            bind_scene_actors(&world, &actors, &[], false, None),
+            vec![Some(followers[1]), Some(followers[2]), Some(hero), Some(followers[0])]
+        );
     }
 
     #[test]
@@ -3135,7 +4451,7 @@ mod tests {
         play.stage = Some(stage);
         assert!(play.advance(&mut world, 0.5));
         let mut camera = Camera::top_down(Vec3::ZERO, 0.0, 10.0, 10.0);
-        play.camera(&mut camera);
+        play.camera(&mut camera, (1280, 800));
         // The speakers are 2 m apart along +Y (heading 90), the stage's along -X (heading 180): a turn of -90 degrees
         // takes the stage's south (the camera's side) to the west of the hero
         let eye = camera.eye;
@@ -3204,10 +4520,19 @@ mod tests {
     fn skip_ends_the_cutscene_at_once() {
         let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
         let mut world = World::new(rm.clone());
-        let mut play = started(&mut world, &rm);
+        let hero = world.create_fake_pc();
+        let mut cut = synthetic();
+        cut.actors[0].tracks.push(track(
+            Action::ChangeVisibility { visible: false }, 0.0, 4.0, Vec::new()
+        ));
+        world.start_cutscene("hide", hero, cut);
+        let mut play = CutscenePlay::begin(&mut world, &rm, &[], 0, None).unwrap();
+        play.objects[0] = Some(hero);
         assert!(play.advance(&mut world, 0.5));
+        assert!(world.is_cutscene_hidden(hero));
         play.skip(&mut world);
         assert!(world.game().cutscene.is_none());
+        assert!(!world.is_cutscene_hidden(hero));
     }
 
     #[test]
@@ -3299,27 +4624,130 @@ mod tests {
 
     #[test]
     fn a_link_hangs_from_the_targets_bone_in_the_world() {
-        let node =
-            |name: &str, parent: Option<usize>, bone: usize| render::anim_dragonage::SkeletonNode {
+        let node = |name: &str, parent, bone, position| render::anim_dragonage::SkeletonNode {
                 name: name.to_string(),
                 parent,
-                bone: Some(bone),
+                bone,
                 crust_part: None,
-                bind: Default::default(),
+                bind: render::anim_dragonage::Transform { translation: position, ..Default::default() },
             };
         let identity = glam::Mat4::IDENTITY.to_cols_array();
         let skeleton = Skeleton {
             animation_scale: [1.0; 3],
-            nodes: vec![node("Root", None, 0), node("RightWrist", Some(0), 1)],
+            nodes: vec![
+                node("Root", None, Some(0), [0.0; 3]),
+                node("RightWrist", Some(0), Some(1), [0.0; 3]),
+                node("Prop01", Some(1), None, [0.5, 0.0, 0.0]),
+            ],
             bone_nodes: vec![0, 1],
             inverse_bind: vec![identity, identity],
         };
-        let hand = glam::Mat4::from_translation(Vec3::new(0.5, 0.0, 1.0)).to_cols_array();
-        let point = bone_point(&skeleton, &[identity, hand], "rightwrist");
-        assert_eq!(point, Some(Vec3::new(0.5, 0.0, 1.0)));
-        assert_eq!(bone_point(&skeleton, &[identity, hand], "LeftWrist"), None);
-        assert_eq!(link_bone(10, true), Some("RightWrist"));
-        assert_eq!(link_bone(-1, false), None);
+        let turn = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let hand = Mat4::from_rotation_translation(turn, Vec3::Z).to_cols_array();
+        let prop = link_node_frame(&skeleton, &[identity, hand], &LinkNode::Named("prop01".into()))
+            .expect("the prop node is posed by the wrist");
+        assert!(prop.transform_point3(Vec3::ZERO).abs_diff_eq(Vec3::new(0.0, 0.5, 1.0), 1e-5));
+        assert!(prop.transform_vector3(Vec3::X).abs_diff_eq(Vec3::Y, 1e-5));
+        assert!(link_node_frame(&skeleton, &[identity, hand], &LinkNode::Named("Prop02".into())).is_none());
+    }
+
+    #[test]
+    fn a_static_linked_prop_uses_its_local_curves_and_visibility() {
+        let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
+        let mut world = World::new(rm.clone());
+        let rotation = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let move_curves = vec![held(0.1), held(-0.5), held(0.2)];
+        let angles = vec![held(30.0), held(10.0), held(5.0)];
+        let prop = Actor {
+            origin_pos: [-200.0, -400.0, -500.0],
+            origin_ori: rotation.to_array(),
+            model: "plc_arrow_01".into(),
+            model_scale: 0.8,
+            tracks: vec![
+                track(Action::MoveSpline, 0.0, UNBOUNDED, move_curves),
+                track(Action::Rotate, 0.0, UNBOUNDED, angles),
+                Track {
+                    raw_type: RAW_LINK_TO_ACTOR,
+                    ..track(Action::LinkToActor {
+                        target_id: 1,
+                        node_id: 14,
+                        target_is_crust: false,
+                        use_offset: true,
+                    }, 0.0, 10.0, Vec::new())
+                },
+                track(Action::ChangeVisibility { visible: false }, 2.0, 2.0, Vec::new()),
+            ],
+            ..Default::default()
+        };
+        let offset = link_offset(&prop, 1.0);
+        let (_, turn, local) = offset.to_scale_rotation_translation();
+        assert!(local.abs_diff_eq(Vec3::new(0.1, -0.5, 0.2), 1e-4));
+        assert!(turn.abs_diff_eq(euler_rotation(Vec3::new(30.0, 10.0, 5.0)), 1e-5));
+        world.start_cutscene("link", ObjectId::INVALID, Cutscene {
+            duration: 10.0,
+            actors: vec![prop],
+            ..Default::default()
+        });
+        let mut play = CutscenePlay::begin(&mut world, &rm, &[], 0, None).expect("plays");
+        play.time = 1.0;
+        assert!(play.model_cues().is_empty(), "the prop is hidden until its link resolves");
+        let placement = Mat4::from_translation(Vec3::new(30.0, 40.0, 3.0)) * offset;
+        play.link_points.borrow_mut().insert(0, placement);
+        let cues = play.model_cues();
+        let [cue] = cues.as_slice() else { panic!("expected one model cue") };
+        assert_eq!(cue.animation, None);
+        assert_eq!(cue.scale, 0.8);
+        assert!(Vec3::from(cue.position).abs_diff_eq(placement.w_axis.truncate(), 1e-5));
+        play.time = 2.0;
+        assert!(play.model_cues().is_empty(), "the visibility key hides the prop");
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn dalish_reply_holds_both_archers_drawn_with_linked_arrows() {
+        let install = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&install).unwrap();
+        let rm = Arc::new(rm);
+        let mut world = World::new(rm.clone());
+        let hero = world.create_fake_pc();
+        world.enter_module(hero);
+        let tamlen = world.create_fake_pc();
+        assert!(world.start_line_cutscene_resref("51671_intro_2_2", tamlen, None));
+        let mut playback =
+            CutscenePlay::begin(&mut world, &rm, &[(hero, vec![0]), (tamlen, vec![1])], 0, None)
+                .expect("the authored reply cut");
+        assert!(playback.advance(&mut world, playback.cut.duration - 0.01));
+        assert!(playback.has_camera());
+        // The renderer computes these attachments from the current actor palette.
+        // Mark the resolved hand frames so this test can exercise the held cues without a GPU.
+        for (target, point) in [(hero, Vec3::X), (tamlen, Vec3::Y)] {
+            let link = playback
+                .links
+                .iter()
+                .find(|link| {
+                    playback.objects[link.target] == Some(target)
+                        && playback.cut.actors[link.actor]
+                            .model
+                            .to_ascii_lowercase()
+                            .starts_with("plc_arrow_")
+                })
+                .expect("an authored arrow on each archer");
+            playback
+                .link_points
+                .borrow_mut()
+                .insert(link.actor, Mat4::from_translation(point));
+        }
+        assert!(!playback.advance(&mut world, 0.02));
+        assert!(world.game().cutscene.is_none());
+        for (actor, point) in [(hero, Vec3::X), (tamlen, Vec3::Y)] {
+            assert_eq!(world.cutscene_weapons(actor), None);
+            assert_eq!(playback.actor_weapons(actor), Some([true, true]));
+            assert_eq!(playback.equipped_bow_nock(actor), Some(point));
+        }
+        assert_eq!(
+            playback.model_cues().iter().filter(|cue| cue.track.is_none()).count(),
+            2
+        );
     }
 
     #[test]
@@ -3358,6 +4786,129 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn named_dialogue_cuts_animate_each_statement_when_it_speaks() {
+        let dir = std::env::var("DAO_PATH").expect("DAO_PATH");
+        let (rm, names) = aurora::dao::index_dao_with_names(std::path::Path::new(&dir)).unwrap();
+        let rm = Arc::new(rm);
+        let (mut audio, _rx) =
+            crate::audio::AppAudio::offline(rm.clone(), Arc::new(names), Default::default());
+        let ty = aurora::filetype::from_extension("cut").unwrap();
+        let camera = Camera::top_down(Vec3::ZERO, 0.0, 10.0, 10.0);
+        for (resref, bank, delay, line) in [
+            ("166224_poem", "bed200cr_paivel", 12.75, 52895),
+            ("39500_rotatearound", "bdc210_beraht", 15.73, 39504),
+        ] {
+            let mut world = World::new(rm.clone());
+            let hero = world.create_fake_pc();
+            world.enter_module(hero);
+            let npc = world.create_fake_pc();
+            let cut = Cutscene::parse(&rm.get(resref, ty).unwrap()).unwrap();
+            assert!(cut.voices_line(bank, line));
+            let owner_index = cut.actors.iter().position(|actor| actor.name == "OWNER").unwrap();
+            world.start_cutscene_with(resref, npc, cut, false);
+            let mut play = CutscenePlay::begin(&mut world, &rm, &[(npc, vec![7])], 0, None).unwrap();
+            assert!(play.advance(&mut world, delay - 0.05));
+            let before = world.take_sound_requests();
+            assert!(!before.iter().any(|r| matches!(r, SoundRequest::LineVoice { str_ref, .. } if *str_ref == line)));
+            assert!(play.advance(&mut world, 0.1));
+            let requests = world.take_sound_requests();
+            assert!(requests.iter().any(|r| matches!(r, SoundRequest::LineVoice { source, str_ref, .. } if *source == npc && *str_ref == line)));
+            audio.update_frame(requests, &world, &camera, 0.1);
+            assert!(audio.line_voice_playing(), "{resref} has a playable voice for {line}");
+            let mut samples = Vec::new();
+            for _ in 0..21 {
+                world.tick_simulation(0.05);
+                assert!(play.advance(&mut world, 0.05));
+                assert_eq!(world.speaking_line(npc).map(|face| face.str_ref), Some(line));
+                let (face, deltas) = play.posed_faces[owner_index].as_ref().unwrap();
+                let jaw = deltas.iter().find(|d| face.bones[d.bone].model_name().eq_ignore_ascii_case("jawBone")).unwrap();
+                samples.push(jaw.rotation[1]);
+            }
+            let range = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                - samples.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!(range > 0.01, "{resref} lip sync is stationary during {line}: {samples:?}");
+            audio.skip_line_voice();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn latest_valid_face_start_takes_over_the_actors_player() {
+        let dir = std::env::var("DAO_PATH").expect("DAO_PATH");
+        let rm = Arc::new(aurora::dao::index_dao(std::path::Path::new(&dir)).unwrap());
+        let ty = aurora::filetype::from_extension("cut").unwrap();
+        for (resref, role, speech_start, statement, has_speech_face) in [
+            ("73256_shade_angry", "OWNER", 0.16, 73256, true),
+            ("bdn200cs_treachery_revealed", "bdn120cr_kingendrin", 34.0, 149393, true),
+            ("364267_leliana_sings", "OWNER", 0.61, 364267, false),
+        ] {
+            let mut world = World::new(rm.clone());
+            let hero = world.create_fake_pc();
+            world.enter_module(hero);
+            let npc = world.create_fake_pc();
+            world.object_mut(npc).unwrap().tag = role.to_owned();
+            let cut = Cutscene::parse(&rm.get(resref, ty).unwrap()).unwrap();
+            let index = cut.actors.iter().position(|actor| actor.name == role).unwrap();
+            world.start_cutscene_with(resref, npc, cut, role != "OWNER");
+            let mut play = CutscenePlay::begin(&mut world, &rm, &[(npc, vec![7])], 0, None).unwrap();
+            assert!(play.advance(&mut world, speech_start - 0.05));
+            assert!(play.expressions.contains_key(&npc), "{resref} starts with an expression");
+            assert!(play.advance(&mut world, 0.1));
+            assert_eq!(play.expressions.contains_key(&npc), !has_speech_face, "{resref}");
+            if has_speech_face {
+                let mut samples = Vec::new();
+                for _ in 0..20 {
+                    world.tick_simulation(0.05);
+                    assert!(play.advance(&mut world, 0.05));
+                    assert_eq!(world.speaking_line(npc).map(|face| face.str_ref), Some(statement));
+                    let (face, deltas) = play.posed_faces[index].as_ref().unwrap();
+                    let jaw = deltas.iter().find(|d| face.bones[d.bone].model_name().eq_ignore_ascii_case("jawBone")).unwrap();
+                    samples.push(jaw.rotation[1]);
+                }
+                assert!(samples.windows(2).any(|pair| (pair[0] - pair[1]).abs() > 0.005));
+                assert!(!play.expressions.contains_key(&npc));
+            } else {
+                assert!(play.posed_faces[index].is_some(), "{resref} retains its song's face");
+                assert!(world.speaking_line(npc).is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn a_face_only_track_drives_the_cutscene_pose() {
+        let dir = std::env::var("DAO_PATH").expect("DAO_PATH");
+        let rm = Arc::new(aurora::dao::index_dao(std::path::Path::new(&dir)).unwrap());
+        let mut world = World::new(Arc::clone(&rm));
+        let hero = world.create_fake_pc();
+        world.enter_module(hero);
+        let actor = Actor {
+            name: "PLAYER".to_string(),
+            tracks: vec![Track {
+                raw_type: 44,
+                ..track(
+                    Action::AnimateFace {
+                        text: dragonage::plot::TalkText { strref: 370280, text: String::new() },
+                        fa_head_move: 0,
+                    },
+                    0.0,
+                    10.0,
+                    Vec::new(),
+                )
+            }],
+            ..Default::default()
+        };
+        let cut = Cutscene { duration: 10.0, actors: vec![actor], ..Default::default() };
+        world.start_cutscene_with("face only", hero, cut, true);
+        let mut play = CutscenePlay::begin(&mut world, &rm, &[(hero, vec![7])], 0, None).unwrap();
+        assert!(play.advance(&mut world, 0.5));
+        assert!(play.posed_faces[0].is_some());
+        assert!(play.driven_poses().contains(&7));
+        assert!(play.anims[0].1.is_empty(), "idle is the face track's body pose");
+    }
+
+    #[test]
     fn a_movie_that_does_not_open_does_not_hold_the_cutscene() {
         // The test's resource manager has no movies, so the movie cannot open and the cutscene goes on.
         let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
@@ -3384,6 +4935,19 @@ mod tests {
             play.time
         );
         assert!(!play.end_movie(), "no movie plays");
+    }
+
+    #[test]
+    fn a_finished_movie_resumes_at_its_end_on_the_cutscene_clock() {
+        let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
+        let mut world = World::new(rm.clone());
+        world.start_cutscene("movie", ObjectId::INVALID, synthetic());
+        let mut play = CutscenePlay::begin(&mut world, &rm, &[], 0, None).expect("playing");
+        assert!(play.advance(&mut world, 0.5));
+        play.movie = Some(Playlist::new(rm.clone(), &[], None));
+        play.movie_end = Some(2.0);
+        assert!(play.advance(&mut world, 0.25));
+        assert_eq!(play.time, 2.25);
     }
 
     /// A `da_bloom` track sets the bloom from its start: its curve or value over the effect file's defaults.

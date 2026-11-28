@@ -182,6 +182,16 @@ pub fn footfalls(before: f32, after: f32, stride: f32) -> u32 {
     ((after / half).floor() - (before / half).floor()).max(0.0) as u32
 }
 
+/// Count authored contacts crossed by an unwrapped animation clock, including loop boundaries.
+pub fn clip_contacts(before: f32, after: f32, duration: f32, contacts: &[f32]) -> u32 {
+    if duration <= 0.0 || after <= before {
+        return 0;
+    }
+    contacts.iter().filter(|&&t| t >= 0.0 && t < duration).map(|&t| {
+        (((after - t) / duration).floor() - ((before - t) / duration).floor()).max(0.0) as u32
+    }).sum()
+}
+
 /// The animations of one kind of placeable: its state table (`StateController` of
 /// `placeable_types`, such as `StateCnt_Door`), its animation tree (`BlendTree`, such as
 /// `PRB_door.anb`) and the names of `anim_placeables`.
@@ -504,6 +514,14 @@ mod tests {
             Some(1.0),
             1.0 + super::FOOTSTEP_INTERVAL
         ));
+    }
+
+    #[test]
+    fn contacts_follow_the_animation_clock_across_loops() {
+        let contacts = [0.30, 0.90];
+        assert_eq!(super::clip_contacts(0.0, 0.29, 1.16667, &contacts), 0);
+        assert_eq!(super::clip_contacts(0.29, 0.31, 1.16667, &contacts), 1);
+        assert_eq!(super::clip_contacts(0.31, 1.47, 1.16667, &contacts), 2);
     }
 
     #[test]

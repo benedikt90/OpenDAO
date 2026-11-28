@@ -911,7 +911,7 @@ mod tests {
             cross_segments: 8,
             first: 0.017,
             last: 0.049,
-            count: 0.0,
+            count: Some(0.0),
             angle: 30.0,
             length_scale: Some([0.055, 0.068]),
             length_knots: vec![],

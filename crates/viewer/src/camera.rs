@@ -3,7 +3,7 @@
 //! Aurora worlds are Z-up, so the camera uses +Z as up. The camera looks along
 //! `forward()`, which is set by a yaw (around Z) and a pitch (above the horizon), in radians.
 
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Quat, Vec3, Vec4};
 
 use crate::scene::Aabb;
 
@@ -32,6 +32,8 @@ pub struct Camera {
     pub yaw: f32,
     /// Pitch of the view direction, in radians: positive looks up, negative looks down.
     pub pitch: f32,
+    /// Roll around the view direction in radians.
+    pub roll: f32,
     pub near: f32,
     pub far: f32,
     pub projection: Projection,
@@ -70,6 +72,7 @@ impl Camera {
             eye: centre + Vec3::Z * height,
             yaw: yaw_deg.to_radians(),
             pitch: -std::f32::consts::FRAC_PI_2,
+            roll: 0.0,
             near: 0.1,
             far: height * 2.0 + radius,
             projection: Projection::Orthographic {
@@ -88,6 +91,7 @@ impl Camera {
             yaw: yaw_deg.to_radians(),
             // The view direction tilts down from the eye, so its pitch is the negated elevation.
             pitch: (-pitch_deg).to_radians().clamp(-MAX_PITCH, MAX_PITCH),
+            roll: 0.0,
             near: (dist * 0.01).max(0.001),
             far: dist * 10.0 + radius * 2.0,
             projection: Projection::Perspective,
@@ -126,7 +130,14 @@ impl Camera {
     /// the horizontal direction it is turned to.
     pub fn view(&self) -> Mat4 {
         match self.projection {
-            Projection::Perspective => Mat4::look_to_rh(self.eye, self.forward(), UP),
+            Projection::Perspective => {
+                let forward = self.forward();
+                // The yaw defines the horizontal right vector even at a vertical pitch.
+                let (sy, cy) = self.yaw.sin_cos();
+                let upright = Vec3::new(sy, -cy, 0.0).cross(forward);
+                let up = Quat::from_axis_angle(forward, self.roll) * upright;
+                Mat4::look_to_rh(self.eye, forward, up)
+            }
             Projection::Orthographic { .. } => {
                 let (sy, cy) = self.yaw.sin_cos();
                 Mat4::look_to_rh(self.eye, self.forward(), Vec3::new(-sy, cy, 0.0))

@@ -14,14 +14,14 @@
 //! here by the race, the gender and the look).
 
 use aurora::filetype;
-use aurora::gda::Table;
+use aurora::gda::{Row, Table};
 use aurora::gff4::Gff4;
 use aurora::resman::ResMan;
 use nwscript::ObjectId;
 
 use crate::events::{Event, EventType};
 use crate::morph::MorphConfig;
-use crate::rules::tables::{CONSTITUTION, DEXTERITY, MAGIC, STRENGTH, WILLPOWER};
+use crate::rules::tables::{CONSTITUTION, DEXTERITY, LEVEL, MAGIC, STRENGTH, WILLPOWER};
 use crate::world::World;
 
 pub const GENDER_MALE: u32 = 1;
@@ -34,6 +34,11 @@ pub const RACE_HUMAN: u32 = 3;
 pub const CLASS_WARRIOR: u32 = 1;
 pub const CLASS_WIZARD: u32 = 2;
 pub const CLASS_ROGUE: u32 = 3;
+
+/// The `CHARGEN_EXIT_*` values of the shipped Origins creation movie.
+pub const CHARGEN_EXIT_DEFAULT: i32 = 0;
+pub const CHARGEN_EXIT_BASIC: i32 = 1;
+pub const CHARGEN_EXIT_ADVANCED: i32 = 2;
 
 /// The difficulty rows of `difficulty.gda` (`_2DA.TABLE_DIFFICULTY`): 0 Casual, 1 Normal, 2
 /// Hardcore, 3 Nightmare. The Quick Play dialog's default, and the value `GameOptions.DifficultyLevel`
@@ -602,6 +607,9 @@ pub fn origin(defaults: &Table, choices: &Choices) -> Option<Origin> {
     let id = origin_id(choices.race, choices.class, choices.background);
     let row = defaults.find_row("ID", &id.to_string())?;
     let blueprint = row.string("Template");
+    if blueprint.is_empty() || blueprint == "****" {
+        return None;
+    }
     Some(Origin {
         id,
         label: row.string("Label").to_string(),
@@ -743,7 +751,7 @@ impl World {
     /// Spend the creation's talent and skill points of `hero` as the Talents and Skills screens do: one point per
     /// ability, taken from the candidates in table order (the talents the Talents page lists, [`talent_chain_members`]: the class's
     /// tree, then the weapon styles; and the skill chain), through the creation script's assign-ability event (branch 0). The
-    /// script checks the prerequisites; an ability it refuses is skipped. Returns (talents, skills) spent. The table order
+    /// selection skips abilities whose prerequisites are unmet. Returns (talents, skills) spent. The table order
     /// is a guess at the player's choice (see gaps/playthrough-blockers.md, pass 57).
     pub fn spend_starting_talents(&mut self, hero: ObjectId, class: u32) -> (i32, i32) {
         let (Some(abilities), Some(guitypes)) = (self.twoda("abi_base"), self.twoda("guitypes"))
@@ -807,7 +815,7 @@ impl World {
                 break;
             }
             let before = self.creature_property(hero, pool, 0);
-            if self.chargen_event(hero, EventType::CHARGEN_ASSIGN_ABILITIES, &[ability, 0])
+            if self.assign_chargen_ability(hero, ability, false)
                 && self.creature_property(hero, pool, 0) < before
             {
                 spent += 1;
@@ -947,7 +955,8 @@ impl World {
         self.take_creation_destination(first_request)
     }
 
-    /// Manual creation and Quick Play pass different exit codes from the shipped movie.
+    /// The exit code tells the shipped script to generate a default hero, finish Quick Play,
+    /// or keep the selections completed in advanced creation.
     pub fn finish_origins_creation(
         &mut self,
         hero: ObjectId,
@@ -1029,20 +1038,83 @@ impl World {
             .unwrap_or_default()
     }
 
+    /// Apply a selection from character creation or level-up. The movie sends a negative ID when
+    /// undoing a purchase. Keep that sign for the script that spends or refunds the point.
+    pub fn assign_chargen_ability(
+        &mut self,
+        id: ObjectId,
+        selection: i32,
+        specialization: bool,
+    ) -> bool {
+        let Some(ability) = selection.checked_abs().filter(|&id| id > 0) else {
+            return false;
+        };
+        let owned = self.creature_ability_list(id);
+        let has_ability = owned.contains(&ability);
+        if (selection < 0) != has_ability {
+            return false;
+        }
+        if selection > 0 && !self.can_learn_ability(id, ability) {
+            return false;
+        }
+        self.chargen_event(
+            id,
+            EventType::CHARGEN_ASSIGN_ABILITIES,
+            &[selection, i32::from(specialization)],
+        )
+    }
+
+    /// The level whose points are being spent. Level-up grants the next level's points before it
+    /// commits the level to the creature, and character creation uses the creature's current level.
+    pub fn ability_learning_level(&mut self, id: ObjectId) -> f32 {
+        let level = self.creature_property(id, LEVEL, 1);
+        let cap = self.rules.tables().level_cap() as f32;
+        if self.game.int(id, "CanLevelUp") != 0 && level < cap {
+            level + 1.0
+        } else {
+            level
+        }
+    }
+
+    pub(crate) fn can_learn_ability(&mut self, id: ObjectId, ability: i32) -> bool {
+        let level = self.ability_learning_level(id);
+        self.ability_prerequisites_met_at_level(id, ability, level)
+    }
+
     /// Whether creature `id` meets the prerequisites of ability `ability` (an `abi_base` row): `PrereqLevel` at most its level,
     /// `PrereqAbility` held (when set), and its `PrereqAttribute` base at least `PrereqAttValue`.
     /// The native eligibility routine reads the replicated base at 0x71a230.
     /// 0x71e534 fills this field with the property base from 0x6436b0.
     pub fn ability_prerequisites_met(&mut self, id: ObjectId, ability: i32) -> bool {
+        let level = self.creature_property(id, LEVEL, 1);
+        self.ability_prerequisites_met_at_level(id, ability, level)
+    }
+
+    fn ability_prerequisites_met_at_level(&mut self, id: ObjectId, ability: i32, level: f32) -> bool {
         let Some(abilities) = self.twoda("abi_base") else {
             return false;
         };
         let Some(row) = abilities.find_row("ID", &ability.to_string()) else {
             return false;
         };
-        let level = self.creature_property(id, crate::rules::tables::LEVEL, 1);
+        let owned = self.creature_ability_list(id);
+        self.ability_row_prerequisites_met(id, row, &owned, level)
+    }
+
+    /// Check an already resolved ability row using the creature's held abilities and learning level.
+    pub fn ability_row_prerequisites_met(
+        &mut self,
+        id: ObjectId,
+        row: Row<'_>,
+        owned: &[i32],
+        level: f32,
+    ) -> bool {
+        let prereq = row.int("PrereqAbility");
+        if row.int("PrereqLevel") as f32 > level || (prereq > 0 && !owned.contains(&prereq)) {
+            return false;
+        }
         let attribute = row.int("PrereqAttribute");
-        let attribute_ok = attribute <= 0 || {
+        attribute <= 0 || {
             let creation_base = self
                 .game
                 .awakening_creation_attributes
@@ -1056,11 +1128,7 @@ impl World {
                 self.creature_property(id, attribute, crate::rules::PROPERTY_BASE)
             });
             base >= row.int("PrereqAttValue") as f32
-        };
-        let prereq = row.int("PrereqAbility");
-        row.int("PrereqLevel") as f32 <= level
-            && attribute_ok
-            && (prereq <= 0 || self.creature_ability_list(id).contains(&prereq))
+        }
     }
 
     /// Give creature `id` the ability `ability` (what AddAbility does), once.
@@ -1367,7 +1435,7 @@ mod tests {
 
     #[test]
     fn the_origin_comes_from_the_defaults_table() {
-        let text = b"2DA V2.0\n\n   ID   Label StartArea StartWP Template DefaultNameMale DefaultNameFemale LastName Ability\n0 3105 Noble bhn100ar_castle_cousland bhn100wp_start default_hm_noble.utc 245272 245273 363652 617\n";
+        let text = b"2DA V2.0\n\n   ID   Label StartArea StartWP Template DefaultNameMale DefaultNameFemale LastName Ability\n0 0 **** **** **** **** 0 0 0 0\n1 3105 Noble bhn100ar_castle_cousland bhn100wp_start default_hm_noble.utc 245272 245273 363652 617\n";
         let table = Table::parse(text).unwrap();
         let choices = Choices {
             race: 3,
@@ -1375,6 +1443,7 @@ mod tests {
             background: 5,
             ..Choices::default()
         };
+        assert!(origin(&table, &Choices::default()).is_none());
         let origin = origin(&table, &choices).unwrap();
         assert_eq!(origin.start_area, "bhn100ar_castle_cousland");
         assert_eq!(origin.template, "default_hm_noble");
@@ -1919,6 +1988,73 @@ mod tests {
                 .any(|(slot, r)| *slot == 4 && r == "gen_im_cth_com_a01"),
             "worn: {worn:?}"
         );
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn origins_creation_routes_to_the_selected_origin() {
+        use crate::{campaigns::Campaigns, script::funcs_m2da::TwoDaRegistry};
+
+        let game = std::path::PathBuf::from(std::env::var_os("DAO_PATH").expect("DAO_PATH"));
+        let campaigns = Campaigns::discover(&game);
+        let campaign = campaigns.campaign(MODULE_ORIGINS).unwrap();
+        let (resources, names) = campaigns.mount(&game, campaign).unwrap();
+        let resources = std::sync::Arc::new(resources);
+        let defaults = TwoDaRegistry::for_names(&names)
+            .merged(&resources, "background_defaults")
+            .unwrap();
+        let default_origin = origin(
+            &defaults,
+            &Choices {
+                race: RACE_HUMAN,
+                class: CLASS_WARRIOR,
+                background: 5,
+                ..Choices::default()
+            },
+        )
+        .unwrap();
+        let finish = |origin: &Origin, choices: &Choices, exit| {
+            let mut world = World::new(resources.clone());
+            world.set_resource_names(&names);
+            world.load_module(campaign).unwrap();
+            let hero = world.make_origin_hero(origin, choices.race, choices.class);
+            world.enter_module(hero);
+            world.finish_origins_creation(hero, exit)
+        };
+        let mut checked = 0;
+        for row in (0..defaults.row_count()).filter_map(|i| defaults.row(i)) {
+            let id = row.int("ID");
+            if id <= 0 {
+                continue;
+            }
+            let choices = Choices {
+                race: (id / 1000) as u32,
+                class: ((id % 1000) / 100) as u32,
+                background: (id % 100) as u32,
+                ..Choices::default()
+            };
+            let selected = origin(&defaults, &choices).expect("the origin row");
+            let destination = Some((selected.start_area.clone(), selected.start_waypoint.clone()));
+            assert_eq!(
+                finish(&selected, &choices, CHARGEN_EXIT_ADVANCED),
+                destination,
+                "advanced creation for {}",
+                selected.label
+            );
+            if choices.race == RACE_ELF && choices.class == CLASS_WARRIOR && choices.background == 1
+            {
+                assert_eq!(finish(&selected, &choices, CHARGEN_EXIT_BASIC), destination);
+                assert_eq!(
+                    finish(&selected, &choices, CHARGEN_EXIT_DEFAULT),
+                    Some((
+                        default_origin.start_area.clone(),
+                        default_origin.start_waypoint.clone()
+                    ))
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 12);
     }
 
     /// A new hero of each of the 12 origins wears what the original equips (pass 418). The creation script

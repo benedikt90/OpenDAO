@@ -88,7 +88,7 @@ fn mip_chains(textures: &[Texture], bc: bool, authored: &[bool]) -> Vec<Vec<(u32
     })
 }
 
-fn texture_levels(tex: &Texture, bc: bool) -> Vec<(u32, u32, Vec<u8>)> {
+pub(crate) fn texture_levels(tex: &Texture, bc: bool) -> Vec<(u32, u32, Vec<u8>)> {
     let Some(compressed) = &tex.compressed else {
         return mip_levels(tex.width, tex.height, &tex.rgba);
     };
@@ -216,7 +216,7 @@ impl SharedBuffers {
 }
 
 /// Create the RGBA8 texture of `tex`, with its levels `mips` (level 0 first), and fill it.
-fn upload_rgba(
+pub(crate) fn upload_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tex: &Texture,
@@ -936,17 +936,35 @@ fn eye_of(view_proj: &Mat4) -> Vec3 {
     -(rows.inverse() * Vec3::new(r0.w, r1.w, r3.w))
 }
 
-// A broad bounce can cover a view without being the fixture near its centre. Retaining a
-// previously selected source gives it a small margin against flicker and camera movement.
-fn local_light_score(light: &PointLightSource, view_proj: Mat4, eye: Vec3, retained: bool) -> f32 {
-    let clip = view_proj * light.position.extend(1.0);
-    let screen_weight = if clip.w > 1e-4 {
-        let ndc = clip.truncate() / clip.w;
-        1.0 / (1.0 + 2.0 * (ndc.x * ndc.x + ndc.y * ndc.y))
-    } else {
-        0.1
-    };
-    light.color.max_element().sqrt() * screen_weight / (1.0 + light.position.distance(eye))
+fn local_shadow_reaches_view(
+    light: &PointLightSource,
+    indoor_anchor: Option<Vec3>,
+    camera: &Frustum,
+) -> bool {
+    indoor_anchor.map_or_else(
+        || camera.intersects_sphere(light.position, light.radius),
+        |anchor| light.position.distance_squared(anchor) < light.radius * light.radius,
+    )
+}
+
+// Outdoors, prefer fixtures near the view. In a room, the shadow budget follows the
+// controlled actor so turning in place does not swap the lights that cast its shadows.
+fn local_light_score(
+    light: &PointLightSource,
+    view_proj: Option<Mat4>,
+    focus: Vec3,
+    retained: bool,
+) -> f32 {
+    let screen_weight = view_proj.map_or(1.0, |view_proj| {
+        let clip = view_proj * light.position.extend(1.0);
+        if clip.w > 1e-4 {
+            let ndc = clip.truncate() / clip.w;
+            1.0 / (1.0 + 2.0 * (ndc.x * ndc.x + ndc.y * ndc.y))
+        } else {
+            0.1
+        }
+    });
+    light.color.max_element().sqrt() * screen_weight / (1.0 + light.position.distance(focus))
         * if retained { 1.2 } else { 1.0 }
 }
 
@@ -966,7 +984,7 @@ fn indoor_display_gain(lighting: &Lighting) -> f32 {
     if !mean.is_finite() || mean <= 0.0 {
         return 1.0;
     }
-    (0.18 / mean).clamp(1.0, 2.5).powf(1.0 / 2.2)
+    (0.18 / mean).max(1.0).powf(1.0 / 2.2).min(1.15)
 }
 
 impl CameraUniform {
@@ -1204,6 +1222,7 @@ pub struct Renderer {
     nearest_character_probe: Cell<bool>,
     /// The area's bloom pass (see `bloom.rs`); off with `ORIGINS_BLOOM=0`.
     bloom: crate::bloom::Bloom,
+    fade_vision: std::cell::OnceCell<crate::fade_vision::FadeVision>,
     bloom_enabled: bool,
     /// The gamma curve of the main view (see `gamma.rs`): the scene is drawn into its frame when the gamma is not the
     /// identity, and the curve writes the frame to the target.
@@ -1270,6 +1289,7 @@ pub struct GpuScene {
     /// Light for the lightmapped draws, written with the camera on every [`Renderer::draw`].
     lighting: Lighting,
     colour_curve: Option<std::sync::Arc<[[f32; 4]; 256]>>,
+    fade_masks: Option<[usize; 2]>,
     /// The point lights of the scene (see [`Scene::points`]), written with the camera.
     points: Vec<PointLightSource>,
     flicker_params: Vec<crate::scene::LightFlickerParams>,
@@ -2154,6 +2174,7 @@ impl Renderer {
                 std::env::var("ORIGINS_CHARACTER_PROBE_BLEND").as_deref() == Ok("0"),
             ),
             bloom: crate::bloom::Bloom::new(&gpu.device, color_format),
+            fade_vision: std::cell::OnceCell::new(),
             bloom_enabled: std::env::var("ORIGINS_BLOOM").map_or(true, |v| v != "0"),
             gamma: crate::gamma::Curve::new(&gpu.device, color_format),
             panel_blur: crate::panel_blur::PanelBlur::new(&gpu.device, color_format),
@@ -2245,7 +2266,9 @@ impl Renderer {
     pub fn needs_offscreen_shadow_poses(&self, scene: &GpuScene) -> bool {
         self.shadows.local_enabled
             || (self.shadows.enabled
-                && (self.indoor_shadow_enabled || scene.lighting.sun_color.length_squared() > 0.0))
+                && (self.indoor_shadow_enabled
+                    || !self.actor_contacts.borrow().is_empty()
+                    || scene.lighting.sun_color.length_squared() > 0.0))
     }
 
     /// Build conservative shadow-caster regions from this frame's camera and current lights.
@@ -2268,30 +2291,16 @@ impl Renderer {
             ) {
                 regions.sun.extend(fit.vp.into_iter().map(Frustum::new));
             } else if scene.lighting.sun_color.length_squared() <= 0.0 {
-                if self.indoor_shadow_enabled {
-                    // The legacy focus direction is selected later in the frame and can
-                    // replace the shared map when the latter is unavailable.
+                if let Some((fit, _)) = self.actor_shadow_fit(scene) {
+                    regions.indirect.push(Frustum::new(fit.vp[0]));
+                } else if self.indoor_shadow_enabled {
+                    // The legacy focus direction is selected later in the frame.
                     regions.all = true;
-                }
-                if self.shadows.local_enabled {
-                    let mut indirect = scene.lighting;
-                    indirect.sun_to = Vec3::new(0.35, -0.25, 1.0).normalize();
-                    indirect.sun_color = Vec3::ONE;
-                    if let Some(fit) = shadow::fit(
-                        view_proj,
-                        &indirect,
-                        &scene.bounds,
-                        shadow::SPLIT_DISTANCE,
-                        self.shadows.blend_half_width,
-                    ) {
-                        regions
-                            .indirect
-                            .extend(fit.vp.into_iter().map(Frustum::new));
-                    }
                 }
             }
         }
         if self.shadows.local_enabled {
+            let anchor = self.indoor_shadow_anchor(scene);
             let override_points = self.point_override.borrow();
             let layers = self.layers.borrow();
             for light in override_points
@@ -2304,9 +2313,7 @@ impl Renderer {
                     && light.radius.is_finite()
                     && light.radius > 0.15
                     && light.color.max_element() > 0.0
-                    && regions
-                        .camera
-                        .intersects_sphere(light.position, light.radius)
+                    && local_shadow_reaches_view(light, anchor, &regions.camera)
                 {
                     regions.lights.push((light.position, light.radius));
                 }
@@ -2325,6 +2332,43 @@ impl Renderer {
             );
         }
         regions
+    }
+
+    fn indoor_shadow_anchor(&self, scene: &GpuScene) -> Option<Vec3> {
+        if scene.lighting.sun_color.length_squared() > 0.0 {
+            return None;
+        }
+        self.actor_contacts
+            .borrow()
+            .first()
+            .map(|&[x, y, z, _]| Vec3::new(x, y, z))
+    }
+
+    /// Contact positions are ordered around the controlled actor, so turning the camera
+    /// cannot switch the room light or move the projection off its receivers.
+    fn actor_shadow_fit(&self, scene: &GpuScene) -> Option<(shadow::Fit, Option<usize>)> {
+        let contacts = self.actor_contacts.borrow();
+        let &[x, y, z, _] = contacts.first()?;
+        let focus = Vec3::new(x, y, z);
+        let overridden = self.point_override.borrow();
+        let lights = overridden.as_deref().unwrap_or(&scene.points);
+        let selected = if self.shadows.local_enabled
+            && std::env::var("ORIGINS_MULTI_ACTOR_SHADOWS").as_deref() != Ok("0")
+        {
+            shadow::interior_light(lights, focus, self.indoor_shadow_light.get())
+        } else {
+            None
+        };
+        let light_to = if let Some(light) = selected.map(|i| lights[i]) {
+            let offset = light.position - focus;
+            let weight = (1.0 - offset.length() / light.radius).clamp(0.0, 0.65);
+            Vec3::Z
+                .lerp(offset.normalize_or_zero(), weight)
+                .normalize_or_zero()
+        } else {
+            Vec3::Z
+        };
+        shadow::fit_actor_contacts(&contacts, light_to).map(|fit| (fit, selected))
     }
 
     /// Supply grounded actor positions for the baked-light footprint approximation.
@@ -2794,6 +2838,7 @@ impl Renderer {
             terrain_lod,
             lighting: scene.lighting,
             colour_curve: scene.colour_curve.clone(),
+            fade_masks: scene.fade_masks,
             points: scene.points.clone(),
             flicker_params: scene.point_flicker.clone(),
             flicker: RefCell::new((
@@ -2826,6 +2871,11 @@ impl Renderer {
     /// costs nothing else. Used for the models of objects out of view.
     pub fn set_hidden(&self, scene: &GpuScene, index: usize, hidden: bool) {
         scene.draws[index].hidden.set(hidden);
+    }
+
+    /// Whether a draw was hidden by the host.
+    pub fn is_hidden(&self, scene: &GpuScene, index: usize) -> bool {
+        scene.draws[index].hidden.get()
     }
 
     /// Replace matrices `first..first + matrices.len()` of the palette of an uploaded scene,
@@ -3001,54 +3051,12 @@ impl Renderer {
         // In a sunless room, approximate the actor-following retail shadow with a shared
         // posed-mesh projection, confined to the floor near grounded actors. Enhanced
         // shadows tilt the projection toward an authored fixture when one is eligible.
-        let multi_actor = self.shadows.enabled
-            && fit.is_none()
-            && scene.lighting.sun_color.length_squared() <= 0.0
-            && !self.actor_contacts.borrow().is_empty();
-        if multi_actor {
-            let mut indirect = scene.lighting;
-            indirect.sun_to = Vec3::Z;
-            if self.shadows.local_enabled
-                && std::env::var("ORIGINS_MULTI_ACTOR_SHADOWS").as_deref() != Ok("0")
-            {
-                let contacts = self.actor_contacts.borrow();
-                if let Some(focus) = contacts
-                    .iter()
-                    .filter(|c| c[3] > 0.0)
-                    .map(|c| Vec3::new(c[0], c[1], c[2]))
-                    .min_by(|a, b| a.distance_squared(eye).total_cmp(&b.distance_squared(eye)))
-                {
-                    let selected = shadow::interior_light(
-                        shadow_lights,
-                        focus,
-                        self.indoor_shadow_light.get(),
-                    );
-                    self.indoor_shadow_light.set(selected);
-                    if let Some(light) = selected.map(|i| shadow_lights[i]) {
-                        let offset = light.position - focus;
-                        let weight = (1.0 - offset.length() / light.radius).clamp(0.0, 0.65);
-                        indirect.sun_to = Vec3::Z
-                            .lerp(offset.normalize_or_zero(), weight)
-                            .normalize_or_zero();
-                        if std::env::var_os("ORIGINS_INTERIOR_SHADOW_LOG").is_some() {
-                            eprintln!("interior shadow: actor {focus:?}, light {:?}, radius {}, direction {:?}", light.position, light.radius, indirect.sun_to);
-                        }
-                    }
-                }
+        if self.shadows.enabled && fit.is_none() && scene.lighting.sun_color.length_squared() <= 0.0
+        {
+            if let Some((actor_fit, selected)) = self.actor_shadow_fit(scene) {
+                self.indoor_shadow_light.set(selected);
+                fit = Some(actor_fit);
             }
-            indirect.sun_color = Vec3::ONE;
-            fit = shadow::fit(
-                view_proj,
-                &indirect,
-                &scene.bounds,
-                shadow::SPLIT_DISTANCE,
-                self.shadows.blend_half_width,
-            )
-            .map(|mut f| {
-                // Negative radius marks the multi-actor indirect mode.
-                f.interior_light = Some(glam::Vec4::new(0.0, 0.0, 0.0, -1.0));
-                f
-            });
         }
         // An optional directional approximation of one authored point light. Only use it in
         // sunless areas; the engine-faithful sun path and its static maps stay untouched.
@@ -3186,7 +3194,8 @@ impl Renderer {
         for &i in picks.iter().flatten().flatten().flatten() {
             picked[i] = true;
         }
-        let order = frame_lights(&all, &picked, eye);
+        let indoor_focus = self.indoor_shadow_anchor(scene);
+        let order = frame_lights(&all, &picked, indoor_focus.unwrap_or(eye));
         let mut slot = vec![None; all.len()];
         for (k, &i) in order.iter().enumerate() {
             slot[i] = Some(k);
@@ -3285,15 +3294,25 @@ impl Renderer {
             } else {
                 2
             };
-            let local_eye = layers.eye.unwrap_or_else(|| eye_of(&view_proj));
+            let local_focus =
+                indoor_focus.unwrap_or_else(|| layers.eye.unwrap_or_else(|| eye_of(&view_proj)));
+            let screen = indoor_focus.is_none().then_some(view_proj);
             let camera_frustum = Frustum::new(view_proj);
             let previous = self.local_shadow.get();
-            // A character rig is useful only when a visible character actually chose it.
-            // Preserve the renderer's existing light-domain and ownership decisions.
+            // Preserve per-actor light choices, including actors just out of view inside
+            // the room. They can still cast onto the visible floor.
             let posed = scene.posed.borrow();
             let mut character_picked = vec![false; points.len()];
             for (draw, pick) in scene.draws.iter().zip(&picks) {
-                if draw.influences.is_some() && draw.drawn(&camera_frustum, &posed) {
+                if draw.influences.is_none() {
+                    continue;
+                }
+                let relevant = if indoor_focus.is_some() {
+                    !draw.hidden.get() && draw.lod_visible()
+                } else {
+                    draw.drawn(&camera_frustum, &posed)
+                };
+                if relevant {
                     for original in pick.iter().flatten().flatten() {
                         if let Some(frame) = slot[*original] {
                             character_picked[frame] = true;
@@ -3312,7 +3331,7 @@ impl Renderer {
                         && l.position.is_finite()
                         && l.color.max_element() > 0.0
                         && (!l.characters_only || character_picked[*i])
-                        && camera_frustum.intersects_sphere(l.position, l.radius)
+                        && local_shadow_reaches_view(l, indoor_focus, &camera_frustum)
                         && (filter != "owned" || l.owner != 0)
                         && (filter != "unowned" || l.owner == 0)
                 })
@@ -3322,7 +3341,7 @@ impl Renderer {
                             && old.characters_only == l.characters_only
                             && old.position.distance(l.position) < 0.25
                     });
-                    let score = local_light_score(l, view_proj, local_eye, retained);
+                    let score = local_light_score(l, screen, local_focus, retained);
                     (i, l, score)
                 })
                 .collect();
@@ -3338,7 +3357,7 @@ impl Renderer {
                     chosen.push(*c);
                 }
                 // The other slot can serve a selected character rig or an unowned
-                // room fixture. Rank them by the same visible-source score so adding
+                // room fixture. Rank them by the same score so adding
                 // actor receivers does not unconditionally displace nearby fixtures.
                 if let Some(c) = candidates.iter().find(|c| {
                     c.1.owner == 0
@@ -3579,6 +3598,8 @@ impl Renderer {
             .as_ref()
             .filter(|_| gamma.is_some() && effects);
         let blur = gamma.and(self.motion_blur.get()).filter(|_| effects);
+        let fade = scene.lighting.fade_strength.zip(scene.fade_masks)
+            .filter(|_| effects && gamma.is_some());
         // The panel blur belongs to the main view, and is not a frame buffer effect of the area (see `panel_blur.rs`).
         let panel = gamma
             .map(|_| self.panel_blur_amount.get())
@@ -3587,6 +3608,7 @@ impl Renderer {
             || matrix.is_some()
             || authored_curve.is_some()
             || blur.is_some()
+            || fade.is_some()
             || panel.is_some())
         .then(|| exponent.unwrap_or(1.0));
         let through = curve.map(|_| self.gamma.scene_view(&gpu.device, size));
@@ -3665,6 +3687,14 @@ impl Renderer {
         if let (Some(exponent), Some(frame)) = (curve, through.as_ref()) {
             let blended = blur.map(|share| self.gamma.blend_previous(gpu, frame, size, share));
             let source = blended.as_ref().unwrap_or(frame);
+            let distorted = fade.map(|(strength, [saturation, ripple])| {
+                let time = self.animation_time.get()
+                    .unwrap_or_else(|| self.started.elapsed().as_secs_f32());
+                self.fade_vision.get_or_init(|| {
+                    crate::fade_vision::FadeVision::new(&gpu.device, self.color_format)
+                }).apply(gpu, source, [&scene._views[saturation], &scene._views[ripple]], size, strength, time)
+            });
+            let source = distorted.as_ref().unwrap_or(source);
             match panel {
                 // The curve writes into the second frame, which the blur passes carry to the target
                 Some(amount) => {
@@ -4294,7 +4324,7 @@ fn pipeline_for<'a>(set: &'a PipelineSet, draw: &GpuDraw) -> &'a wgpu::RenderPip
 }
 
 /// A render target of `size` with `samples` samples per pixel, as a view.
-fn target_view(
+pub(crate) fn target_view(
     gpu: &Gpu,
     size: (u32, u32),
     format: wgpu::TextureFormat,
@@ -5132,7 +5162,7 @@ mod tests {
                 glam::Vec4::W * 0.09,
             ); 3],
         );
-        assert!((indoor_display_gain(&light) - 2.0_f32.powf(1.0 / 2.2)).abs() < 1e-5);
+        assert!((indoor_display_gain(&light) - 1.15).abs() < 1e-5);
         light.sun_color = Vec3::ONE;
         assert_eq!(indoor_display_gain(&light), 1.0);
     }
@@ -7438,8 +7468,23 @@ mod tests {
             radius: 15.0,
             ..fixture
         };
-        let view = Mat4::IDENTITY;
-        assert!(Frustum::new(view).intersects_sphere(bounce.position, bounce.radius));
+        let view = Some(Mat4::IDENTITY);
+        let frustum = Frustum::new(Mat4::IDENTITY);
+        assert!(frustum.intersects_sphere(bounce.position, bounce.radius));
+        let offscreen_fixture = PointLightSource {
+            position: Vec3::new(10.0, 0.0, 0.5),
+            ..fixture
+        };
+        assert!(!local_shadow_reaches_view(&offscreen_fixture, None, &frustum));
+        assert!(local_shadow_reaches_view(
+            &offscreen_fixture,
+            Some(Vec3::new(10.0, 0.0, 0.0)),
+            &frustum,
+        ));
+        assert!(
+            local_light_score(&fixture, None, Vec3::ZERO, false)
+                > local_light_score(&bounce, None, Vec3::ZERO, false)
+        );
         assert!(
             local_light_score(&fixture, view, Vec3::ZERO, false)
                 > local_light_score(&bounce, view, Vec3::ZERO, false)

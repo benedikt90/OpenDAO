@@ -39,7 +39,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, CustomCursor, Fullscreen, Window, WindowId};
 
 use crate::audio::AppAudio;
 use crate::gui_manager::{trace_enabled, GuiManager, Requests};
@@ -591,7 +591,14 @@ fn load_world(
         }
         None => area_scene::hero_blueprint(rm),
     };
-    let scene = area_scene::build_instances(rm, &area, creature.as_ref(), &[])?;
+    let scene = area_scene::build_instances_as(
+        rm,
+        &area,
+        creature.as_ref(),
+        &[],
+        &area_scene::Appearances::default(),
+        Some(&world),
+    )?;
     let setup = play::Setup {
         rm: Arc::clone(rm),
         campaign: campaign.clone(),
@@ -657,6 +664,9 @@ struct Running {
     applied_video: Option<(bool, Option<(u32, u32)>)>,
     /// The multisample count last asked of the renderer (the window took the saved choice or the port's 4x at its start).
     applied_samples: u32,
+    /// The installed game cursors, with their last selected index.
+    cursors: Vec<Option<CustomCursor>>,
+    cursor_shown: Option<usize>,
 }
 
 impl Running {
@@ -807,6 +817,8 @@ struct Front {
     images: GameImages,
     /// The target's size in pixels. Pointer positions are in the same pixels.
     size: (u32, u32),
+    /// The window's physical pixels per logical point (one for offscreen runs).
+    hud_scale: f64,
     depth: wgpu::TextureView,
     /// The GUI screens: the start menu at the bottom, and whatever the GUI opens on top.
     screens: GuiManager,
@@ -865,6 +877,7 @@ impl Front {
             gui,
             images,
             size,
+            hud_scale: 1.0,
             depth,
             screens,
             world: None,
@@ -922,6 +935,7 @@ impl Front {
         }
         // The token observers of the screens on display (the save list is read through one)
         profile::time("screens update", || {
+            self.screens.set_viewport_scale(self.size, self.hud_scale);
             self.screens.deliver_tokens();
             self.screens.update(ms);
         });
@@ -929,6 +943,7 @@ impl Front {
         self.panel_fade = panel_fade_step(self.panel_fade, self.screens.book_open(), seconds);
         self.renderer.set_panel_blur(self.panel_fade);
         if let Some(world) = self.world.as_mut() {
+            world.play.set_hud_scale(self.hud_scale);
             if world.play.free_camera {
                 fly(&self.keys, self.speed, &mut world.camera, seconds);
             }
@@ -959,6 +974,8 @@ impl Front {
                 scene.release_cpu_copies();
                 world.cpu = scene;
             }
+        } else if let Some(audio) = self.audio.as_mut() {
+            audio.update_frontend(self.newgame.is_some(), seconds);
         }
         Control::Continue
     }
@@ -1372,6 +1389,11 @@ impl Front {
         });
         let class = origin.as_ref().map_or(1, |(_, _, class)| *class);
         let difficulty = self.option_difficulty();
+        let creation_exit = if made.is_some() {
+            chargen::CHARGEN_EXIT_ADVANCED
+        } else {
+            chargen::CHARGEN_EXIT_DEFAULT
+        };
         let hero = creature.as_ref().map(|creature| NewHero {
             creature,
             waypoint: "",
@@ -1379,7 +1401,7 @@ impl Front {
             class,
             name: "",
             difficulty,
-            creation_exit: 0,
+            creation_exit,
             awakening_creation: None,
         });
         match load_world(
@@ -1740,10 +1762,9 @@ impl Front {
     fn back_to_menu(&mut self) {
         if let Some(mut world) = self.world.take() {
             self.audio = world.play.take_audio();
-        }
-        if let Some(audio) = self.audio.as_mut() {
-            audio.stop_ambient();
-            audio.stop_music();
+            if let Some(audio) = self.audio.as_mut() {
+                audio.leave_world();
+            }
         }
         self.newgame = None;
         if let Err(e) = self.screens.set_base(START_MENU) {
@@ -1754,9 +1775,16 @@ impl Front {
 
     /// Escape or a click ends the movie that plays. True when the event was used that way.
     fn intro_event(&mut self, event: &WindowEvent) -> bool {
-        self.intro
-            .as_mut()
-            .is_some_and(|intro| intro.handle_event(event))
+        let Some(intro) = self.intro.as_mut().filter(|intro| intro.is_active()) else {
+            return false;
+        };
+        if intro.handle_event(event) {
+            return true;
+        }
+        // A movie owns input until it finishes; do not send unused keys or mouse events to
+        // the menu or world underneath it. Window lifecycle and redraw events still pass.
+        matches!(event, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+            | WindowEvent::CursorMoved { .. } | WindowEvent::MouseWheel { .. })
     }
 
     /// Whether the keys and the pointer go to the played game: it is shown, and no screen is open
@@ -1785,6 +1813,13 @@ impl Front {
     /// fly camera, and PrintScreen or F12 takes a screenshot (F11 opens the gallery, in `Play::key`). Other keys go to
     /// the top screen, or to the game.
     fn on_key(&mut self, code: KeyCode, pressed: bool) {
+        // A movie covers any underlying screen. Escape must stop both its picture and audio
+        // before that screen gets a chance to consume the key.
+        if pressed && code == KeyCode::Escape
+            && self.world.as_mut().is_some_and(|world| world.play.skip_cinematic_movie())
+        {
+            return;
+        }
         // A key the Controls tab waits for is the new input of its row, in the game as on the start menu
         if pressed {
             let in_game = self
@@ -1883,11 +1918,8 @@ impl Front {
             }
             return;
         }
-        let (Some(stage), Some(cursor)) = (self.screens.top_stage(), self.cursor) else {
-            return;
-        };
-        let (x, y) = Fit::new(stage, self.size).to_stage(cursor.0, cursor.1);
-        if let Some(player) = self.screens.top() {
+        if let (Some(cursor), Some(player)) = (self.cursor, self.screens.top()) {
+            let (x, y) = Fit::for_player(player, self.size).to_stage(cursor.0, cursor.1);
             if pressed {
                 player.mouse_down(x, y);
             } else {
@@ -1922,8 +1954,8 @@ impl Front {
                 }
             }
         }
-        if let (Some(stage), Some(player)) = (self.screens.top_stage(), self.screens.top()) {
-            let (sx, sy) = Fit::new(stage, self.size).to_stage(x, y);
+        if let Some(player) = self.screens.top() {
+            let (sx, sy) = Fit::for_player(player, self.size).to_stage(x, y);
             player.mouse_move(sx, sy);
         }
         self.cursor = Some((x, y));
@@ -1935,14 +1967,10 @@ impl Front {
         if !self.in_game() {
             // A GUI screen takes the wheel (a list scrolls with it): its movie gets the notches at the
             // pointer, as Flash's onMouseWheel (a positive delta is up, away from the user)
-            let (Some(stage), Some(cursor)) = (self.screens.top_stage(), self.cursor) else {
-                return;
-            };
-            let (x, y) = Fit::new(stage, self.size).to_stage(cursor.0, cursor.1);
             let notches = steps.round() as i32;
             if notches != 0 {
-                if let Some(player) = self.screens.top() {
-                    player.mouse_wheel(x, y, notches);
+                if let Some(cursor) = self.cursor {
+                    self.screens.wheel(cursor, self.size, notches);
                 }
             }
             return;
@@ -1970,6 +1998,7 @@ impl Front {
         self.size = (width.max(1), height.max(1));
         self.depth = depth_view(&self.gpu, self.size.0, self.size.1);
         let size = self.size;
+        self.screens.set_viewport_scale(size, self.hud_scale);
         if let Some(world) = self.world.as_mut() {
             world.play.set_size(size);
         }
@@ -2166,10 +2195,19 @@ impl App {
         publish_other_campaigns(&mut front.screens, &front.playable);
         front.fly = self.fly;
         front.format = format;
+        front.hud_scale = window.scale_factor();
         if let Some((audio, intro)) = self.media.take() {
             front.audio = Some(audio);
             front.intro = Some(intro);
         }
+        let cursors = self.rm.root().map(crate::cursor::load).unwrap_or_default()
+            .into_iter().map(|image| {
+                let image = image?;
+                let (w, h) = image.size;
+                let (x, y) = image.hotspot;
+                CustomCursor::from_rgba(image.rgba, w, h, x, y).ok()
+                    .map(|source| event_loop.create_custom_cursor(source))
+            }).collect();
         Ok(Running {
             window,
             surface,
@@ -2177,6 +2215,8 @@ impl App {
             front,
             applied_video: None,
             applied_samples: samples,
+            cursors,
+            cursor_shown: None,
         })
     }
 
@@ -2188,6 +2228,7 @@ impl App {
         let Some(running) = self.running.as_mut() else {
             return;
         };
+        running.front.hud_scale = running.window.scale_factor();
         if let Some(script) = self.script.as_mut() {
             match script.tick(&mut running.front, now) {
                 Ok(Control::Continue) => {}
@@ -2207,6 +2248,32 @@ impl App {
             return;
         }
         running.apply_video();
+        let cinematic = running
+            .front
+            .intro
+            .as_ref()
+            .is_some_and(|intro| intro.is_active())
+            || (!running.front.screens.has_open()
+                && running
+                    .front
+                    .world
+                    .as_ref()
+                    .is_some_and(|world| world.play.cinematic_input_blocked()));
+        running.window.set_cursor_visible(!cinematic);
+        let wanted = if running.front.screens.has_open() {
+            running.front.screens.top_cursor().map(|name| crate::cursor::index(crate::cursor::shown(&name)))
+                .or(Some(crate::cursor::index("standard")))
+        } else {
+            running.front.world.as_ref().and_then(|world| world.play.cursor())
+                .or(Some(crate::cursor::index("standard")))
+        };
+        if wanted != running.cursor_shown {
+            running.cursor_shown = wanted;
+            match wanted.and_then(|i| running.cursors.get(i)).and_then(Option::clone) {
+                Some(cursor) => running.window.set_cursor(cursor),
+                None => running.window.set_cursor(CursorIcon::Default),
+            }
+        }
 
         let frame = match profile::time("acquire", || running.surface.get_current_texture()) {
             Ok(frame) => frame,
@@ -3175,6 +3242,52 @@ pub(crate) mod tests {
         front.start_area(name, "");
         let world = front.world.take().expect("the area starts");
         (world.play, world.cpu)
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH and a graphics adapter"]
+    fn skipping_the_dalish_opening_reaches_the_hunters_without_a_click() {
+        let mut front = test_front().expect("DAO_PATH");
+        crate::video::skip_by_default(false);
+        front.begin_character_creation(chargen::MODULE_ORIGINS);
+        for (message, choice) in [
+            ("GUICharGen.CharGenSelectGender", chargen::GENDER_MALE),
+            ("GUICharGen.CharGenSelectRace", chargen::RACE_ELF),
+            ("GUICharGen.CharGenSelectClass", chargen::CLASS_WARRIOR),
+            ("GUICharGen.CharGenSelectBackground", 1),
+            ("GUICharGen.CharGenEnd", chargen::CHARGEN_EXIT_ADVANCED as u32),
+        ] {
+            front.screens.send_to(Some("chargen"), message,
+                &["0".into(), "0".into(), choice.to_string()]).unwrap();
+        }
+        front.run_new_game();
+        for (frames, expected) in [(120, "game_intro"), (80, "bed100cs_intro")] {
+            for _ in 0..frames {
+                front.advance(Duration::from_millis(u64::from(FRAME_MS)));
+            }
+            let world = front.world.as_mut().expect("new game");
+            let status = world.play.status("");
+            assert!(status.contains("area bed100ar_forest_clearing "), "{status}");
+            assert_eq!(world.play.current_cutscene().map(|cut| cut.name.as_str()), Some(expected));
+            front.on_key(KeyCode::Escape, true);
+            front.on_key(KeyCode::Escape, false);
+        }
+        // Wine skips the whole introduction and opens Tamlen’s next dialogue shot.
+        for _ in 0..120 {
+            front.advance(Duration::from_millis(u64::from(FRAME_MS)));
+        }
+        let world = front.world.as_ref().unwrap();
+        let playback = world.play.current_cutscene().expect("Tamlen speaking to the Warden");
+        assert_eq!(playback.name, "51666_intro_1");
+        assert!((1.5..2.5).contains(&playback.time), "live shot at {} s", playback.time);
+        let expected_replies = [51794, 51829, 51827, 51825];
+        for _ in 0..3000 {
+            front.advance(Duration::from_millis(u64::from(FRAME_MS)));
+            if front.world.as_ref().unwrap().play.visible_reply_strrefs() == expected_replies {
+                return;
+            }
+        }
+        panic!("the hunters' four dialogue choices never became available after the second Escape");
     }
 
     #[test]
@@ -4286,7 +4399,7 @@ pub(crate) mod tests {
         let status = play.status("bhn100cr_father");
         // The global intro hands off to the Human Noble opening conversation,
         // which starts its own authored cutscene after the end script.
-        assert_eq!(play.current_cutscene_name(), Some("bhn100cs_intro"));
+        assert_eq!(play.current_cutscene().map(|cut| cut.name.as_str()), Some("bhn100cs_intro"));
         assert!(status.contains("dialogue true"), "{status}");
         assert!(status.contains("hero -39.9,-3.6"), "{status}");
         assert!(status.contains("difficulty 1"), "{status}");

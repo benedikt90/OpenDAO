@@ -228,6 +228,7 @@ fn record(world: &mut World, routine: &'static str, ctx: &FunctionContext<'_>) {
         if let [Variable::Int(step), Variable::Int(event), ..] = ctx.params.as_slice() {
             world.script.state.training_wait = Some((*step, *event));
         }
+        return;
     }
     world.game.requests.push(Request {
         routine,

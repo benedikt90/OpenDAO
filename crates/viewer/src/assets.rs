@@ -239,7 +239,24 @@ fn load_room_scene_with_loader(mut loader: Loader<'_>, resref: &str) -> Result<S
     let mut scene = loader.finish(draws);
     scene.terrain_lod = terrain_lod;
     scene.lighting = lighting_for(rm, Some(resref));
+    bind_fade_masks(rm, &mut scene);
     Ok(scene)
+}
+
+/// Bind both area vision masks only in scenes that use them.
+fn bind_fade_masks(rm: &ResMan, scene: &mut Scene) {
+    if scene.lighting.fade_strength.is_none() {
+        return;
+    }
+    let (Ok(saturation), Ok(distortion)) = (
+        decode_texture(rm, "fadesaturatemask"),
+        decode_texture(rm, "fadeeffectmask"),
+    ) else {
+        return;
+    };
+    let first = scene.textures.len();
+    scene.textures.extend([saturation, distortion]);
+    scene.fade_masks = Some([first, first + 1]);
 }
 
 /// The RML layouts of a room that are drawn: `<room>`, `<room>_0` and `<room>_1`, those that
@@ -402,6 +419,7 @@ pub fn lighting_for(rm: &ResMan, environment: Option<&str>) -> Lighting {
                 light.char_sun_color = found.char_sun.unwrap_or(Vec3::ZERO) * sun_scale;
                 light.bloom = found.bloom;
                 light.grade = found.grade;
+                light.fade_strength = found.fade_strength;
                 if let Some((inputs, to_sun)) = found.sky {
                     light.sky = crate::sky::SkyParams::new(&inputs, to_sun, 1.0);
                     light.sky_inputs = Some((inputs, to_sun));
@@ -587,6 +605,7 @@ struct EnvLight {
     bloom: Option<crate::bloom::BloomParams>,
     /// The `da_hsvmatrix` entry as a colour matrix.
     grade: Option<crate::gamma::ColourMatrix>,
+    fade_strength: Option<f32>,
 }
 
 /// The light of ARL `environment`. A missing ARL gives no light.
@@ -642,6 +661,10 @@ fn read_env_light(rm: &ResMan, environment: &str) -> Result<EnvLight> {
     light.sky = read_sky_inputs(&top)?.map(|inputs| (inputs, to_sun));
     light.bloom = read_bloom(&top)?;
     light.grade = read_grade(&top)?;
+    light.fade_strength = fbe_params(&top, "da_fade")?.map(|params| {
+        params.iter().find(|(name, _)| name.eq_ignore_ascii_case("BlurStrength"))
+            .map_or(-3.5, |(_, value)| *value)
+    });
     Ok(light)
 }
 
@@ -2256,6 +2279,7 @@ impl<'a> Loader<'a> {
                         .and_then(|name| self.texture(name))
                         .unwrap_or(WHITE_TEXTURE)
                 };
+                configure_emitter_uv(self.rm, &mut emitter);
                 self.emitters.push(EmitterSource {
                     transform: world,
                     emitter,
@@ -2881,6 +2905,44 @@ fn pack_distortion_texture_sliced(
         height: warp.height,
         rgba,
         compressed: None,
+    }
+}
+
+/// Select the UV addressing used by the emitter material's shader. Plain VFX shaders sample
+/// the whole texture even when the emitter retains old contact-sheet dimensions.
+pub fn configure_emitter_uv(rm: &ResMan, emitter: &mut render::model_dragonage::Emitter) {
+    if emitter.flipbook_type == 2 {
+        return; // Volume textures use the stacked slice coordinates.
+    }
+    let name = base_name(&emitter.material);
+    let data = rm.get(name, MAO).ok()
+        .and_then(|bytes| MaterialData::parse(&bytes).ok())
+        .or_else(|| {
+            let ty = aurora::filetype::from_extension("mal")?;
+            let bytes = rm.get(base_name(&emitter.material_library), ty).ok()?;
+            MaterialData::from_library(&bytes, name)
+        });
+    if let Some(data) = data {
+        if data.material.eq_ignore_ascii_case("vfx.mat")
+            && particle_semantic_uses_sheet(&data.default_semantic) == Some(false) {
+            emitter.flipbook_rows = 1;
+            emitter.flipbook_columns = 1;
+        }
+    }
+}
+
+fn particle_semantic_uses_sheet(semantic: &str) -> Option<bool> {
+    let semantic = semantic.to_ascii_lowercase();
+    if semantic.contains("contactsheet") || semantic.contains("voltex")
+        || matches!(semantic.as_str(), "blend_atm" | "alternatedecalblend" | "alternatedecaladdv")
+    {
+        return Some(true);
+    }
+    match semantic.as_str() {
+        "opaque" | "addv" | "blend" | "blend_dba" | "additive_dba" | "sorted" | "wireframe"
+        | "chunky" | "chunkyblend" | "chunkyaddv" | "chunkyscroll" | "chunkyscrollblend"
+        | "chunkyscrolladdv" => Some(false),
+        _ => None, // Keep the authored settings when the shader is unknown.
     }
 }
 
@@ -3580,6 +3642,7 @@ impl<'a> SceneBuilder<'a> {
             .collect();
         scene.bounds = bounds;
         scene.lighting = lighting;
+        bind_fade_masks(rm, &mut scene);
         scene.palette = palette;
         scene.poses = poses;
         Ok(BuiltScene {
@@ -3709,7 +3772,8 @@ fn marker_draw(texture: usize, center: Vec3, half: f32) -> Draw {
         eye: [0.0; 4],
         falloff: crate::scene::DEFAULT_FALLOFF,
         reflection: crate::scene::DEFAULT_REFLECTION,
-        cast_shadow: true,
+        // A diagnostic marker must never contribute to scene lighting.
+        cast_shadow: false,
         receive_shadow: true,
         normal: None,
         specular: None,
@@ -3736,6 +3800,17 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vfx_shader_semantics_select_the_correct_uv_mode() {
+        use super::particle_semantic_uses_sheet as uses_sheet;
+        for name in ["Addv", "Blend", "ChunkyScrollAddv", "Blend_DBA"] {
+            assert_eq!(uses_sheet(name), Some(false), "{name}");
+        }
+        for name in ["ContactSheetAddv", "Blend_Atm", "AlternateDecalAddv", "ChunkyContactSheetBlend", "ChunkyVolTexAddv"] {
+            assert_eq!(uses_sheet(name), Some(true), "{name}");
+        }
+        assert_eq!(uses_sheet("UnknownShader"), None);
+    }
     #[test]
     #[ignore = "needs DAO_PATH"]
     fn shipped_sword_distortion_keeps_its_maps_and_parameters() {
@@ -3800,6 +3875,7 @@ mod tests {
             eye: glam::vec3(-57.092453, 40.986137, 2.187471),
             yaw: 80.961412_f32.to_radians(),
             pitch: (-5.000133_f32).to_radians(),
+            roll: 0.0,
             fov_y: 59.999954_f32.to_radians(),
             near: 0.15,
             far: 4000.0,
