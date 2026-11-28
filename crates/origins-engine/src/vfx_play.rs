@@ -940,6 +940,16 @@ fn prewarm_area_emitter(emitter: &mut particles::Emitter) {
 }
 
 impl VfxPlay {
+    /// Visible particle bounds from this actor's appearance effect. Ordinary attack,
+    /// status and environment effects are excluded from creature picking.
+    pub fn appearance_particles(&self, actor: ObjectId) -> impl Iterator<Item = (Vec3, f32)> + '_ {
+        let id = self.appearance_requests.get(&actor).and_then(|&(_, _, id)| id);
+        self.sims
+            .iter()
+            .filter(move |sim| id.is_some() && sim.owner == id && sim.emitter.fade() > 0.05)
+            .flat_map(|sim| sim.emitter.pick_spheres())
+    }
+
     /// Take the area of a new scene: its placed emitters start at the next frame, and the effects
     /// of the old area end.
     pub fn enter_area(&mut self, scene: &Scene) {

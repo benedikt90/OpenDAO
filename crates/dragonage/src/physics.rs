@@ -578,6 +578,18 @@ pub struct PlaceableShape {
 }
 
 impl PlaceableShape {
+    /// The nearest hit along a normalized ray, independent of whether this shape blocks movement.
+    pub(crate) fn ray_distance(&self, origin: Vec3, direction: Vec3) -> Option<f32> {
+        self.primitives
+            .iter()
+            .filter_map(|primitive| primitive.ray(origin, direction))
+            .chain(self.triangles.iter().filter_map(|triangle| {
+                ray_triangle(origin, direction, triangle)
+            }))
+            .map(|(distance, _)| distance)
+            .min_by(f32::total_cmp)
+    }
+
     /// The axis-aligned box that holds the shape, in world space (lower and upper corner). None for an empty shape.
     /// The play view takes a placeable's box from its draws; this is the box of its collision, for a world with no
     /// scene.

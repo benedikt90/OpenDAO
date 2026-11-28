@@ -902,6 +902,7 @@ struct CameraUniform {
     probe_sh: [[[f32; 4]; 4]; MAX_PROBES * 3],
     /// Nearby actor contact footprints, xyz floor position, w radius (zero marks an unused slot).
     actor_contacts: [[f32; 4]; 16],
+    actor_shadow_projection: [[f32; 4]; 16],
 }
 
 /// `ORIGINS_NO_TERRAIN_LIGHT=1`: terrain takes no point lights (the state before pass 296), for comparing.
@@ -1096,6 +1097,7 @@ impl CameraUniform {
             point_owner,
             probe_sh,
             actor_contacts: [[0.0; 4]; 16],
+            actor_shadow_projection: [[0.0; 4]; 16],
         }
     }
 }
@@ -1186,7 +1188,7 @@ pub struct Renderer {
     indoor_shadow_focus: Cell<Option<usize>>,
     indoor_shadow_light: Cell<Option<usize>>,
     local_shadow: Cell<[Option<(PointLightSource, [Mat4; 6])>; 2]>,
-    actor_contacts: RefCell<Vec<[f32; 4]>>,
+    actor_contacts: RefCell<Vec<(u32, [f32; 4])>>,
     pub(crate) sampler: wgpu::Sampler,
     /// The sampler of the probes' cube maps: linear, between levels too, clamped at the edges.
     cube_sampler: wgpu::Sampler,
@@ -2291,7 +2293,7 @@ impl Renderer {
             ) {
                 regions.sun.extend(fit.vp.into_iter().map(Frustum::new));
             } else if scene.lighting.sun_color.length_squared() <= 0.0 {
-                if let Some(fit) = self.actor_shadow_fit(scene) {
+                if let Some(fit) = self.actor_shadow_fit() {
                     regions.indirect.push(Frustum::new(fit.vp[0]));
                 } else if self.indoor_shadow_enabled {
                     // The legacy focus direction is selected later in the frame.
@@ -2341,31 +2343,18 @@ impl Renderer {
         self.actor_contacts
             .borrow()
             .first()
-            .map(|&[x, y, z, _]| Vec3::new(x, y, z))
+            .map(|&(_, [x, y, z, _])| Vec3::new(x, y, z))
     }
 
-    /// Contact positions are ordered around the controlled actor, so turning the camera
-    /// cannot switch the room light or move the projection off its receivers.
-    fn actor_shadow_fit(&self, scene: &GpuScene) -> Option<shadow::Fit> {
+    /// Keep the indoor projection vertical in map space. Each actor's vertices are
+    /// sheared in the shadow pass using the lights at that actor's position.
+    fn actor_shadow_fit(&self) -> Option<shadow::Fit> {
         let contacts = self.actor_contacts.borrow();
-        let &[x, y, z, radius] = contacts.first()?;
-        let light_to = if self.shadows.local_enabled
-            && std::env::var("ORIGINS_MULTI_ACTOR_SHADOWS").as_deref() != Ok("0")
-        {
-            let overridden = self.point_override.borrow();
-            shadow::interior_contact_direction(
-                overridden.as_deref().unwrap_or(&scene.points),
-                Vec3::new(x, y, z),
-                (radius * 2.0).clamp(0.45, 1.1),
-            )
-        } else {
-            Vec3::Z
-        };
-        shadow::fit_actor_contacts(&contacts, light_to)
+        shadow::fit_actor_contacts(contacts.iter().map(|&(_, foot)| foot), Vec3::Z)
     }
 
-    /// Supply grounded actor positions for the baked-light footprint approximation.
-    pub fn set_actor_contacts(&self, contacts: Vec<[f32; 4]>) {
+    /// Supply grounded positions and their draw picking IDs for the indoor shadow pass.
+    pub fn set_actor_contacts(&self, contacts: Vec<(u32, [f32; 4])>) {
         *self.actor_contacts.borrow_mut() = contacts;
     }
 
@@ -3041,12 +3030,11 @@ impl Renderer {
         } else {
             None
         };
-        // In a sunless room, approximate the actor-following retail shadow with a shared
-        // posed-mesh projection, confined to the floor near grounded actors. Enhanced
-        // shadows tilt the projection toward an authored fixture when one is eligible.
+        // In a sunless room, project the grounded actors into one depth map, with
+        // each silhouette directed by the lights that reach its own contact point.
         if self.shadows.enabled && fit.is_none() && scene.lighting.sun_color.length_squared() <= 0.0
         {
-            fit = self.actor_shadow_fit(scene);
+            fit = self.actor_shadow_fit();
         }
         // An optional directional approximation of one authored point light. Only use it in
         // sunless areas; the engine-faithful sun path and its static maps stay untouched.
@@ -3223,12 +3211,18 @@ impl Renderer {
                 0.0
             };
         if self.actor_contacts_enabled() {
-            for (dst, src) in camera
-                .actor_contacts
-                .iter_mut()
-                .zip(self.actor_contacts.borrow().iter())
-            {
-                *dst = *src;
+            let contacts = self.actor_contacts.borrow();
+            let directed = fit.as_ref().is_some_and(shadow::Fit::actor_projection)
+                && std::env::var("ORIGINS_MULTI_ACTOR_SHADOWS").as_deref() != Ok("0");
+            for (i, &(id, foot)) in contacts.iter().take(camera.actor_contacts.len()).enumerate() {
+                camera.actor_contacts[i] = foot;
+                let [x, y, z, radius] = foot;
+                let shear = if directed {
+                    shadow::interior_shadow_shear(shadow_lights, Vec3::new(x, y, z), radius)
+                } else {
+                    glam::Vec2::ZERO
+                };
+                camera.actor_shadow_projection[i] = [shear.x, shear.y, z, id as f32];
             }
             static LOGGED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -3236,7 +3230,8 @@ impl Renderer {
                 && camera.actor_contacts[0][3] > 0.0
                 && !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed)
             {
-                for foot in camera.actor_contacts.iter().filter(|f| f[3] > 0.0) {
+                for (i, foot) in camera.actor_contacts.iter().enumerate().filter(|(_, f)| f[3] > 0.0) {
+                    eprintln!("contact projection: {foot:?} {:?}", camera.actor_shadow_projection[i]);
                     for draw in &scene.draws {
                         let b = draw.world.get();
                         if draw.influences.is_none()

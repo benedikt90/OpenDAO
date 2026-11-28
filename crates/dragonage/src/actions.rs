@@ -828,7 +828,7 @@ impl World {
     /// MoveToLocation keeps running but its goal parameters (vectors 0 and 1 of the command's block) take the new place,
     /// with the flags int 3 = 1, int 1 = 1, int 6 = 0 (`0x761042` to `0x761097`); the port clears the route so the next
     /// step plans from where the walker stands. `fast` is the run/walk choice. False for a head that is not a walk.
-    pub(crate) fn retarget_walk(&mut self, owner: ObjectId, goal: Vec3, fast: bool) -> bool {
+    pub fn retarget_walk(&mut self, owner: ObjectId, goal: Vec3, fast: bool) -> bool {
         let Some(head) = self.current_command(owner) else {
             return false;
         };
@@ -2487,6 +2487,22 @@ impl World {
                 mesh.set_placeable_shape(id, min, max, blocks, door, openable, shape);
             }
         }
+    }
+
+    /// The authored PHY hit of an active, usable placeable along a normalized cursor ray.
+    pub fn placeable_interaction_hit(
+        &self,
+        id: ObjectId,
+        origin: Vec3,
+        direction: Vec3,
+    ) -> Option<f32> {
+        self.object(id).filter(|o| o.active && o.usable)?;
+        self.actions
+            .placeable_boxes
+            .get(&id)?
+            .4
+            .as_ref()?
+            .ray_distance(origin, direction)
     }
 
     /// Whether `point` of the current area lies on a walkable cell; None when the area has no navmesh.

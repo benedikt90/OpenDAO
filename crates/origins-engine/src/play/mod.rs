@@ -532,6 +532,7 @@ struct Replaced {
     time: f32,
     weight: f32,
     since: f32,
+    dialogue: bool,
 }
 
 /// Seconds a state takes to blend in, and out at its end.
@@ -605,9 +606,46 @@ impl Acting {
 }
 
 /// The locomotion state of a creature, the hero included.
+#[derive(Clone, Copy)]
+struct MovementSample {
+    position: [f32; 3],
+    orientation: [f32; 4],
+}
+
+impl MovementSample {
+    fn of(object: &dragonage::world::Object) -> Self {
+        Self {
+            position: object.position,
+            orientation: object.orientation,
+        }
+    }
+
+    fn between(self, current: Self, fraction: f32) -> Self {
+        let before = Vec3::from(self.position);
+        let after = Vec3::from(current.position);
+        // A placement, snap across floors or area transition must take effect immediately.
+        let distance = before.distance(after);
+        if !(1e-5..0.65).contains(&distance) || fraction >= 1.0 {
+            return current;
+        }
+        let start = glam::Quat::from_array(self.orientation).normalize();
+        let end = glam::Quat::from_array(current.orientation).normalize();
+        Self {
+            position: before.lerp(after, fraction).to_array(),
+            orientation: if start.is_finite() && end.is_finite() {
+                start.slerp(end, fraction).to_array()
+            } else {
+                current.orientation
+            },
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Loco {
     last: Option<Vec3>,
+    /// The last simulation interval, for presenting motion at the display frame rate.
+    step: Option<(MovementSample, MovementSample)>,
     /// 0 is the idle, 1 the walk or run.
     blend: f32,
     /// Metres walked, which sets the phase of the cycle.
@@ -625,6 +663,12 @@ struct Loco {
 }
 
 impl Loco {
+    fn present(&self, current: MovementSample, fraction: f32) -> MovementSample {
+        self.step
+            .filter(|(_, after)| after.position == current.position && after.orientation == current.orientation)
+            .map_or(current, |(before, _)| before.between(current, fraction))
+    }
+
     /// Record the creature's position `here` at play time `now`. Returns the distance moved since
     /// the last call and whether the creature is moving (see `moving_until`).
     fn observe(&mut self, here: Vec3, now: f32) -> (f32, bool) {

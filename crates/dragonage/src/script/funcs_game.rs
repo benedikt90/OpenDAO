@@ -693,6 +693,17 @@ fn set_follower_state(world: &mut World, ctx: &mut FunctionContext<'_>) -> Resul
             {
                 return Ok(());
             }
+            // Party members without an explicit area are treated as being in the current area.
+            // A present creature stays there when a script dismisses it. Follow-up script lookups
+            // and combat still need to see it after it loses party membership.
+            if let Some(area) = world.current_area().filter(|_| party.contains(&id)) {
+                if let Some(object) = world
+                    .object_mut(id)
+                    .filter(|o| o.active && o.area.is_none())
+                {
+                    object.area = Some(area);
+                }
+            }
         }
         2 | 3 | 5 if world.party_members().len() >= 2 => {}
         _ => return Ok(()),
@@ -3472,6 +3483,53 @@ mod tests {
         assert_eq!(world.party_members(), vec![hero]);
         assert!(world.pool_members().is_empty());
         assert_eq!(follower_state(&mut world, friend), Variable::Int(0));
+    }
+
+    #[test]
+    fn scripted_dismissal_leaves_a_present_follower_in_the_area() {
+        use crate::world::Object;
+
+        let mut world = test_world();
+        let hero = world.create_fake_pc();
+        let witness = world.insert(Object::new(object_type::CREATURE, "witness"));
+        let follower = world.insert(Object::new(object_type::CREATURE, "follower"));
+        let parked = world.insert(Object::new(object_type::CREATURE, "parked"));
+        let hidden = world.insert(Object::new(object_type::CREATURE, "hidden"));
+        let area = world.insert(Object::new(object_type::AREA, "area"));
+        world.enter_module(hero);
+        world.current_area = Some(area);
+        world.object_mut(witness).unwrap().area = Some(area);
+        for id in [follower, parked, hidden] {
+            world.join_party(id);
+        }
+        world.object_mut(hidden).unwrap().active = false;
+        set_follower_state_to(&mut world, parked, crate::party::FOLLOWER_IN_CAMP);
+
+        set_follower_state_to(&mut world, follower, 0);
+        set_follower_state_to(&mut world, parked, 0);
+        set_follower_state_to(&mut world, hidden, 0);
+
+        assert_eq!(world.party(), [hero]);
+        assert_eq!(world.object(follower).unwrap().area, Some(area));
+        assert_eq!(world.object(parked).unwrap().area, None);
+        assert_eq!(world.object(hidden).unwrap().area, None);
+        let found = invoke(
+            &mut DaHost::dao(&mut world),
+            "GetNearestObjectByTag",
+            vec![
+                Variable::Object(witness),
+                s("follower"),
+                Variable::Int(object_type::CREATURE as i32),
+                Variable::Int(1),
+                Variable::Int(0),
+                Variable::Int(0),
+                Variable::Int(0),
+            ],
+        );
+        let Variable::Array(found) = found else {
+            panic!("the nearest object search must return an array");
+        };
+        assert_eq!(*found.borrow(), [Variable::Object(follower)]);
     }
 
     /// SetFollowerSubState (0x65ea50 -> 0x632880) and GetFollowerSubState (0x65e9e0 -> 0x6328e0) read and write the +4

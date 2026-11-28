@@ -509,7 +509,7 @@ impl World {
             }
         }
         if self.in_combat_mode() && self.ability_wants_enemy(ability) {
-            let range = self.ability_row(ability, "Range");
+            let range = self.ability_reach(ability);
             let enemy = self.current_enemy(who);
             let far = enemy.is_some_and(|e| {
                 let (Some(me), Some(them)) = (
@@ -538,7 +538,7 @@ impl World {
     pub fn current_enemy(&mut self, who: ObjectId) -> Option<ObjectId> {
         for command in self.command_queue(who) {
             if let Body::Attack { target } = command.borrow().body {
-                if self.contains(target) && !self.is_dead(target) {
+                if self.object(target).is_some_and(|target| target.active) && self.is_hostile_to(who, target) {
                     return Some(target);
                 }
             }
@@ -582,10 +582,15 @@ impl World {
         self.creature_ability_list(who).contains(&ability)
     }
 
+    /// The authored TargetType bitmask used by cursor preview and click confirmation.
+    pub fn ability_target_types(&mut self, ability: i32) -> i32 {
+        self.ability_row(ability, "TargetType") as i32
+    }
+
     /// Whether `ability` can be aimed at the ground (its `TargetType` has the ground bit). Glyph of Warding's row
     /// has every bit, so this alone does not say the ability is ground-only.
     pub fn ability_wants_ground(&mut self, ability: i32) -> bool {
-        self.ability_row(ability, "TargetType") as i32 & TARGET_GROUND != 0
+        self.ability_target_types(ability) & TARGET_GROUND != 0
     }
 
     /// The refusals every use makes before its target is chosen: a party member that is alive, a real ability, not

@@ -82,14 +82,15 @@ impl Play {
     /// Use `ability` as the leader (`CommandUseAbility` through the scripts), on the target the
     /// hero is attacking or the one the ability's target type suggests.
     pub(super) fn use_ability(&mut self, ability: i32) {
-        // The attack's target first, then the one the target keys selected
+        // Prefer the current attack or explicit target selection when both are still valid.
+        let lead = self.lead();
+        let wants_enemy = self.world.ability_wants_enemy(ability);
         let clicked = [self.attacking, self.selected]
             .into_iter()
             .flatten()
             .find(|&t| {
-                self.world.contains(t)
-                    && !self.world.is_dead(t)
-                    && self.world.ability_wants_enemy(ability)
+                wants_enemy && self.world.object(t).is_some_and(|o| o.active)
+                    && self.world.is_hostile_to(lead, t)
             });
         self.use_ability_on(ability, clicked);
     }
@@ -156,38 +157,20 @@ impl Play {
         }
     }
 
-    /// A click while the leader's ability waits for a target: `index` is the creature under the pointer, if
-    /// any. A hostile ability takes a hostile creature and any other takes a creature that is not hostile;
-    /// anything else keeps the mode (right click and Escape cancel it). A valid target casts the ability on it
-    /// and ends the mode. A click on the floor (`floor`) casts a ground-targeted ability there; any other
-    /// ability keeps the mode.
+    /// Confirm the same object or ground target that the ability cursor previews.
+    /// An invalid click keeps targeting active.
     pub(super) fn target_click(
         &mut self,
         ability: i32,
         index: Option<usize>,
         floor: Option<[f32; 3]>,
     ) {
-        let Some(index) = index else {
-            if let Some(point) = floor.filter(|_| self.world.ability_wants_ground(ability)) {
-                self.use_ability_at(ability, point);
-            }
-            return;
-        };
-        let object = self.tracked[index].object;
         let lead = self.lead();
-        let wants_enemy = self.world.ability_wants_enemy(ability);
-        if wants_enemy != self.world.is_hostile_to(lead, object) {
-            self.log(format_args!(
-                "ability {ability}: {object:?} is not a valid target"
-            ));
-            return;
-        }
-        self.targeting = None;
-        match self.world.use_ability_command(lead, ability, Some(object)) {
-            Ok(target) => self.log(format_args!(
-                "{lead:?} uses ability {ability} on {target:?}"
-            )),
-            Err(why) => self.log(format_args!("ability {ability} not used: {why:?}")),
+        let mask = self.world.ability_target_types(ability);
+        match self.target_choice(lead, mask, index, floor) {
+            Some((ObjectId::INVALID, point)) => self.use_ability_at(ability, point),
+            Some((object, _)) => self.use_ability_on(ability, Some(object)),
+            None => {}
         }
     }
 

@@ -14,7 +14,7 @@ use crate::area_scene::InstanceKind;
 use crate::cutscene_play::CutscenePlay;
 use crate::screens::subtitles;
 
-use super::{Play, MAX_STEPS, STEP};
+use super::{MovementSample, Play, MAX_STEPS, STEP};
 
 /// A conversation to start: the NPC, the resref, and the two creatures that enter the dialogue (the speaker and the
 /// listener the script named).
@@ -238,6 +238,14 @@ impl Play {
         }
     }
 
+    pub(super) fn movement_fraction(&self) -> f32 {
+        if self.talk.is_some() || self.cutscene.is_some() {
+            1.0
+        } else {
+            (self.accumulator / STEP).clamp(0.0, 1.0)
+        }
+    }
+
     pub(super) fn step_world(&mut self, dt: f32) {
         self.world.resume_area_list();
         self.world.advance_play_time(dt);
@@ -264,12 +272,35 @@ impl Play {
         self.accumulator += dt;
         let mut steps = 0;
         while self.accumulator >= STEP && steps < MAX_STEPS {
+            let interpolate = self.talk.is_none() && self.cutscene.is_none();
+            for tracked in &mut self.tracked {
+                tracked.loco.step = if interpolate
+                    && !matches!(tracked.kind, InstanceKind::Waypoint(_) | InstanceKind::Placeable(_))
+                {
+                    self.world.object(tracked.object).map(|object| {
+                        let sample = MovementSample::of(object);
+                        (sample, sample)
+                    })
+                } else {
+                    None
+                };
+            }
             self.world.tick_simulation(STEP);
+            for tracked in &mut self.tracked {
+                if let Some((_, after)) = &mut tracked.loco.step {
+                    if let Some(object) = self.world.object(tracked.object) {
+                        *after = MovementSample::of(object);
+                    }
+                }
+            }
             self.accumulator -= STEP;
             steps += 1;
         }
         if steps == MAX_STEPS {
             self.accumulator = 0.0;
+            for tracked in &mut self.tracked {
+                tracked.loco.step = None;
+            }
         }
         // The hero does not attack on its own while a cutscene plays (the combat AI is suspended too).
         if self.cutscene.is_none() {

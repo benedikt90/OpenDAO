@@ -474,18 +474,23 @@ impl Play {
         index: Option<usize>,
         floor: Option<[f32; 3]>,
     ) -> Option<(ObjectId, [f32; 3])> {
+        let actor = self.world.selected_members().first().copied().unwrap_or(self.hero);
+        self.target_choice(actor, mask, index, floor)
+    }
+
+    pub(super) fn target_choice(
+        &mut self,
+        actor: ObjectId,
+        mask: i32,
+        index: Option<usize>,
+        floor: Option<[f32; 3]>,
+    ) -> Option<(ObjectId, [f32; 3])> {
         if let Some(object) = index.map(|index| self.tracked[index].object) {
             if let Some((object_type, position)) = self
                 .world
                 .object(object)
                 .map(|target| (target.object_type, target.position))
             {
-                let actor = self
-                    .world
-                    .selected_members()
-                    .first()
-                    .copied()
-                    .unwrap_or(self.hero);
                 let kind = match object_type {
                     object_type::PLACEABLE => TARGET_PLACEABLE,
                     object_type::AREA_OF_EFFECT => TARGET_AREA_OF_EFFECT,
@@ -554,21 +559,15 @@ impl Play {
         at: (f64, f64),
     ) -> &'static str {
         let lead = self.lead();
-        let Some(index) = self.hover else {
-            let ground = self.world.ability_wants_ground(ability)
-                && self.floor_at(camera, size, at).is_some();
-            return if ground { "target" } else { "target_inactive" };
-        };
-        let (kind, object) = (self.tracked[index].kind, self.tracked[index].object);
-        if matches!(kind, InstanceKind::Placeable(_) | InstanceKind::Waypoint(_)) {
-            return "target_inactive";
-        }
-        let valid =
-            self.world.ability_wants_enemy(ability) == self.world.is_hostile_to(lead, object);
-        if valid {
-            "target_creature"
-        } else {
-            "target_creature_invalid"
+        let mask = self.world.ability_target_types(ability);
+        let floor = (mask & TARGET_GROUND != 0)
+            .then(|| self.floor_at(camera, size, at))
+            .flatten();
+        match self.target_choice(lead, mask, self.hover, floor) {
+            Some((ObjectId::INVALID, _)) => "target",
+            Some(_) => "target_creature",
+            None if self.hover.is_some() => "target_creature_invalid",
+            None => "target_inactive",
         }
     }
 
@@ -772,23 +771,41 @@ impl Play {
             return;
         };
         let lead = self.lead();
+        let Some(here) = self.world.object(lead).map(|o| o.position) else {
+            return;
+        };
+        let target = Vec3::from(here) + direction * STEER_METRES;
         if let Some(head) = self.world.current_command(lead) {
             let steering = self.steer_heading.is_some()
                 && self.arrival.as_ref().is_some_and(|arrival| Rc::ptr_eq(&arrival.handle, &head));
             if !steering {
                 return;
             }
-            if steer_keeps_its_walk(self.steer_heading, direction) {
-                if let Body::Walk { fast, .. } = &mut head.borrow_mut().body {
-                    *fast = self.run_requested();
+            let fast = self.run_requested();
+            let steady = steer_keeps_its_walk(self.steer_heading, direction);
+            let near_end = match &mut head.borrow_mut().body {
+                Body::Walk { fast: pace, goals, .. } => {
+                    *pace = fast;
+                    matches!(goals.first(), Some(Goal::Point(point)) if
+                        Vec3::from(*point).truncate().distance(Vec3::from(here).truncate()) < 1.0)
                 }
+                _ => false,
+            };
+            if steady && !near_end {
+                return;
+            }
+            // Extend the key walk before it runs out of distance rather than completing and
+            // restarting the command every two metres. Keep group movement orders together.
+            if self.world.selected_members() == [lead]
+                && self.world.retarget_walk(lead, target.to_array(), fast)
+            {
+                self.steer_heading = Some(direction);
+                return;
+            }
+            if steady {
                 return;
             }
         }
-        let Some(here) = self.world.object(lead).map(|o| o.position) else {
-            return;
-        };
-        let target = Vec3::from(here) + direction * STEER_METRES;
         self.walk_by([target.x, target.y, here[2]], true);
         self.steer_heading = Some(direction);
     }

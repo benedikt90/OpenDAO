@@ -86,6 +86,8 @@ use viewer::window::Live;
 use crate::face::{apply_delta, node_deltas, FaceDriver};
 use crate::video::Playlist;
 
+type SceneClip = (Arc<AnimData>, f32, f32, bool, f32, f32, f32, bool);
+
 /// The tracks at or past this stop time hold until the cutscene ends.
 const UNBOUNDED: f32 = 1.0e9;
 /// The field of view when the cutscene sets none, in degrees (the play camera's).
@@ -238,14 +240,12 @@ pub struct CutscenePlay {
     /// The creatures a draw-weapon track armed, holstered again when the cutscene ends.
     armed: Vec<ObjectId>,
     /// The active body and additive facial animation layers for each actor.
-    anims: Vec<(usize, Vec<(Arc<AnimData>, f32, f32, bool, f32, f32, f32, bool)>)>,
+    anims: Vec<(usize, Vec<SceneClip>)>,
     /// CUB animation names for each actor's authored starting pose.
     base_poses: Vec<Option<String>>,
-    /// The sampling plan of each clip on each skeleton it poses, by the addresses of the two, with
-    /// the skeleton's node count to check the plan still fits (see `pose`). Built once: a plan
-    /// looks up each node's track, which the uncached sampling did by name for every node of every
-    /// pose every frame.
-    plans: RefCell<HashMap<(usize, usize), (usize, SkinPlan)>>,
+    /// The sampling plan of each clip on each skeleton it poses, keyed by their addresses.
+    /// The cache resolves bone names and rig coverage once per pair.
+    plans: RefCell<HashMap<(usize, usize), Arc<SkinPlan>>>,
     /// The screen fade this frame, as a colour with alpha, if one has been set.
     fade: Option<[f32; 4]>,
     clips: HashMap<String, Option<Arc<AnimData>>>,
@@ -790,22 +790,27 @@ impl CutscenePlay {
                     continue;
                 }
                 let skeleton_key = Arc::as_ptr(&pose.animation) as usize;
-                let (layers, body_from, additive_from) =
-                    cutscene_layers(&pose.animation.clip, self.time, clips);
-                let layer_plans: Vec<SkinPlan> = layers
+                let mut plan_for = |clip: &AnimData| {
+                    let key = (skeleton_key, clip as *const AnimData as usize);
+                    let plan = plans
+                        .entry(key)
+                        .or_insert_with(|| Arc::new(SkinPlan::new(skeleton, clip)));
+                    if !plan.fits(skeleton, clip) {
+                        *plan = Arc::new(SkinPlan::new(skeleton, clip));
+                    }
+                    Arc::clone(plan)
+                };
+                // Scenes bind actor roles at run time. A clip can still name a different rig,
+                // and a matching Head or Root does not make its pose transferable.
+                let applicable: Vec<_> = clips
                     .iter()
-                    .map(|(clip, _, _)| {
-                        let key = (skeleton_key, *clip as *const AnimData as usize);
-                        let entry = plans.entry(key).or_insert_with(|| {
-                            (skeleton.nodes.len(), SkinPlan::new(skeleton, clip))
-                        });
-                        if entry.0 != skeleton.nodes.len() || !entry.1.fits(skeleton, clip) {
-                            *entry = (skeleton.nodes.len(), SkinPlan::new(skeleton, clip));
-                        }
-                        entry.1.clone()
-                    })
+                    .filter(|c| plan_for(&c.0).rig_compatible())
                     .collect();
-                let refs: Vec<&SkinPlan> = layer_plans.iter().collect();
+                let (layers, body_from, additive_from) =
+                    cutscene_layers(&pose.animation.clip, self.time, applicable.iter().copied());
+                let layer_plans: Vec<_> =
+                    layers.iter().map(|(clip, _, _)| plan_for(clip)).collect();
+                let refs: Vec<_> = layer_plans.iter().map(Arc::as_ref).collect();
                 let facial = self
                     .posed_faces
                     .get(*actor)
@@ -813,7 +818,7 @@ impl CutscenePlay {
                     .map(|(face, deltas)| node_deltas(face, skeleton, deltas));
                 // If there is no moving position spline, the clip's own root supplies the
                 // authored walk. Avoid applying it as well as a separate world-space path.
-                let root = clips.iter().rev().find(|c| !c.3 && c.2 > 0.0 && c.0.track("root").is_some()).and_then(|c| {
+                let root = applicable.iter().rev().find(|c| !c.3 && c.2 > 0.0 && c.0.track("root").is_some()).and_then(|c| {
                     if c.7 {
                         death_root_pose(skeleton, &pose.animation.clip, &c.0, c.1, c.2)
                     } else {
@@ -2035,7 +2040,7 @@ fn neutral_gesture(clip: &AnimData) -> bool {
 fn cutscene_layers<'a>(
     idle: &'a AnimData,
     time: f32,
-    clips: &'a [(Arc<AnimData>, f32, f32, bool, f32, f32, f32, bool)],
+    clips: impl IntoIterator<Item = &'a SceneClip>,
 ) -> (Vec<(&'a AnimData, f32, f32)>, usize, usize) {
     let idle_time = if idle.duration > 0.0 {
         time.rem_euclid(idle.duration)
@@ -2043,27 +2048,22 @@ fn cutscene_layers<'a>(
         0.0
     };
     let mut layers = vec![(idle, idle_time, 1.0)];
-    // The authored base pose is queued first. Its channels are used when a
-    // running clip leaves weight available, like those of the ordinary idle.
-    layers.extend(
-        clips.iter().take_while(|c| c.5 == f32::NEG_INFINITY)
-            .map(|c| (c.0.as_ref(), c.1, c.2)),
-    );
-    let body_from = layers.len();
-    layers.extend(
-        clips
-            .iter()
-            .skip(body_from - 1)
-            .filter(|c| !c.3)
-            .map(|c| (c.0.as_ref(), c.1, c.2)),
-    );
+    let mut additives = Vec::new();
+    let mut body_from = layers.len();
+    for clip in clips {
+        let layer = (clip.0.as_ref(), clip.1, clip.2);
+        if clip.3 {
+            additives.push(layer);
+        } else {
+            layers.push(layer);
+            // Base poses come first and hold underneath the authored body tracks.
+            if clip.5 == f32::NEG_INFINITY {
+                body_from += 1;
+            }
+        }
+    }
     let additive_from = layers.len();
-    layers.extend(
-        clips
-            .iter()
-            .filter(|c| c.3)
-            .map(|c| (c.0.as_ref(), c.1, c.2)),
-    );
+    layers.extend(additives);
     (layers, body_from, additive_from)
 }
 
@@ -3192,6 +3192,38 @@ mod tests {
             euler_rotation(Vec3::new(45.0, 20.0, 10.0)),
             1e-6,
         ));
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn world_scene_clips_respect_the_bound_actors_rig() {
+        let path = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let rm = aurora::dao::index_dao(&path).unwrap();
+        let rat = viewer::assets::load_skeleton(&rm, "c_rat_smalla_0").unwrap().unwrap();
+        let person = viewer::assets::load_skeleton(&rm, "hm_arm_dwpa_0").unwrap().unwrap();
+        let idle = viewer::assets::load_anim(&rm, "c_rat.pause").unwrap();
+        let dog = viewer::assets::load_skeleton(&rm, "c_doga_0").unwrap().unwrap();
+        let bark = viewer::assets::load_anim(&rm, "c_dog.pausebarking").unwrap();
+        assert!(SkinPlan::new(&dog, &bark).rig_compatible());
+        assert!(!SkinPlan::new(&person, &bark).rig_compatible());
+
+        let cut_type = aurora::filetype::from_extension("cut").unwrap();
+        let cut = Cutscene::parse(&rm.get("mouse_find", cut_type).unwrap()).unwrap();
+        let owner = cut.actors.iter().find(|actor| actor.name == "OWNER").unwrap();
+        assert!(SkinPlan::new(&rat, &idle).rig_compatible());
+        assert!(!SkinPlan::new(&person, &idle).rig_compatible());
+        for anim in owner.tracks.iter().filter_map(|track| match &track.action {
+            Action::Animation(anim) => Some(anim),
+            _ => None,
+        }) {
+            let base = anim.name.rsplit_once("__").map_or(anim.name.as_str(), |(name, _)| name);
+            let clip = viewer::assets::load_anim(&rm, base).unwrap();
+            assert!(!SkinPlan::new(&rat, &clip).rig_compatible(), "{base}");
+            assert!(SkinPlan::new(&person, &clip).rig_compatible(), "{base}");
+        }
+        let humanoid_idle = viewer::assets::load_anim(&rm, "mh.po_pose_a").unwrap();
+        assert!(SkinPlan::new(&person, &humanoid_idle).rig_compatible());
+        assert!(!SkinPlan::new(&dog, &humanoid_idle).rig_compatible());
     }
 
     #[test]

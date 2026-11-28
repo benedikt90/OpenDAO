@@ -8,6 +8,21 @@ use super::{Loco, BLEND_SECONDS};
 use nwscript::ObjectId;
 
 #[test]
+fn movement_presentation_blends_fixed_steps_and_snaps_at_script_placements() {
+    use super::MovementSample;
+    let sample = |x| MovementSample {
+        position: [x, 0.0, 0.0],
+        orientation: glam::Quat::IDENTITY.to_array(),
+    };
+    let loco = Loco { step: Some((sample(1.0), sample(1.2))), ..Default::default() };
+    assert_eq!(loco.present(sample(1.2), 0.0).position, sample(1.0).position);
+    assert_eq!(loco.present(sample(1.2), 0.5).position, sample(1.1).position);
+    assert_eq!(loco.present(sample(1.2), 1.0).position, sample(1.2).position);
+    assert_eq!(loco.present(sample(1.4), 0.5).position, sample(1.4).position);
+    assert_eq!(sample(0.0).between(sample(3.0), 0.5).position, sample(3.0).position);
+}
+
+#[test]
 #[ignore = "needs DAO_PATH and a GPU adapter"]
 fn a_scene_change_discards_the_previous_draw_indices() {
     let (mut play, before) = crate::frontend::tests::area_for_test("bdn200ar_ruined_taig");

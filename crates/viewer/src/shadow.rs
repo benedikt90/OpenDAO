@@ -135,6 +135,8 @@ pub struct Shadows {
     static_cutout_pipeline: wgpu::RenderPipeline,
     static_sun_cutout_pipeline: wgpu::RenderPipeline,
     skinned_cutout_pipeline: wgpu::RenderPipeline,
+    actor_pipeline: wgpu::RenderPipeline,
+    actor_cutout_pipeline: wgpu::RenderPipeline,
     /// The side of each map in texels.
     size: u32,
     local_layers: Vec<wgpu::TextureView>,
@@ -154,8 +156,12 @@ pub struct Fit {
 }
 
 impl Fit {
+    pub(crate) fn actor_projection(&self) -> bool {
+        self.interior_light.is_some_and(|light| light.w < 0.0)
+    }
+
     fn partition_count(&self) -> usize {
-        if self.interior_light.is_some_and(|light| light.w < 0.0) {
+        if self.actor_projection() {
             1
         } else {
             PARTITIONS
@@ -306,6 +312,15 @@ impl Shadows {
             Some("fs_shadow"),
         );
 
+        let actor_pipeline = caster_pipeline(
+            device, shader, skinned_layout, "viewer actor shadow", "vs_actor_shadow",
+            &skinned_buffers, None,
+        );
+        let actor_cutout_pipeline = caster_pipeline(
+            device, shader, skinned_layout, "viewer actor shadow cutout", "vs_actor_shadow",
+            &skinned_buffers, Some("fs_shadow"),
+        );
+
         let local_enabled = std::env::var("ORIGINS_LOCAL_SHADOWS").as_deref() == Ok("1");
         let local_size = if local_enabled { 512 } else { 1 };
         let local_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -341,6 +356,8 @@ impl Shadows {
             static_cutout_pipeline,
             static_sun_cutout_pipeline,
             skinned_cutout_pipeline,
+            actor_pipeline,
+            actor_cutout_pipeline,
             size,
         }
     }
@@ -464,7 +481,16 @@ impl Shadows {
                         && (fit.interior_light.is_none()
                             || excluded != Some(d.state.get().light_tag))
                 }) {
-                    draw_caster(&mut pass, &mut bound, draw, self, false);
+                    if fit.actor_projection() {
+                        let pipeline = if draw.cutout() {
+                            &self.actor_cutout_pipeline
+                        } else {
+                            &self.actor_pipeline
+                        };
+                        bound.draw(&mut pass, pipeline, draw);
+                    } else {
+                        draw_caster(&mut pass, &mut bound, draw, self, false);
+                    }
                     casters += 1;
                 }
                 profile::count("shadow casters (skinned)", casters);
@@ -914,12 +940,18 @@ pub(crate) fn interior_contact_direction(lights: &[PointLightSource], feet: Vec3
     (Vec3::Z * 0.2 + direct).normalize_or_zero()
 }
 
+/// Offset in the receiver plane per metre of height above the actor's feet.
+pub(crate) fn interior_shadow_shear(lights: &[PointLightSource], foot: Vec3, radius: f32) -> glam::Vec2 {
+    let light = interior_contact_direction(lights, foot, (radius * 2.0).clamp(0.45, 1.1));
+    (-light.truncate() / light.z.max(0.25)).clamp_length_max(1.25)
+}
+
 /// Fit the indirect character shadow to its receivers in world space. The pad covers the
 /// shader's maximum occluder distance and a full caster at the edge of a receiver footprint.
-pub(crate) fn fit_actor_contacts(contacts: &[[f32; 4]], light_to: Vec3) -> Option<Fit> {
+pub(crate) fn fit_actor_contacts(contacts: impl IntoIterator<Item = [f32; 4]>, light_to: Vec3) -> Option<Fit> {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for &[x, y, z, width] in contacts {
+    for [x, y, z, width] in contacts {
         let feet = Vec3::new(x, y, z);
         if !feet.is_finite() || !width.is_finite() || width <= 0.0 {
             continue;
@@ -1098,6 +1130,10 @@ mod tests {
         assert!(direction(3.0).x < -0.5);
         assert!(direction(5.9).angle_between(Vec3::Z) < 0.1);
         assert_eq!(direction(6.0), Vec3::Z);
+        let shear = |x| interior_shadow_shear(&[light], Vec3::new(x, 0.0, 0.0), 0.5);
+        assert!(shear(-2.0).x < -0.4);
+        assert!(shear(2.0).x > 0.4);
+        assert_eq!(shear(6.0), glam::Vec2::ZERO);
     }
 
     #[test]
@@ -1105,7 +1141,7 @@ mod tests {
         let feet = Vec3::new(28.0, -32.0, 4.0);
         let contacts = [[feet.x, feet.y, feet.z, 0.5], [31.0, -30.0, 4.2, 0.5]];
         let light_to = Vec3::new(0.6, 0.4, 0.7);
-        let fit = fit_actor_contacts(&contacts, light_to).unwrap();
+        let fit = fit_actor_contacts(contacts, light_to).unwrap();
         assert_eq!(fit.partition_count(), 1);
         assert_eq!(fit.split, Vec4::ZERO);
         for point in [feet + Vec3::Z * 2.0, feet - light_to.normalize() * 3.0] {

@@ -504,6 +504,7 @@ impl Play {
         );
         let held_cut = self.talk.as_ref().and_then(|talk| talk.held_cut.as_ref())
             .filter(|_| self.cutscene.is_none());
+        let fraction = self.movement_fraction();
         profile::time("transforms", || {
             for tracked in &mut self.tracked {
                 if !tracked.moves() {
@@ -517,7 +518,10 @@ impl Play {
                 };
                 let model = held_cut
                     .and_then(|cut| cut.actor_transform(tracked.object))
-                    .unwrap_or_else(|| node_local(object.position, object.orientation));
+                    .unwrap_or_else(|| {
+                        let sample = tracked.loco.present(super::MovementSample::of(object), fraction);
+                        node_local(sample.position, sample.orientation)
+                    });
                 if tracked.last == Some(model) {
                     continue;
                 }
@@ -579,16 +583,16 @@ impl Play {
         let lead = self.lead();
         let contact_focus = self.world.object(lead)
             .map_or(view.eye, |actor| Vec3::from(actor.position));
-        let candidates: Vec<(ObjectId, Vec3, f32)> = if live.renderer.actor_contacts_enabled() && self.cutscene.is_none() {
-            self.tracked.iter().filter(|tracked| {
+        let candidates: Vec<(u32, ObjectId, Vec3, f32)> = if live.renderer.actor_contacts_enabled() {
+            self.tracked.iter().enumerate().filter(|(_, tracked)| {
                 matches!(tracked.kind, InstanceKind::Hero | InstanceKind::Follower(_) | InstanceKind::Creature(_))
                     && !tracked.draws.is_empty() && !tracked.poses.is_empty()
                     && !self.world.is_cutscene_hidden(tracked.object)
-                    && !held_cut.is_some_and(|cut| cut.actor_hidden(tracked.object))
+                    && !presentation.is_some_and(|cut| cut.actor_hidden(tracked.object))
                     && !self.world.is_dead(tracked.object)
                     && self.world.creature_alpha(tracked.object) > 0.0
                     && !self.acting.get(&tracked.object).is_some_and(|a| a.dying)
-            }).filter_map(|tracked| tracked.last.map(|m| {
+            }).filter_map(|(index, tracked)| tracked.last.map(|m| {
                 let size = tracked.poses.iter().filter_map(|&i| scene.poses.get(i))
                     .map(|pose| pose.radius).fold(0.0, f32::max);
                 if std::env::var_os("ORIGINS_ACTOR_CONTACT_LOG").is_some() {
@@ -596,13 +600,13 @@ impl Play {
                     let casts = tracked.draws.iter().filter(|(i, _)| scene.draws.get(*i).is_some_and(|d| d.cast_shadow)).count();
                     eprintln!("actor identity: {tag}, object {:?}, kind {:?}, position {:?}, cast draws {casts}/{}", tracked.object, tracked.kind, m.transform_point3(Vec3::ZERO), tracked.draws.len());
                 }
-                (tracked.object, m.transform_point3(Vec3::ZERO), (size * m.x_axis.length() * 0.18).clamp(0.2, 0.7))
-            })).filter(|&(object, p, _)| {
+                (index as u32 + 1, tracked.object, m.transform_point3(Vec3::ZERO), (size * m.x_axis.length() * 0.18).clamp(0.2, 0.7))
+            })).filter(|&(_, object, p, _)| {
                 object == lead || view.frustum.intersects_sphere(p, 4.0)
             }).collect()
         } else { Vec::new() };
         if let Some(collision) = if candidates.is_empty() { None } else { self.world.area_collision() } {
-            for (object, p, radius) in candidates {
+            for (id, object, p, radius) in candidates {
                 let floor = collision.floor_height(p.x, p.y, p.z + 0.1);
                 if std::env::var_os("ORIGINS_ACTOR_CONTACT_LOG").is_some() {
                     eprintln!("actor contact candidate: {p:?}, floor {floor:?}, radius {radius}");
@@ -611,7 +615,7 @@ impl Play {
                 // Only actors close to collision ground can make contact. This is an
                 // approximation of the footprint, not a posed-foot or visibility test.
                 if (p.z - z).abs() <= 0.15 {
-                    contacts.push((object != lead, p.distance_squared(contact_focus), [p.x, p.y, z, radius]));
+                    contacts.push((object != lead, p.distance_squared(contact_focus), (id, [p.x, p.y, z, radius])));
                 }
             }
         }
@@ -804,10 +808,14 @@ impl Play {
             Some(clip) => (Arc::clone(clip), speed),
             None => (Arc::clone(fallback), 0.0),
         };
+        let behind = loco.last.zip(tracked.last).map_or(0.0, |(current, drawn)| {
+            current.distance(drawn.transform_point3(Vec3::ZERO))
+        });
+        let travelled = (loco.travelled - behind).max(0.0);
         let seconds = if speed > 0.0 {
-            loco.travelled / speed
+            travelled / speed
         } else {
-            loco.travelled / stride * clip.duration
+            travelled / stride * clip.duration
         };
         let t = wrap(seconds, clip.duration);
         (clip, t)
@@ -844,17 +852,14 @@ impl Play {
                 let InstanceKind::Placeable(k) = t.kind else {
                     return None;
                 };
-                let bounds = conversation_camera::bounds(scene, t.draws.iter().map(|&(d, _)| d))?;
-                let blocking = self.placeable_blocks(k, t.object);
+                let shape = self.placeable_shape(k);
+                let draws = conversation_camera::bounds(scene, t.draws.iter().map(|&(d, _)| d));
+                let (min, max) = draws
+                    .map(|b| (b.min.to_array(), b.max.to_array()))
+                    .or_else(|| shape.as_ref()?.bounds())?;
+                let blocking = draws.is_some() && self.placeable_blocks(k, t.object);
                 let door = self.placeable_door(k);
-                Some((
-                    t.object,
-                    bounds.min.to_array(),
-                    bounds.max.to_array(),
-                    blocking,
-                    door,
-                    self.placeable_shape(k),
-                ))
+                Some((t.object, min, max, blocking, door, shape))
             })
             .collect();
         for (object, min, max, blocking, door, shape) in boxes {
@@ -1353,7 +1358,11 @@ impl Play {
             if in_view {
                 profile::count("posed models in view", 1);
             }
-            let interval = pose_interval((centre - view.eye).length());
+            let interval = if tracked.object == self.lead() {
+                1
+            } else {
+                pose_interval((centre - view.eye).length())
+            };
             // One phase for all of a creature's parts, so they sample on the same frame and share a plain animation
             let phase = tracked.poses.first().map_or(0, |&p| p as u64);
             for &p in &tracked.poses {
@@ -1886,21 +1895,28 @@ impl Play {
         if let Some((talk, (clip, speed))) = self.talk.as_ref().and_then(|talk| {
             talk.stage_poses.get(&tracked.object).map(|pose| (talk, pose))
         }) {
-            let time = wrap(talk.line_clock * speed, clip.duration);
-            root = death_root_pose(&anim.skeleton, &anim.clip, clip, time, 1.0);
-            layers.push((Some(clip.clone()), time, 1.0));
+            let plan = layer_plan(&mut self.layer_plans, anim, clip);
+            if plan.rig_compatible() {
+                let time = wrap(talk.line_clock * speed, clip.duration);
+                root = death_root_pose(&anim.skeleton, &anim.clip, clip, time, 1.0);
+                layers.push((Some(clip.clone()), time, 1.0));
+            }
         }
-        // The state a new one replaced fades out under the new one, which fades in over it
-        let fading = self
-            .acting
-            .get(&tracked.object)
-            .and_then(|a| a.fading(self.elapsed));
-        if let Some((clip, t, weight)) = fading {
+        // Check line gestures as well as stage clips. A gesture picked from a fallback
+        // tree can still resolve by name on the wrong body, including during a fade.
+        let acting_state = self.acting.get(&tracked.object);
+        let fading = acting_state.and_then(|a| a.fading(self.elapsed));
+        let fading_dialogue = acting_state.and_then(|a| a.from.as_ref()).is_some_and(|a| a.dialogue);
+        if let Some((clip, t, weight)) = fading.filter(|(clip, _, _)| {
+            !fading_dialogue || layer_plan(&mut self.layer_plans, anim, clip).rig_compatible()
+        }) {
             layers.push((Some(clip), t, weight));
         }
-        let acting_state = self.acting.get(&tracked.object);
         let acting = acting_state.and_then(|a| a.at(self.elapsed));
-        if let Some((clip, t, weight)) = acting {
+        let is_dialogue = acting_state.is_some_and(|a| a.dialogue);
+        if let Some((clip, t, weight)) = acting.filter(|(clip, _, _)| {
+            !is_dialogue || layer_plan(&mut self.layer_plans, anim, clip).rig_compatible()
+        }) {
             // A death lies the body down through its root, from the standing pose the idle has
             if acting_state.is_some_and(|a| a.dying) {
                 root = death_root_pose(&anim.skeleton, &anim.clip, &clip, t, weight);
@@ -2028,16 +2044,24 @@ impl Play {
     /// The cache holds both, so their addresses (the keys) are not reused while it lives; it is cleared with the
     /// area (see `adopt`). This is the plan the layered and ambient palettes sample with.
     pub(super) fn plan_of(&mut self, anim: &Arc<Animation>, clip: &Arc<AnimData>) -> Arc<SkinPlan> {
-        let key = (Arc::as_ptr(anim) as usize, Arc::as_ptr(clip) as usize);
-        let entry = self.layer_plans.entry(key).or_insert_with(|| {
-            (
-                Arc::clone(anim),
-                Arc::clone(clip),
-                Arc::new(SkinPlan::new(&anim.skeleton, clip)),
-            )
-        });
-        Arc::clone(&entry.2)
+        layer_plan(&mut self.layer_plans, anim, clip)
     }
+}
+
+fn layer_plan(
+    plans: &mut HashMap<(usize, usize), super::LayerPlan>,
+    anim: &Arc<Animation>,
+    clip: &Arc<AnimData>,
+) -> Arc<SkinPlan> {
+    let key = (Arc::as_ptr(anim) as usize, Arc::as_ptr(clip) as usize);
+    let entry = plans.entry(key).or_insert_with(|| {
+        (
+            Arc::clone(anim),
+            Arc::clone(clip),
+            Arc::new(SkinPlan::new(&anim.skeleton, clip)),
+        )
+    });
+    Arc::clone(&entry.2)
 }
 
 /// The world transform of the crust hook `hook` of `object`, in the frame's pose. The exe binds a crust's

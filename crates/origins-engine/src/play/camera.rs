@@ -83,23 +83,13 @@ fn ray_sphere(origin: Vec3, direction: Vec3, center: Vec3, radius: f32) -> Optio
     }
 }
 
-/// A particle target is pickable only when its center is not behind collision cover.
-fn visible_particle_hit(
-    origin: Vec3,
-    direction: Vec3,
-    center: Vec3,
-    radius: f32,
-    obstruction: f32,
-) -> Option<f32> {
-    let depth = (center - origin).dot(direction);
-    if depth <= 0.0 || depth > obstruction + 0.05 {
-        return None;
-    }
-    ray_sphere(origin, direction, center, radius)
+/// A particle target is pickable only when its center is in front of collision cover.
+fn particle_in_view(depth: f32, obstruction: f32) -> bool {
+    depth > 0.0 && depth <= obstruction + 0.05
 }
 
 /// A minimum screen-space target for an otherwise microscopic particle actor.
-fn particle_pick_radius(height: f32, depth: f32, camera: &Camera, viewport_height: u32) -> f32 {
+fn particle_pick_radius(radius: f32, depth: f32, camera: &Camera, viewport_height: u32) -> f32 {
     let per_pixel = match camera.projection {
         viewer::camera::Projection::Perspective => {
             2.0 * depth.max(0.0) * (camera.fov_y * 0.5).tan() / viewport_height.max(1) as f32
@@ -108,7 +98,7 @@ fn particle_pick_radius(height: f32, depth: f32, camera: &Camera, viewport_heigh
             2.0 * half_height / viewport_height.max(1) as f32
         }
     };
-    (height * 0.35).max(14.0 * per_pixel).clamp(0.3, 2.5)
+    radius.max(14.0 * per_pixel).clamp(0.15, 2.5)
 }
 
 /// The share of the wanted camera distance `length` the camera may keep when the ray hits a surface at `hit`: it stops
@@ -163,46 +153,83 @@ impl Play {
             .get_or_insert_with(|| Picker::new(live.gpu, live.renderer))
     }
 
-    /// Particle-only actors can have a microscopic proxy mesh. Give those actors a pick volume
-    /// based on their appearance height, while keeping authored geometry in front of it opaque.
+    /// A particle body can look metres away from the origin of its proxy mesh.
+    /// Pick the rendered appearance effect with the same static cover as the sight query.
     fn pick_particle_actor(&mut self, camera: &Camera, at: (f64, f64)) -> Option<usize> {
+        let lead = self.lead();
         let (origin, direction) = ray_through(camera, self.size, at);
-        let obstruction = self
-            .world
-            .area_collision()
-            .and_then(|c| c.ray_cast(origin.to_array(), direction.to_array()))
-            .map_or(f32::INFINITY, |h| h.distance);
+        let mut obstruction = None;
         self.tracked
             .iter()
             .enumerate()
             .filter_map(|(i, actor)| {
                 if !matches!(actor.kind, InstanceKind::Creature(_))
-                    || self.world.is_dead(actor.object)
-                    || self.world.is_cutscene_hidden(actor.object)
-                    || self.world.creature_alpha(actor.object) <= 0.0
                     || !actor.appearance_crust
                     || !actor.tiny_proxy
+                    || self.world.is_down(actor.object)
+                    || self.world.is_cutscene_hidden(actor.object)
+                    || self.world.creature_alpha(actor.object) <= 0.0
+                    || !self.world.object(actor.object).is_some_and(|o| o.active)
                 {
                     return None;
                 }
-                let object = self.world.object(actor.object)?;
-                if !object.active
-                    || !crate::area_scene::blueprint_creature(&self.rm, &object.resref)
-                        .is_some_and(|creature| creature.is_selectable)
+                let hit = self.vfx.appearance_particles(actor.object)
+                    .filter_map(|(center, radius)| {
+                        let depth = (center - origin).dot(direction);
+                        let radius = particle_pick_radius(radius, depth, camera, self.size.1);
+                        // Most particles miss the cursor. Cast the cover ray only after the
+                        // first candidate hit and reuse it for every later candidate.
+                        let hit = ray_sphere(origin, direction, center, radius)?;
+                        let wall = *obstruction.get_or_insert_with(|| {
+                            self.world.area_collision()
+                                .and_then(|c| c.ray_cast_groups(
+                                    origin.to_array(),
+                                    direction.to_array(),
+                                    dragonage::physics::group::SIGHT,
+                                ))
+                                .map_or(f32::INFINITY, |h| h.distance)
+                        });
+                        particle_in_view(depth, wall).then_some(hit)
+                    })
+                    .min_by(f32::total_cmp)?;
+                if !self.world.is_hostile_to(lead, actor.object)
+                    && !self.world.object(actor.object).is_some_and(|object| {
+                        crate::area_scene::blueprint_creature(&self.rm, &object.resref)
+                            .is_some_and(|creature| creature.is_selectable)
+                    })
                 {
                     return None;
                 }
-                let height = actor.height.unwrap_or(2.0).clamp(0.5, 5.0);
-                let center = Vec3::from(object.position) + Vec3::Z * height;
-                // Keep a useful pointer target at long range, while rejecting a glow whose
-                // centre lies behind collision geometry. Pixel tolerance is independent of zoom.
-                let depth = (center - origin).dot(direction).max(0.0);
-                let radius = particle_pick_radius(height, depth, camera, self.size.1);
-                let t = visible_particle_hit(origin, direction, center, radius, obstruction)?;
-                Some((i, t))
+                Some((i, hit))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
             .map(|(i, _)| i)
+    }
+
+    /// Examinable markers may have a PHY box and no draw, for example a codex entry set
+    /// inside a static bookshelf. Take the nearest selectable shape before the first wall.
+    fn pick_unrendered_placeable(&mut self, camera: &Camera, at: (f64, f64)) -> Option<usize> {
+        let (origin, direction) = ray_through(camera, self.size, at);
+        let origin = origin.to_array();
+        let direction = direction.to_array();
+        let (index, distance) = self
+            .tracked
+            .iter()
+            .enumerate()
+            .filter(|(_, tracked)| {
+                tracked.draws.is_empty() && matches!(tracked.kind, InstanceKind::Placeable(_))
+            })
+            .filter_map(|(index, tracked)| {
+                let distance = self.world.placeable_interaction_hit(tracked.object, origin, direction)?;
+                Some((index, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let covered = self
+            .world
+            .area_collision()
+            .and_then(|collision| collision.ray_cast(origin, direction))
+            .is_some_and(|hit| hit.distance + 0.05 < distance);
+        (!covered).then_some(index)
     }
 
     /// The object under window pixel `at`: an index of `tracked`, or None for background.
@@ -233,6 +260,7 @@ impl Play {
             });
         self.object_of(id)
             .or_else(|| self.pick_particle_actor(camera, at))
+            .or_else(|| self.pick_unrendered_placeable(camera, at))
     }
 
     /// Start the hover's pick of window pixel `at`, which `hover_poll` takes once the GPU has
@@ -254,7 +282,9 @@ impl Play {
         }
         let (view_proj, size) = self.pick_view(camera);
         let pixel = (at.0 as u32, at.1 as u32);
-        let fallback = self.pick_particle_actor(camera, at);
+        let fallback = self
+            .pick_particle_actor(camera, at)
+            .or_else(|| self.pick_unrendered_placeable(camera, at));
         match self
             .picker(live)
             .submit(live.gpu, live.renderer, live.scene, view_proj, size, pixel)
@@ -331,6 +361,9 @@ impl Play {
             return;
         };
         let extras = camera_extras();
+        let hero = super::MovementSample::of(hero);
+        let hero = self.tracked.iter().find(|tracked| tracked.object == lead)
+            .map_or(hero, |tracked| tracked.loco.present(hero, self.movement_fraction()));
         let hero_position = hero.position;
         let tactical = tactical_blend(self.distance);
         let height = extras.height.unwrap_or_else(|| {
@@ -517,21 +550,15 @@ mod tests {
 
     #[test]
     fn particle_actor_does_not_pick_through_cover_even_when_its_sphere_protrudes() {
-        use glam::Vec3;
-        let origin = Vec3::ZERO;
-        let center = Vec3::new(5.0, 0.0, 0.0);
-        assert!(super::visible_particle_hit(origin, Vec3::X, center, 1.0, 6.0).is_some());
-        assert_eq!(
-            super::visible_particle_hit(origin, Vec3::X, center, 1.0, 4.5),
-            None
-        );
+        assert!(super::particle_in_view(5.0, 6.0));
+        assert!(!super::particle_in_view(5.0, 4.5));
     }
 
     #[test]
     fn particle_actor_pick_radius_scales_with_view_distance() {
         let camera = viewer::camera::Camera::orbit(glam::Vec3::ZERO, 0.0, 0.0, 10.0, 1.0);
-        let near = super::particle_pick_radius(1.0, 5.0, &camera, 640);
-        let far = super::particle_pick_radius(1.0, 50.0, &camera, 640);
+        let near = super::particle_pick_radius(0.1, 5.0, &camera, 640);
+        let far = super::particle_pick_radius(0.1, 50.0, &camera, 640);
         let pixel_at_far = 2.0 * 50.0 * (camera.fov_y * 0.5).tan() / 640.0;
         assert!(far > near);
         assert!(far >= 14.0 * pixel_at_far);

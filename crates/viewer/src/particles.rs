@@ -394,6 +394,16 @@ impl Emitter {
         self.particles.iter().map(|p| p.position)
     }
 
+    /// Visible particle centers and radii for picking a particle-based actor.
+    pub fn pick_spheres(&self) -> impl Iterator<Item = (Vec3, f32)> + '_ {
+        self.particles.iter().filter_map(|particle| {
+            let (_, x, y, color) = self.look(particle);
+            let radius = x.hypot(y);
+            (color[3] > 0.05 && radius.is_finite() && radius > 0.0)
+                .then_some((particle.position, radius))
+        })
+    }
+
     /// Live particles.
     pub fn len(&self) -> usize {
         self.particles.len()
@@ -1812,6 +1822,29 @@ mod tests {
         let full = width_at(1.0);
         assert!((width_at(0.5) - full * 0.5).abs() < 1e-4);
         assert!(full > 0.0);
+    }
+
+    #[test]
+    fn picking_uses_rendered_particle_size_and_visibility() {
+        let mut p = params();
+        p.age_map = vec![AgeKey {
+            percent: 0.0,
+            scale: [0.4, 0.3],
+            color: [1.0; 4],
+        }];
+        let mut e = Emitter::new(p, Mat4::IDENTITY, 0, ParticleBlend::Alpha, 5);
+        let emitter = Mat4::from_translation(Vec3::new(2.0, 0.0, 1.0));
+        e.update(0.1, emitter);
+        let (position, extent) = e.pick_spheres().next().unwrap();
+        let (right, up) = billboard_basis(Vec3::Y);
+        let mut vertices = Vec::new();
+        e.quads(right, up, &mut vertices);
+        for vertex in vertices.iter().take(6) {
+            let radius = position.distance(Vec3::from(vertex.position));
+            assert!((radius - extent).abs() < 1e-4);
+        }
+        e.user_color[3] = 0.0;
+        assert_eq!(e.pick_spheres().count(), 0);
     }
 
     #[test]

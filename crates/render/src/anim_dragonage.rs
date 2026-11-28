@@ -1717,12 +1717,13 @@ pub struct SkinPlan {
     motion: Vec<Motion>,
     /// The track count of the clip the plan was built for.
     clip_tracks: usize,
+    rig_compatible: bool,
 }
 
 impl SkinPlan {
     /// The plan for sampling `skeleton` with `clip`.
     pub fn new(skeleton: &Skeleton, clip: &AnimData) -> SkinPlan {
-        let track_of_node = skeleton
+        let track_of_node: Vec<_> = skeleton
             .nodes
             .iter()
             .map(|node| {
@@ -1731,11 +1732,30 @@ impl SkinPlan {
                     .position(|t| t.bone.eq_ignore_ascii_case(&node.name))
             })
             .collect();
+        let matched_bones = skeleton
+            .nodes
+            .iter()
+            .zip(&track_of_node)
+            .filter(|(node, track)| node.bone.is_some() && track.is_some())
+            .count();
+        // A broad animation must match more than the few identically named joints shared by
+        // unrelated rigs. A small pose can legitimately key only eyes, hands or a single joint.
+        let required = skeleton.bone_count().min(clip.tracks.len()).div_ceil(3);
+        // Some scene clips key just a rig's top-level controller and have no joint channels.
+        let root_only = clip.tracks.len() == 1
+            && clip.tracks[0].bone.eq_ignore_ascii_case("root")
+            && track_of_node.contains(&Some(0));
         SkinPlan {
             track_of_node,
             motion: node_motion(skeleton),
             clip_tracks: clip.tracks.len(),
+            rig_compatible: (required > 0 && matched_bones >= required) || root_only,
         }
+    }
+
+    /// Whether an externally supplied scene clip matches this rig well enough to pose it.
+    pub fn rig_compatible(&self) -> bool {
+        self.rig_compatible
     }
 
     /// The track of each skeleton node, as an index into the clip's tracks (`None`: no track).

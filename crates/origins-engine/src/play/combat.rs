@@ -1618,6 +1618,7 @@ impl Play {
                 time,
                 weight,
                 since: now,
+                dialogue: old.dialogue,
             });
         }
         self.acting.insert(who, acting);

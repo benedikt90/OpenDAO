@@ -94,6 +94,8 @@ struct Camera {
     // The irradiance matrices (red, green, blue) of each light probe of the scene, in order.
     probe_sh: array<mat4x4<f32>, 72>,
     actor_contacts: array<vec4<f32>, 16>,
+    // XY projection per metre of height, floor Z, and the exact picking ID.
+    actor_shadow_projection: array<vec4<f32>, 16>,
 }
 
 // The point lights' light on a directional-lit surface is scaled by this (a guess: the game's
@@ -311,8 +313,7 @@ fn vs_sky(v: VertexIn) -> VertexOut {
     return out;
 }
 
-@vertex
-fn vs_skinned(v: VertexIn, s: SkinIn) -> VertexOut {
+fn skinned_vertex(v: VertexIn, s: SkinIn) -> VertexOut {
     let skin = s.weights.x * palette[s.joints.x]
         + s.weights.y * palette[s.joints.y]
         + s.weights.z * palette[s.joints.z]
@@ -333,6 +334,28 @@ fn vs_skinned(v: VertexIn, s: SkinIn) -> VertexOut {
     out.room_falloff = 0.0;
     out.terrain_local0 = vec3<f32>(0.0);
     out.terrain_local1 = vec3<f32>(0.0);
+    return out;
+}
+
+@vertex
+fn vs_skinned(v: VertexIn, s: SkinIn) -> VertexOut {
+    return skinned_vertex(v, s);
+}
+
+@vertex
+fn vs_actor_shadow(v: VertexIn, s: SkinIn) -> VertexOut {
+    var out = skinned_vertex(v, s);
+    for (var i = 0u; i < 16u; i++) {
+        let projection = camera.actor_shadow_projection[i];
+        if (projection.w <= 0.0) { break; }
+        if (object.ids.x == u32(projection.w)) {
+            let height = clamp(out.world.z - projection.z, 0.0, 3.0);
+            let pos = out.world + vec3<f32>(height * projection.xy, 0.0);
+            out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
+            return out;
+        }
+    }
+    out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     return out;
 }
 
@@ -1162,7 +1185,10 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
                 for (var i = 0u; i < 16u; i++) {
                     let actor = camera.actor_contacts[i];
                     if (actor.w <= 0.0) { break; }
-                    let horizontal = length(f.world.xy - actor.xy);
+                    let offset = f.world.xy - actor.xy;
+                    let projected = 1.6 * camera.actor_shadow_projection[i].xy;
+                    let fraction = clamp(dot(offset, projected) / max(dot(projected, projected), 1e-4), 0.0, 1.0);
+                    let horizontal = length(offset - fraction * projected);
                     let radius = max(1.0, actor.w * 2.5);
                     let floor = 1.0 - smoothstep(0.04, 0.18, abs(f.world.z - actor.z));
                     reach = max(reach, floor * (1.0 - smoothstep(radius * 0.65, radius, horizontal)));
