@@ -350,7 +350,7 @@ enum Step {
 
 /// Recover eye centres and axes from a gaze-free skin palette. The bind pose chooses the
 /// local optical axis closest to the head's forward direction; unsupported rigs are skipped.
-fn posed_eyes(
+pub(super) fn posed_eyes(
     skeleton: &Skeleton,
     palette: &[Bone],
     model: Mat4,
@@ -365,11 +365,14 @@ fn posed_eyes(
     let Some(hbone) = head.bone else {
         return Vec::new();
     };
-    let Some(hinv) = skeleton.inverse_bind.get(hbone) else {
+    let (Some(hinv), Some(head_skin)) = (skeleton.inverse_bind.get(hbone), palette.get(hbone)) else {
         return Vec::new();
     };
     let hbind = Mat4::from_cols_array(hinv).inverse();
     let head_forward = -hbind.y_axis.truncate().normalize_or_zero();
+    let posed_head = model * Mat4::from_cols_array(head_skin);
+    let neutral_forward = posed_head.transform_vector3(head_forward);
+    let up = posed_head.transform_vector3(Vec3::Z);
     let mut result = Vec::new();
     for (index, node) in skeleton.nodes.iter().enumerate().filter(|(_, n)| {
         n.name.eq_ignore_ascii_case("eye_left") || n.name.eq_ignore_ascii_case("eye_right")
@@ -399,12 +402,17 @@ fn posed_eyes(
         }
         let current = model * Mat4::from_cols_array(skin) * bind;
         let (_, rotation, position) = current.to_scale_rotation_translation();
-        let parent_rotation = rotation * Quat::from_array(node.bind.rotation).inverse();
+        let Some(parent) = node.parent.and_then(|i| skeleton.nodes[i].bone) else { continue };
+        let (Some(parent_skin), Some(parent_inv)) = (palette.get(parent), skeleton.inverse_bind.get(parent)) else { continue };
+        let (_, parent_rotation, _) = (model * Mat4::from_cols_array(parent_skin)
+            * Mat4::from_cols_array(parent_inv).inverse()).to_scale_rotation_translation();
         result.push((
             index,
             super::talk_look::PosedEye {
                 position,
                 forward: rotation * axis,
+                neutral_forward,
+                up,
                 parent_rotation,
             },
         ));
@@ -1563,6 +1571,8 @@ impl Play {
                                     let eye = super::talk_look::PosedEye {
                                         position,
                                         forward,
+                                        neutral_forward: base_eyes[0].1.neutral_forward,
+                                        up: base_eyes[0].1.up,
                                         parent_rotation,
                                     };
                                     if let Some(swing) = super::talk_look::eye_swing(eye, target) {
@@ -1661,14 +1671,14 @@ impl Play {
                                     });
                                 if !authored {
                                     let forward = eye.forward.normalize_or_zero();
-                                    let right = forward.cross(Vec3::Z).normalize_or_zero();
-                                    let up = right.cross(forward).normalize_or_zero();
+                                    let up = eye.up.normalize_or_zero();
                                     let turned = eye.parent_rotation
                                         * swing
                                         * eye.parent_rotation.inverse()
                                         * forward;
-                                    let pitch = turned.dot(up).atan2(turned.dot(forward));
-                                    let follow = (-pitch).clamp(0.0, 10f32.to_radians())
+                                    let neutral = eye.neutral_forward.normalize_or_zero();
+                                    let pitch = |ray: Vec3| ray.dot(up).atan2(ray.dot(neutral));
+                                    let follow = (pitch(forward) - pitch(turned)).clamp(0.0, 10f32.to_radians())
                                         * 0.6
                                         * self.dialogue_look.weight(tracked.object);
                                     if follow > 0.0

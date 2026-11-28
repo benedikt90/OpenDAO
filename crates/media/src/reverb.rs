@@ -6,6 +6,7 @@
 const MAX_REFLECTION_DELAY: f32 = 0.3;
 const MAX_REVERB_DELAY: f32 = 0.1;
 const REFLECTION_SPREAD: f32 = 0.005;
+const ROOM_TRANSITION_SECONDS: f32 = 0.16;
 const ROOM_HF_REFERENCE_HZ: f32 = 5000.0;
 /// The measured first diffuse returns at 44.1 kHz after the two authored delays.
 const DIFFUSE_ONSET: [usize; 2] = [64, 95];
@@ -13,6 +14,15 @@ const DIFFUSE_ONSET: [usize; 2] = [64, 95];
 const EARLY_RETURN_GAIN: f32 = 0.2807;
 /// Normalizes the diffuse network using the Concert Hall impulse with RoomHF at unity.
 const DIFFUSE_RETURN_GAIN: f32 = -0.289;
+
+/// A first reflection from one room surface, with a round-trip delay and stereo return gains.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct RoomReflection {
+    pub delay: f32,
+    pub gain: [f32; 2],
+}
+
+pub const ROOM_REFLECTIONS: usize = 6;
 
 /// What a preset asks of the reverb.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,6 +40,7 @@ pub struct ReverbParams {
     /// Room level at 5 kHz, in millibels relative to the room's low frequencies.
     pub room_hf: i32,
     authored_late_delay: Option<f32>,
+    room_reflections: Option<[RoomReflection; ROOM_REFLECTIONS]>,
 }
 
 impl ReverbParams {
@@ -43,7 +54,18 @@ impl ReverbParams {
             reflection_gain: 0.0,
             room_hf: 0,
             authored_late_delay: None,
+            room_reflections: None,
         }
+    }
+
+    /// Replace the preset's single reflection with echoes from the measured room surfaces.
+    /// Keep the authored late-return routing when a preset was supplied.
+    pub fn with_room_reflections(
+        mut self,
+        reflections: [RoomReflection; ROOM_REFLECTIONS],
+    ) -> Self {
+        self.room_reflections = Some(reflections);
+        self
     }
 
     pub fn from_preset(preset: &crate::fev::Reverb) -> ReverbParams {
@@ -160,6 +182,14 @@ impl Channel {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ReflectionTap {
+    frames: usize,
+    gain: [f32; 2],
+}
+
+type ReflectionTaps = [ReflectionTap; ROOM_REFLECTIONS];
+
 /// The reverb unit converts the send into a reflection and a diffused tail.
 /// Switching off fades the returns out.
 pub struct Reverb {
@@ -179,6 +209,13 @@ pub struct Reverb {
     reflection_gain: f32,
     reflection_pole: f32,
     reflection_filter: [f32; 2],
+    // Both sets of taps read the same history, so room changes do not pitch-shift a delay line.
+    taps: ReflectionTaps,
+    previous_taps: ReflectionTaps,
+    room_mix: f32,
+    previous_room_mix: f32,
+    transition: f32,
+    filter_target: [f32; 3],
 }
 
 impl Reverb {
@@ -200,6 +237,12 @@ impl Reverb {
             reflection_gain: 0.0,
             reflection_pole: 0.0,
             reflection_filter: [0.0; 2],
+            taps: ReflectionTaps::default(),
+            previous_taps: ReflectionTaps::default(),
+            room_mix: 0.0,
+            previous_room_mix: 0.0,
+            transition: 1.0,
+            filter_target: [0.0; 3],
         }
     }
 
@@ -208,7 +251,22 @@ impl Reverb {
     }
 
     pub fn set(&mut self, params: Option<ReverbParams>) {
-        if !self.active() && params.is_some() {
+        let was_active = self.active();
+        let previous_room = self.params.and_then(|p| p.room_reflections);
+        let next_room = params.and_then(|p| p.room_reflections);
+        if previous_room != next_room {
+            self.previous_taps = self.taps;
+            self.previous_room_mix = self.room_mix;
+            let to_tap = |reflection: RoomReflection| ReflectionTap {
+                frames: (reflection.delay.clamp(0.0, MAX_REFLECTION_DELAY) * self.rate as f32)
+                    .round() as usize,
+                gain: reflection.gain,
+            };
+            self.taps = next_room.map_or_else(ReflectionTaps::default, |taps| taps.map(to_tap));
+            self.room_mix = if next_room.is_some() { 1.0 } else { 0.0 };
+            self.transition = 0.0;
+        }
+        if !was_active && params.is_some() {
             self.delay_line.fill(0.0);
             self.reflection_filter = [0.0; 2];
         }
@@ -216,16 +274,20 @@ impl Reverb {
         if let Some(p) = params {
             // A comb's gain for a 60 dB fall over the decay time, at its own length
             let delay = COMBS[1] as f32 / 44100.0;
-            self.feedback = 10f32.powf(-3.0 * delay / p.decay_time).min(0.97);
-            // GUESSED: the damping rises as the highs' decay falls under the mids'
-            self.damp = (1.0 - p.decay_hf_ratio).clamp(0.0, 0.9);
+            let feedback = 10f32.powf(-3.0 * delay / p.decay_time).min(0.97);
+            // The damping rises as the highs' decay falls under the mids'.
+            let damp = (1.0 - p.decay_hf_ratio).clamp(0.0, 0.9);
+            let pole = room_hf_pole(p.room_hf, self.rate);
+            self.filter_target = [feedback, damp, pole];
+            if !was_active || (previous_room.is_none() && next_room.is_none()) {
+                [self.feedback, self.damp, self.reflection_pole] = self.filter_target;
+            }
             // The original truncates the authored float before advancing the delay line.
             let frames =
                 |seconds: f32| ((seconds as f64 * self.rate as f64) as usize).saturating_sub(1);
             let reflection_delay = p.reflection_delay.clamp(0.0, MAX_REFLECTION_DELAY);
             let left = frames(reflection_delay);
             self.reflection_delay = [left, left + frames(REFLECTION_SPREAD)];
-            self.reflection_pole = room_hf_pole(p.room_hf, self.rate);
             self.late_delay = p.authored_late_delay.map_or(0, |late| {
                 ((f64::from(reflection_delay) + f64::from(late)) * f64::from(self.rate)) as usize
             });
@@ -245,7 +307,10 @@ impl Reverb {
 
     /// Whether the unit has anything to add (a return that is on, or a tail still sounding).
     pub fn active(&self) -> bool {
-        self.params.is_some() || self.wet > 1e-4 || self.reflection_gain > 1e-4
+        self.params.is_some()
+            || self.wet > 1e-4
+            || self.reflection_gain > 1e-4
+            || (self.transition < 1.0 && self.previous_room_mix > 0.0)
     }
 
     /// Process one stereo frame of send, returning the wet frame to add to the mix.
@@ -253,6 +318,18 @@ impl Reverb {
         let target = self.params.map_or(0.0, |p| p.wet);
         let step = 2.0 / self.rate as f32;
         self.wet += (target - self.wet).clamp(-step, step);
+        let blending = self.transition < 1.0;
+        self.transition =
+            (self.transition + 1.0 / (ROOM_TRANSITION_SECONDS * self.rate as f32)).min(1.0);
+        if blending || self.room_mix > 0.0 {
+            let smooth = 1.0 / (0.035 * self.rate as f32);
+            self.feedback += (self.filter_target[0] - self.feedback) * smooth;
+            self.damp += (self.filter_target[1] - self.damp) * smooth;
+            self.reflection_pole += (self.filter_target[2] - self.reflection_pole) * smooth;
+            if self.transition == 1.0 && self.room_mix == 0.0 {
+                [self.feedback, self.damp, self.reflection_pole] = self.filter_target;
+            }
+        }
         let reflection_target = self.params.map_or(0.0, |p| p.reflection_gain);
         self.reflection_gain += (reflection_target - self.reflection_gain).clamp(-step, step);
         let mono = (send[0] + send[1]) * 0.25;
@@ -270,11 +347,30 @@ impl Reverb {
             self.delay_line[self.delay_pos.wrapping_sub(self.late_delay) & mask]
                 * (0.5 * self.diffuse_gain)
         };
+        let mut room = [0.0; 2];
+        let room_mix =
+            self.transition * self.room_mix + (1.0 - self.transition) * self.previous_room_mix;
+        let mut sum_taps = |taps: &ReflectionTaps, gain: f32| {
+            if gain > 0.0 {
+                for tap in taps {
+                    let sample =
+                        self.delay_line[self.delay_pos.wrapping_sub(tap.frames) & mask] * gain;
+                    room[0] += sample * tap.gain[0];
+                    room[1] += sample * tap.gain[1];
+                }
+            }
+        };
+        sum_taps(&self.taps, self.transition * self.room_mix);
+        sum_taps(
+            &self.previous_taps,
+            (1.0 - self.transition) * self.previous_room_mix,
+        );
         let mut out = [0.0; 2];
-        for ((o, ch), delay) in out
+        for (((o, ch), delay), room_return) in out
             .iter_mut()
             .zip(&mut self.channels)
             .zip(self.reflection_delay)
+            .zip(room)
         {
             let reflected =
                 self.delay_line[self.delay_pos.wrapping_sub(delay) & mask] * self.reflection_gain;
@@ -285,7 +381,7 @@ impl Reverb {
             for a in &mut ch.allpasses {
                 sum = a.tick(sum);
             }
-            *o = sum * self.wet + reflected;
+            *o = sum * self.wet + reflected * (1.0 - room_mix) + room_return;
         }
         self.delay_pos = (self.delay_pos + 1) & mask;
         out
@@ -317,6 +413,36 @@ mod tests {
         let mut off = Reverb::new(44100);
         assert!(!off.active());
         assert_eq!(off.tick([1.0, 1.0]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn room_taps_follow_distance_and_fade_out() {
+        let rate = 8000;
+        let delay_frames = 120;
+        let mut reflections = [RoomReflection::default(); ROOM_REFLECTIONS];
+        reflections[0] = RoomReflection {
+            delay: delay_frames as f32 / rate as f32,
+            gain: [0.08, 0.05],
+        };
+        let mut params = ReverbParams::from_eax(0.5, 1.0, -1000, 0);
+        params.wet = 0.0;
+        let mut reverb = Reverb::new(rate);
+        reverb.set(Some(params.with_room_reflections(reflections)));
+        for _ in 0..rate {
+            reverb.tick([0.0; 2]);
+        }
+        assert_eq!(reverb.tick([1.0; 2]), [0.0; 2]);
+        for _ in 1..delay_frames {
+            assert_eq!(reverb.tick([0.0; 2]), [0.0; 2]);
+        }
+        assert_eq!(reverb.tick([0.0; 2]), [0.08, 0.05]);
+
+        reverb.set(None);
+        assert!(reverb.active());
+        for _ in 0..rate {
+            reverb.tick([0.0; 2]);
+        }
+        assert!(!reverb.active());
     }
 
     #[test]

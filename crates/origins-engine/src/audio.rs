@@ -32,8 +32,9 @@
 //! click of their type. The Options screen's audio sliders and switches set the buses live.
 //!
 //! The audio triggers of the area (see `zones`): a type 4 trigger's own `SoundList` sounds while the party is in it, the
-//! `ReverbPreset` of the zones and the area runs the mixer's reverb (the presets of `master_reverb.fev`), and a type 5
-//! zone's states set the music event's `music_state`. The main track is audible within its
+//! `ReverbPreset` of the zones and the area selects the baseline from `master_reverb.fev`. Where an indoor room can
+//! be measured and dynamic reverb is enabled, its surfaces shape the reflections and decay. A type 5 zone sets the music event's `music_state`.
+//! The main track is audible within its
 //! authored parameter regions. `SetMusicVolumeStateByTag` changes the state a zone sets.
 //!
 //! Not done: the level-based choice of the combat layer (the engine's `+0x84` gate, not decoded),
@@ -53,6 +54,7 @@ use aurora::gff3::Gff3;
 use aurora::gff4_write::{Record, Value};
 use aurora::resman::ResMan;
 use dragonage::game_state::{PlayKind, SoundRequest};
+use dragonage::physics::Collision;
 use dragonage::world::World;
 use glam::Vec3;
 use media::fev::{
@@ -1302,6 +1304,10 @@ pub struct AppAudio {
     music_zone_state: Option<(f32, i32)>,
     /// The preset the mixer's reverb is set to now (empty for none).
     reverb_now: String,
+    authored_reverb: Option<ReverbParams>,
+    reverb_sent: Option<ReverbParams>,
+    room_probe: acoustics::RoomProbe,
+    geometry_reverb: bool,
     /// Sound set tables by set name (`sse_<set>.gda`), None when the install has no such table.
     sets: HashMap<String, Option<Rc<Vec<SetEntry>>>>,
     /// Sound set entries waiting for their delay to run out.
@@ -1439,6 +1445,10 @@ impl AppAudio {
             area_reverb: String::new(),
             reverb_table: None,
             reverb_now: String::new(),
+            authored_reverb: None,
+            reverb_sent: None,
+            room_probe: acoustics::RoomProbe::default(),
+            geometry_reverb: crate::options_file::flag(crate::options_file::DYNAMIC_REVERB, false),
             music_zone_state: None,
             sets: HashMap::default(),
             line_voice: None,
@@ -1607,7 +1617,12 @@ impl AppAudio {
             .and_then(|id| world.object(id))
             .map(|o| o.position)
         {
-            self.sync_zones(at);
+            let collision = if self.geometry_reverb {
+                world.loaded_area_collision()
+            } else {
+                None
+            };
+            self.sync_zones(at, collision, dt);
         }
         self.advance_music_zone(dt);
         self.restart_ambient();
@@ -1962,7 +1977,7 @@ impl AppAudio {
 
     /// Move the party's position into the audio zones: the entries of a type 4 zone start when the party goes in and stop
     /// when it goes out, and the reverb is the one the zones it stands in (else the area) name.
-    fn sync_zones(&mut self, at: [f32; 3]) {
+    fn sync_zones(&mut self, at: [f32; 3], collision: Option<&Collision>, dt: f32) {
         for z in 0..self.zones.len() {
             let inside = self.zones[z].volume.contains(at);
             if inside == self.zones[z].inside {
@@ -2006,6 +2021,11 @@ impl AppAudio {
                 });
             }
         }
+        if let Some(collision) = collision {
+            let indoor_zone =
+                acoustics::indoor_preset(zones::reverb_preset(&self.zones, &self.area_reverb));
+            self.room_probe.update(collision, at, dt, indoor_zone);
+        }
         self.apply_reverb();
     }
 
@@ -2040,23 +2060,27 @@ impl AppAudio {
         audio_log(|| format!("SetMusicVolumeStateByTag \"{tag}\" {state}"));
     }
 
-    /// Set the mixer's reverb to the preset the zones and the area ask for now, when it changed.
+    /// Update the authored zone and the effective room response independently.
     fn apply_reverb(&mut self) {
-        let want = zones::reverb_preset(&self.zones, &self.area_reverb).to_string();
-        if want == self.reverb_now {
-            return;
+        let want = zones::reverb_preset(&self.zones, &self.area_reverb);
+        if want != self.reverb_now {
+            let want = want.to_string();
+            self.authored_reverb = if want.is_empty() {
+                None
+            } else {
+                self.reverb_params(&want)
+            };
+            audio_log(|| format!("reverb {want:?}: {:?}", self.authored_reverb));
+            if let Some(capture) = &self.capture {
+                audio_log(|| format!("capture reverb {want:?} frame={}", capture.frames_written));
+            }
+            self.reverb_now = want;
         }
-        let params = if want.is_empty() {
-            None
-        } else {
-            self.reverb_params(&want)
-        };
-        audio_log(|| format!("reverb \"{want}\": {params:?}"));
-        if let Some(capture) = &self.capture {
-            audio_log(|| format!("capture reverb \"{want}\" frame={}", capture.frames_written));
+        let params = self.room_probe.response(self.authored_reverb);
+        if params != self.reverb_sent {
+            self.reverb_sent = params;
+            self.commands.set_reverb(params);
         }
-        self.reverb_now = want;
-        self.commands.set_reverb(params);
     }
 
     /// The reverb a preset name stands for, from `master_reverb.fev` (names compare in any case). None for a name it does
@@ -2555,7 +2579,7 @@ impl AppAudio {
             return None;
         }
         let (mix, wave) = waves[self.random(waves.len())].clone();
-        self.speak_sample(world, object, &mix, &wave)
+        self.speak_sample(world, object, &mix, &wave, false)
             .map(|(voice, _)| voice)
     }
 
@@ -2585,7 +2609,7 @@ impl AppAudio {
         }
         self.stop_bark(source);
         self.line_speaker = Some(source);
-        if let Some((voice, seconds)) = self.speak_sample(world, source, &mix, &wave) {
+        if let Some((voice, seconds)) = self.speak_sample(world, source, &mix, &wave, true) {
             self.line_voice = Some(voice);
             self.line_sample = Some((bank.to_owned(), str_ref));
             self.line_voice_left = seconds;
@@ -2634,7 +2658,7 @@ impl AppAudio {
             self.line_voice_left = 0.0;
             self.line_speaker = None;
         }
-        let (voice, seconds) = self.speak_sample(world, speaker, &mix, &wave)?;
+        let (voice, seconds) = self.speak_sample(world, speaker, &mix, &wave, false)?;
         if self.barks_paused {
             self.commands.pause(voice, true);
         }
@@ -2660,9 +2684,13 @@ impl AppAudio {
         source: nwscript::ObjectId,
         mix: &EventMix,
         wave: &WaveRef,
+        foreground_dialogue: bool,
     ) -> Option<(VoiceId, f32)> {
+        // Close-up speech is heard from much nearer than room ambience. Keep its dry
+        // level intact and send less of it to both the early reflections and the tail.
         let mut params = PlayParams {
             bus: category(SourceKind::Voice),
+            reverb_send: if foreground_dialogue { 0.5 } else { 1.0 },
             emitter: speaker_emitter(world, source),
             ..Default::default()
         };
@@ -3112,6 +3140,9 @@ impl AppAudio {
         self.zones.clear();
         self.area_reverb.clear();
         self.reverb_now.clear();
+        self.authored_reverb = None;
+        self.reverb_sent = None;
+        self.room_probe = acoustics::RoomProbe::default();
         self.music_zone_state = None;
         self.commands.set_reverb(None);
     }
@@ -3219,6 +3250,7 @@ fn seed() -> u64 {
     nanos | 1
 }
 
+mod acoustics;
 mod zones;
 
 #[cfg(test)]
@@ -3926,24 +3958,24 @@ mod tests {
                 .collect()
         };
 
-        audio.sync_zones([50.0, 0.0, 0.0]);
+        audio.sync_zones([50.0, 0.0, 0.0], None, 0.0);
         assert_eq!(
             reverbs(&rx),
             vec![Some(params(1.5))],
             "outside: the area's reverb"
         );
         assert!(audio.ambient[0].held);
-        audio.sync_zones([0.0, 0.0, 0.0]);
+        audio.sync_zones([0.0, 0.0, 0.0], None, 0.0);
         assert_eq!(reverbs(&rx), vec![Some(params(2.9))], "inside: the zone's");
         assert!(!audio.ambient[0].held);
-        audio.sync_zones([1.0, 1.0, 0.0]);
+        audio.sync_zones([1.0, 1.0, 0.0], None, 0.0);
         assert!(reverbs(&rx).is_empty(), "no change, no command");
-        audio.sync_zones([50.0, 0.0, 0.0]);
+        audio.sync_zones([50.0, 0.0, 0.0], None, 0.0);
         assert!(audio.ambient[0].held, "out again");
         assert_eq!(reverbs(&rx), vec![Some(params(1.5))]);
 
         // the music zone: the state comes after its delay
-        audio.sync_zones([100.0, 0.0, 0.0]);
+        audio.sync_zones([100.0, 0.0, 0.0], None, 0.0);
         assert_eq!(audio.music_zone_state, Some((1.5, 3)));
         audio.advance_music_zone(1.0);
         assert_eq!(audio.music_state, None);
@@ -3952,7 +3984,7 @@ mod tests {
         audio.set_music_zone_state("hall", 5);
         audio.advance_music_zone(0.0);
         assert_eq!(audio.music_state, Some(5.0), "inside: applied now");
-        audio.sync_zones([50.0, 0.0, 0.0]);
+        audio.sync_zones([50.0, 0.0, 0.0], None, 0.0);
         audio.advance_music_zone(0.0);
         assert_eq!(audio.music_state, Some(1.0), "the exit state");
     }

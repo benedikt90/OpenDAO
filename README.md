@@ -52,6 +52,9 @@ You can also run the engine directly without Python:
 ./target/release/origins-engine --help
 ```
 
+Audio defaults to the game's authored reverb presets. To add room geometry and material effects, put
+`AudioOptions.DynamicReverb = 1` in the settings file passed to `--config`.
+
 ## Performance
 
 Soft local-light shadows were the largest measured enhancement cost in the two scenes above. On an Apple M1 Max at 2560 × 1440 with the showcase effects enabled, optimizing the shadow filter reduced frame time from **25.82 to 24.91 ms** in Eamon’s dialogue and from **17.59 to 17.24 ms** in the tavern. Each figure averages four run medians. Both builds used the same shadow samples and quality setting, and the sampled high-quality image states matched.

@@ -22,6 +22,8 @@ use crate::keymap;
 
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+pub const DYNAMIC_REVERB: &str = "AudioOptions.DynamicReverb";
+
 /// The primary keys the player rebound, by the binding's label (the ones the config file or the Controls tab set).
 static BOUND: Mutex<Vec<(String, KeyCode)>> = Mutex::new(Vec::new());
 
@@ -78,13 +80,14 @@ pub fn flag(name: &str, default: bool) -> bool {
     value(name).map_or(default, |n| n.round() != 0.0)
 }
 
-/// The option lines of a config text: the `Name = value` lines whose name is an option the screen has.
+/// The engine and Options screen settings in a config text.
 pub fn parse(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|line| {
             let (key, value) = line.split_once('=')?;
             let key = key.trim();
-            gui_options::is_option(key).then(|| (key.to_string(), value.trim().to_string()))
+            (key == DYNAMIC_REVERB || gui_options::is_option(key))
+                .then(|| (key.to_string(), value.trim().to_string()))
         })
         .collect()
 }
@@ -737,7 +740,7 @@ mod tests {
 
     #[test]
     fn a_changed_option_is_written_and_read_back() {
-        let config = "volume_music = 0.5\nGameOptions.DifficultyLevel = 1\n";
+        let config = "volume_music = 0.5\nGameOptions.DifficultyLevel = 1\nAudioOptions.DynamicReverb = 1\n";
         let text = with_option(config, "GameOptions.DifficultyLevel", "2");
         let text = with_option(&text, "AudioOptions.MusicVolume", "4");
         // The new value is read back, the old line is replaced and not duplicated
@@ -745,6 +748,7 @@ mod tests {
             parse(&text),
             vec![
                 ("GameOptions.DifficultyLevel".to_string(), "2".to_string()),
+                (DYNAMIC_REVERB.to_string(), "1".to_string()),
                 ("AudioOptions.MusicVolume".to_string(), "4".to_string()),
             ]
         );

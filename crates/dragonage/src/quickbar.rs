@@ -203,11 +203,21 @@ impl World {
                 .and_then(|&class| self.rules.tables().class(class as i32))
                 .is_some_and(|c| c.uses_mana);
             abilities.retain(|&a| {
-                let spell = a >= 10000;
+                let spell = self.ability_row(a, "AbilityType") as i32 == crate::chargen::ABILITY_SPELL;
                 self.quickable(a) && spell == mana
             });
         }
         abilities
+    }
+
+    /// Creation can rebuild the ability list on an existing character object. Drop shortcuts
+    /// left by the previous build so the final bar reflects the abilities the hero holds.
+    pub(crate) fn prune_creation_shortcuts(&mut self, who: ObjectId) {
+        let owned = self.creature_ability_list(who);
+        let game = &mut self.game;
+        game.quickslots.retain(|key, ability| {
+            key.0 != who || *ability == 0 || owned.contains(ability) || game.quick_items.contains_key(key)
+        });
     }
 
     /// Put `ability` in quickslot `slot` (0-based) of `who`, as the player's drag from the spells or talents

@@ -1252,11 +1252,17 @@ impl NewGame {
         data.head_morph.clear();
         data.head_nodes.clear();
         let lists = Lists::new(&self.config, race, gender).existing(&self.rm);
-        let (parts, tints) = chargen::head_of(&self.rm, &lists, &self.choices.look);
+        let default_look;
+        let look = if self.published == (race, gender) {
+            &self.choices.look
+        } else {
+            default_look = chargen::preset_look(&self.rm, &lists, 0);
+            &default_look
+        };
+        let (parts, tints) = chargen::head_of(&self.rm, &lists, look);
         data.head_parts = parts;
         data.head_tints = tints;
         // The preset's shape targets with the shape sliders' scales (see `SHAPES`), made again only when one input moved
-        let look = &self.choices.look;
         let key = (
             (race, gender),
             look.head,
@@ -1480,6 +1486,23 @@ pub fn set_campaign_names(screens: &mut GuiManager, names: &HashMap<usize, Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn initial_paperdoll_has_preset_hair_before_a_race_or_class_is_chosen() {
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let campaigns = dragonage::campaigns::Campaigns::discover(&dir);
+        let campaign = campaigns.campaign(chargen::MODULE_ORIGINS).unwrap();
+        let (rm, names) = campaigns.mount(&dir, campaign).unwrap();
+        let mut creator = NewGame::new(Arc::new(rm), &names, chargen::MODULE_ORIGINS, campaign);
+        for gender in [chargen::GENDER_MALE, chargen::GENDER_FEMALE] {
+            creator.choices.gender = gender;
+            let appearance = creator.hero(None).unwrap().appearance_data.unwrap();
+            let hair = &appearance.head_parts[chargen::PART_HAIR];
+            assert!(!hair.is_empty(), "no hair for gender {gender}");
+            assert!(creator.rm.has(hair, filetype::from_extension("mmh").unwrap()));
+        }
+    }
+
     /// Pass 738: the stubble slider scales the face node's facial-hair weights, and the extra sliders name labels the
     /// movie's list has.
     #[test]

@@ -911,6 +911,7 @@ impl World {
         self.awakening_creation_select(hero, EventType::CHARGEN_SELECT_BACKGROUND, background);
         let opening = self.awakening_opening(hero, i32::from(quick_start));
         self.game.awakening_creation_attributes = None;
+        self.prune_creation_shortcuts(hero);
         opening
     }
 
@@ -967,6 +968,7 @@ impl World {
         // sys_chargen 0x720b signals module event 1027 asynchronously. Its
         // transition selects the first area before that area's enter scripts run.
         self.dispatch_signalled();
+        self.prune_creation_shortcuts(hero);
         self.take_creation_destination(first_request)
     }
 
@@ -1109,6 +1111,22 @@ impl World {
         owned: &[i32],
         level: f32,
     ) -> bool {
+        let kind = row.int("AbilityType");
+        if kind == ABILITY_SPELL {
+            let class = self.creature_property(id, crate::rules::tables::CURRENT_CLASS, 0) as i32;
+            if self.rules.tables().class(class).is_some_and(|class| !class.uses_mana) {
+                return false;
+            }
+        }
+        if matches!(kind, ABILITY_TALENT | ABILITY_SPELL) {
+            let gui = row.int("GUIType");
+            let gate = self.twoda("guitypes").and_then(|types| {
+                types.row(types.row_for_numeric_id(gui)?).map(|row| row.int("Ability"))
+            }).unwrap_or_default();
+            if gate > 0 && !owned.contains(&gate) {
+                return false;
+            }
+        }
         let prereq = row.int("PrereqAbility");
         if row.int("PrereqLevel") as f32 > level || (prereq > 0 && !owned.contains(&prereq)) {
             return false;
@@ -2019,7 +2037,21 @@ mod tests {
             world.load_module(campaign).unwrap();
             let hero = world.make_origin_hero(origin, choices.race, choices.class);
             world.enter_module(hero);
-            world.finish_origins_creation(hero, exit)
+            // The creation screen can change class after an earlier selection has populated
+            // the quickbar. This shortcut is absent from the new class's build.
+            if choices.class != CLASS_WIZARD {
+                world.set_quickslot(hero, 23, 200254);
+            }
+            let destination = world.finish_origins_creation(hero, exit);
+            let owned = world.creature_ability_list(hero);
+            let spells = owned.iter().filter(|&&ability| {
+                world.ability_row(ability, "AbilityType") as i32 == ABILITY_SPELL
+            }).count();
+            assert_eq!(spells > 0, choices.class == CLASS_WIZARD, "{}", origin.label);
+            for slot in world.quickbar(hero).into_iter().flatten() {
+                assert!(owned.contains(&slot.ability), "{} has stale shortcut {}", origin.label, slot.ability);
+            }
+            destination
         };
         let mut checked = 0;
         for row in (0..defaults.row_count()).filter_map(|i| defaults.row(i)) {
@@ -2041,9 +2073,9 @@ mod tests {
                 "advanced creation for {}",
                 selected.label
             );
+            assert_eq!(finish(&selected, &choices, CHARGEN_EXIT_BASIC), destination);
             if choices.race == RACE_ELF && choices.class == CLASS_WARRIOR && choices.background == 1
             {
-                assert_eq!(finish(&selected, &choices, CHARGEN_EXIT_BASIC), destination);
                 assert_eq!(
                     finish(&selected, &choices, CHARGEN_EXIT_DEFAULT),
                     Some((

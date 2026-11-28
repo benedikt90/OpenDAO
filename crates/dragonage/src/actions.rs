@@ -952,11 +952,16 @@ impl World {
     /// The animation `owner` is playing through CommandPlayAnimation: its `anim_base` id and the
     /// seconds it has played, when the head of the queue is one that has started.
     pub fn playing_animation(&self, owner: ObjectId) -> Option<(i32, f32)> {
+        self.playing_animation_window(owner).map(|(id, elapsed, _)| (id, elapsed))
+    }
+
+    /// The running animation and its remaining command time, used to blend back to idle.
+    pub fn playing_animation_window(&self, owner: ObjectId) -> Option<(i32, f32, f32)> {
         let head = self.current_command(owner)?;
         let cmd = head.borrow();
         match cmd.body {
             Body::Animate { animation, .. } if cmd.status == Status::Running => {
-                Some((animation, (cmd.run.total - cmd.run.remaining).max(0.0)))
+                Some((animation, (cmd.run.total - cmd.run.remaining).max(0.0), cmd.run.remaining))
             }
             _ => None,
         }
@@ -2381,8 +2386,12 @@ impl World {
     /// has no navmesh.
     pub fn area_collision(&mut self) -> Option<&Collision> {
         self.ensure_navmesh();
-        let area = self.current_area();
-        self.actions.navmesh_for(area).map(NavMesh::collision)
+        self.loaded_area_collision()
+    }
+
+    /// Read the acoustic and gameplay geometry once the area collision has been built.
+    pub fn loaded_area_collision(&self) -> Option<&Collision> {
+        self.actions.navmesh_for(self.current_area()).map(NavMesh::collision)
     }
 
     /// Build the navmesh of the current area once, when it is first needed.

@@ -326,11 +326,17 @@ fn foreground_listener_eye_contact_uses_retail_eye_bones() {
                 || t.bone.eq_ignore_ascii_case("eye_Right")
                 || t.bone.eq_ignore_ascii_case("head")
                 || t.bone.eq_ignore_ascii_case("neck"))));
-    let looked = play.layer_job(ti, anim, now, false, None).palette();
-    assert_ne!(
-        looked[eye], base[eye],
-        "the listener's retail eye bone moves"
-    );
+    // The final solver uses the composed palette, after the layer job. Check that
+    // the real eye's parent frame turns the rendered optical axis toward a target.
+    let (_, posed) = super::super::anim::posed_eyes(&anim.skeleton, &base, glam::Mat4::IDENTITY)
+        .into_iter()
+        .find(|(node, _)| anim.skeleton.nodes[*node].bone == Some(eye))
+        .expect("the installed eye has a posed optical axis");
+    let right = posed.neutral_forward.cross(posed.up).normalize();
+    let target = posed.position + posed.neutral_forward.normalize() * 2.0 + right * 0.3;
+    let swing = super::super::talk_look::eye_swing(posed, target).unwrap();
+    let looked = posed.parent_rotation * swing * posed.parent_rotation.inverse() * posed.forward;
+    assert!(looked.angle_between(target - posed.position) < 0.001);
     // A held, explicitly directed eye in the idle wins over the optional layer.
     let mut clip = anim.clip.clone();
     let track = clip

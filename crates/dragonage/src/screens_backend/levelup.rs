@@ -176,6 +176,12 @@ mod tests {
     fn manual_spell_learning_respects_authored_level_and_preserves_points() {
         let game = PathBuf::from(std::env::var("DAO_PATH").expect("set DAO_PATH"));
         let (mut world, hero) = warrior(&game);
+        // A stale class marker must not let a warrior buy a mage spell, even if
+        // another script granted the marker and its normal prerequisites are met.
+        world.grant_class_abilities(hero, 2);
+        world.rules.set_base(hero, POOL_TALENTS, 3.0);
+        assert!(!world.assign_chargen_ability(hero, 200254, false));
+        assert_eq!(world.creature_property(hero, POOL_TALENTS, 1), 3.0);
         world.set_player_class(hero, 2, 1);
         world.grant_class_abilities(hero, 2);
         let bolt = 200254;

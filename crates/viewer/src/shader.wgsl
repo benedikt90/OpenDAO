@@ -383,7 +383,7 @@ fn finish(lit: vec3<f32>, surface: u32, dist: f32, alpha: f32) -> vec4<f32> {
     if (camera.lightmap.z > 0.5 && surface != SURFACE_ADDITIVE) {
         color *= camera.lightmap.w;
         let peak = max(color.r, max(color.g, color.b));
-        let knee = 0.72;
+        let knee = 0.66;
         if (peak > knee) {
             let above = peak - knee;
             let mapped = knee + above / (1.0 + above / (1.0 - knee));
@@ -704,9 +704,9 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
             let attenuation = cos(1.5707964 * d / radius);
             let light = camera.point_color[i].rgb * (ndl * attenuation * attenuation);
             let size = light.r + light.g + light.b;
-            let visibility = local_visibility(i, f.world);
             // A zero diffuse size was not retained by the previous ranking.
             if (size <= 0.0) { continue; }
+            let visibility = local_visibility(i, f.world);
             var glint = vec3<f32>(0.0);
             if (has_spec && dot(n, l) >= 0.0) {
                 glint = camera.point_color[i].rgb * (POINT_LIGHT_GAIN * attenuation * attenuation)

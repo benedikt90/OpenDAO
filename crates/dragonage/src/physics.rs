@@ -530,6 +530,9 @@ pub struct Collision {
     primitive_materials: Vec<u32>,
     /// Half-open geometry ranges for each authored room, in RML load order.
     room_geometry: Vec<(i32, std::ops::Range<usize>, std::ops::Range<usize>)>,
+    /// Authored upper bounds. Some indoor roofs are absent from the collision mesh.
+    room_tops: Vec<(i32, f32)>,
+    has_skydome: bool,
     triangle_materials: Vec<u32>,
     /// The collision-mask tags of each primitive and each triangle (see [`group`]). A short list
     /// means the rest are in every group: shapes made without a PHY (tests, the NAVI ground).
@@ -836,6 +839,47 @@ impl Collision {
         })
     }
 
+    /// The nearest architectural surface along a unit ray, with its sound material ID.
+    /// Use the area geometry here: actors and movable props are too small to define a room.
+    pub fn acoustic_surface(&self, origin: Vec3, direction: Vec3, range: f32) -> Option<(f32, u32)> {
+        let mut closest = range;
+        let mut material = 0;
+        self.index.along(origin, direction, range, |item| {
+            if self.groups_of(item) & group::STATICGEOMETRY == 0 {
+                return;
+            }
+            if let Some((distance, _)) = self
+                .hit_item(item, origin, direction)
+                .filter(|(distance, _)| (0.08..closest).contains(distance))
+            {
+                closest = distance;
+                material = self.material_of(item);
+            }
+        });
+        if direction[2] < 0.0 {
+            if let Some((distance, _)) = self
+                .terrain
+                .as_ref()
+                .and_then(|terrain| terrain.ray(origin, direction))
+                .filter(|(distance, _)| *distance >= 0.08 && *distance + TERRAIN_SURFACE_GAP < closest)
+            {
+                return Some((distance, 0));
+            }
+        }
+        (closest < range).then_some((closest, material))
+    }
+
+    /// The ARL upper bound of the indoor room under the point, where a roof could be present.
+    pub fn acoustic_room_top(&self, point: Vec3, indoor_zone: bool) -> Option<f32> {
+        if self.room_tops.is_empty() || (self.has_skydome && !indoor_zone) {
+            return None;
+        }
+        let room = self.room_below(point)?;
+        self.room_tops
+            .iter()
+            .find_map(|&(id, z)| (id == room && z.is_finite() && z > point[2]).then_some(z))
+    }
+
     /// The height of the floor under `(x, y)` for a probe that starts at `start`: the highest
     /// surface at or below `start` whose normal is up. Water is not floor, its meshes are not in
     /// the collision. None if there is no floor below `start`.
@@ -1044,7 +1088,10 @@ impl Collision {
     /// Models without a PHY are visual only and are skipped. Water meshes are left out. The
     /// ground is not set here, see [`Collision::set_terrain`].
     pub fn for_area(rm: &ResMan, area: &Area) -> Result<Collision> {
-        let mut collision = Collision::default();
+        let mut collision = Collision {
+            has_skydome: !area.skydome.is_empty(),
+            ..Collision::default()
+        };
         let mut water = HashMap::default();
         collision.add_layouts(rm, &area.environment, &mut water, true)?;
         for room in &area.rooms {
@@ -1059,6 +1106,9 @@ impl Collision {
                     start.0..collision.primitives.len(),
                     start.1..collision.triangles.len(),
                 ));
+                if let Some(top) = room.upper_right {
+                    collision.room_tops.push((id, top[2]));
+                }
             }
         }
         Ok(collision.indexed())

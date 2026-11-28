@@ -15,7 +15,7 @@ use viewer::assets;
 use viewer::scene::Animation;
 
 /// Seconds an animation takes to take over from the idle.
-const BLEND_IN: f32 = 0.25;
+const BLEND_SECONDS: f32 = 0.25;
 
 /// A clip playing on a creature: the clip, the time into it, and how far it has taken over from
 /// the idle (0 to 1).
@@ -46,8 +46,9 @@ impl AmbientAnims {
         object: ObjectId,
         animation: &Arc<Animation>,
     ) -> Option<Playing> {
-        let (id, elapsed) = world.playing_animation(object)?;
-        let ani = world.animation_entry_of(object, id)?.ani?;
+        let (id, elapsed, remaining) = world.playing_animation_window(object)?;
+        let entry = world.animation_entry_of(object, id)?;
+        let ani = entry.ani?;
         // Looked up without a copy of the name: this runs for every creature's model every frame
         if !self.clips.contains_key(&ani) {
             let loaded = assets::load_anim(rm, &ani).ok().map(Arc::new);
@@ -57,11 +58,16 @@ impl AmbientAnims {
         if clip.duration <= 0.0 || !self.fits(&clip, animation) {
             return None;
         }
-        Some(Playing {
-            time: elapsed % clip.duration,
-            weight: (elapsed / BLEND_IN).min(1.0),
-            clip,
-        })
+        let time = if entry.looping {
+            elapsed.rem_euclid(clip.duration)
+        } else {
+            elapsed.min(clip.duration)
+        };
+        // Short commands still reach full weight at their midpoint. Longer commands fade
+        // out before the scripts can replace the head of the queue.
+        let fade = BLEND_SECONDS.min((elapsed + remaining) * 0.5).max(f32::EPSILON);
+        let blend = (elapsed.min(remaining) / fade).clamp(0.0, 1.0);
+        Some(Playing { clip, time, weight: blend * blend * (3.0 - 2.0 * blend) })
     }
 
     /// Whether `clip` fits the skeleton of `animation`, from the cache when it was asked before.

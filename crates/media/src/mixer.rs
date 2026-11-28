@@ -99,6 +99,8 @@ pub struct PlayParams {
     pub gain: f32,
     /// Authored level of the source. Runtime fades and gain commands scale this level.
     pub source_gain: f32,
+    /// Fraction of this source sent into the environmental reverb.
+    pub reverb_send: f32,
     /// Static speaker weights for the front left and right outputs.
     pub front_mix: [f32; 2],
     /// -1 is hard left, 0 centre, 1 hard right.
@@ -119,6 +121,7 @@ impl Default for PlayParams {
             bus: Bus::Sfx,
             gain: 1.0,
             source_gain: 1.0,
+            reverb_send: 1.0,
             front_mix: [1.0; 2],
             pan: 0.0,
             pitch: 1.0,
@@ -544,6 +547,7 @@ struct Voice {
     bus: Bus,
     gain: f32,
     source_gain: f32,
+    reverb_send: f32,
     front_mix: [f32; 2],
     pan: f32,
     pitch: f32,
@@ -721,6 +725,7 @@ impl Mixer {
             bus: params.bus,
             gain: params.gain.max(0.0),
             source_gain: params.source_gain.max(0.0),
+            reverb_send: params.reverb_send.clamp(0.0, 1.0),
             front_mix: params.front_mix,
             pan: params.pan.clamp(-1.0, 1.0),
             pitch: params.pitch.clamp(1.0 / MAX_PITCH, MAX_PITCH),
@@ -816,8 +821,8 @@ impl Mixer {
                 let [l, r] = v.current();
                 let (l, r) = (l * gl, r * gr);
                 if !send.is_empty() && matches!(v.bus, Bus::Sfx | Bus::Voice) {
-                    send[i][0] += l;
-                    send[i][1] += r;
+                    send[i][0] += l * v.reverb_send;
+                    send[i][1] += r * v.reverb_send;
                 }
                 let out_frame = &mut out[i * ch..(i + 1) * ch];
                 if ch == 1 {
@@ -899,7 +904,7 @@ mod tests {
     /// The room reverb takes the sound-effect bus and leaves a tail after the voice ended; the music bus is not sent.
     #[test]
     fn the_reverb_rings_on_after_an_effect_and_skips_the_music_bus() {
-        let tail = |bus: Bus, reverb: bool| {
+        let tail = |bus: Bus, reverb: bool, reverb_send: f32| {
             let (mut mixer, cmds, rx) = setup(2);
             if reverb {
                 cmds.set_reverb(Some(crate::reverb::ReverbParams::from_eax(3.0, 0.8, 0, 0)));
@@ -913,6 +918,7 @@ mod tests {
                 mono(DEV_RATE, &[16384; 50]),
                 PlayParams {
                     bus,
+                    reverb_send,
                     ..Default::default()
                 },
             );
@@ -924,9 +930,13 @@ mod tests {
                 .map(|s| s * s)
                 .sum::<f32>()
         };
-        assert!(tail(Bus::Sfx, true) > 0.01, "the tail rings");
-        assert_eq!(tail(Bus::Sfx, false), 0.0);
-        assert_eq!(tail(Bus::Music, true), 0.0);
+        assert!(tail(Bus::Sfx, true, 1.0) > 0.01, "the tail rings");
+        assert_eq!(tail(Bus::Sfx, false, 1.0), 0.0);
+        assert_eq!(tail(Bus::Music, true, 1.0), 0.0);
+        let full = tail(Bus::Voice, true, 1.0);
+        let dialogue = tail(Bus::Voice, true, 0.5);
+        assert!((dialogue / full - 0.25).abs() < 1e-5);
+        assert_eq!(tail(Bus::Voice, true, 0.0), 0.0);
     }
 
     #[test]

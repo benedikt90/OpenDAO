@@ -48,7 +48,8 @@ pub struct AnimEntry {
     /// Length of the ani in seconds, 0 when it could not be read.
     pub duration: f32,
     transition: i32,
-    looping: bool,
+    /// Whether the authored state repeats when the command outlasts its clip.
+    pub looping: bool,
 }
 
 /// `anim_base.gda` and the humanoid tree's states, read once, and the entries looked up so far.

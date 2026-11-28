@@ -892,6 +892,28 @@ pub(crate) fn interior_light(
     Some(best.0)
 }
 
+/// Approximate the direction of the indirect actor shadow using all fixtures that illuminate
+/// the contact. Weight by their authored range so crossing its edge never changes the direction
+/// abruptly. The upward component represents the room's baked fill.
+pub(crate) fn interior_contact_direction(lights: &[PointLightSource], feet: Vec3, height: f32) -> Vec3 {
+    let centre = feet + Vec3::Z * height;
+    let direct = lights.iter().fold(Vec3::ZERO, |sum, light| {
+        let offset = light.position - centre;
+        let distance = offset.length();
+        if light.characters_only || light.owner != 0
+            || !distance.is_finite() || !(0.01..light.radius).contains(&distance)
+        {
+            return sum;
+        }
+        let reach = (1.0 - distance / light.radius).clamp(0.0, 1.0);
+        let lift = ((light.position.z - feet.z) / height).clamp(0.0, 1.0);
+        let strength = light.color.max(Vec3::ZERO).dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        sum + offset.with_z(offset.z.max(height * 0.2)).normalize_or_zero()
+            * (reach * lift * strength)
+    });
+    (Vec3::Z * 0.2 + direct).normalize_or_zero()
+}
+
 /// Fit the indirect character shadow to its receivers in world space. The pad covers the
 /// shader's maximum occluder distance and a full caster at the edge of a receiver footprint.
 pub(crate) fn fit_actor_contacts(contacts: &[[f32; 4]], light_to: Vec3) -> Option<Fit> {
@@ -1060,6 +1082,23 @@ mod tests {
     use crate::camera::Camera;
     use crate::scene::Draw;
     use glam::Vec3;
+
+    #[test]
+    fn a_room_fixture_steers_the_contact_before_the_actor_reaches_its_base() {
+        let light = PointLightSource {
+            position: Vec3::new(0.0, 0.0, 2.0),
+            radius: 6.0,
+            color: Vec3::ONE,
+            is_static: true,
+            characters_only: false,
+            owner: 0,
+            priority: 0,
+        };
+        let direction = |x| interior_contact_direction(&[light], Vec3::new(x, 0.0, 0.0), 1.0);
+        assert!(direction(3.0).x < -0.5);
+        assert!(direction(5.9).angle_between(Vec3::Z) < 0.1);
+        assert_eq!(direction(6.0), Vec3::Z);
+    }
 
     #[test]
     fn actor_shadow_fit_covers_the_floor_and_skinned_casters() {

@@ -1201,7 +1201,7 @@ pub struct Renderer {
     face_indirect_shadows: Cell<bool>,
     directional_lightmaps: Cell<bool>,
     foliage_backlight: Cell<bool>,
-    highlight_shoulder: bool,
+    highlight_shoulder: Option<bool>,
     interior_exposure: bool,
     skin_scatter: Cell<bool>,
     dialogue_lighting: Cell<bool>,
@@ -2142,7 +2142,7 @@ impl Renderer {
             srgb: std::env::var("ORIGINS_SRGB").is_ok_and(|v| v == "1"),
             eye_catchlight: std::env::var("ORIGINS_EYE_CATCHLIGHT").is_ok_and(|v| v == "1"),
             interior_exposure: std::env::var("ORIGINS_INTERIOR_EXPOSURE").as_deref() == Ok("1"),
-            highlight_shoulder: std::env::var("ORIGINS_HIGHLIGHT_SHOULDER").as_deref() == Ok("1"),
+            highlight_shoulder: std::env::var("ORIGINS_HIGHLIGHT_SHOULDER").ok().map(|value| value == "1"),
             foliage_backlight: Cell::new(
                 std::env::var("ORIGINS_FOLIAGE_BACKLIGHT").as_deref() == Ok("1"),
             ),
@@ -2291,7 +2291,7 @@ impl Renderer {
             ) {
                 regions.sun.extend(fit.vp.into_iter().map(Frustum::new));
             } else if scene.lighting.sun_color.length_squared() <= 0.0 {
-                if let Some((fit, _)) = self.actor_shadow_fit(scene) {
+                if let Some(fit) = self.actor_shadow_fit(scene) {
                     regions.indirect.push(Frustum::new(fit.vp[0]));
                 } else if self.indoor_shadow_enabled {
                     // The legacy focus direction is selected later in the frame.
@@ -2346,29 +2346,22 @@ impl Renderer {
 
     /// Contact positions are ordered around the controlled actor, so turning the camera
     /// cannot switch the room light or move the projection off its receivers.
-    fn actor_shadow_fit(&self, scene: &GpuScene) -> Option<(shadow::Fit, Option<usize>)> {
+    fn actor_shadow_fit(&self, scene: &GpuScene) -> Option<shadow::Fit> {
         let contacts = self.actor_contacts.borrow();
-        let &[x, y, z, _] = contacts.first()?;
-        let focus = Vec3::new(x, y, z);
-        let overridden = self.point_override.borrow();
-        let lights = overridden.as_deref().unwrap_or(&scene.points);
-        let selected = if self.shadows.local_enabled
+        let &[x, y, z, radius] = contacts.first()?;
+        let light_to = if self.shadows.local_enabled
             && std::env::var("ORIGINS_MULTI_ACTOR_SHADOWS").as_deref() != Ok("0")
         {
-            shadow::interior_light(lights, focus, self.indoor_shadow_light.get())
-        } else {
-            None
-        };
-        let light_to = if let Some(light) = selected.map(|i| lights[i]) {
-            let offset = light.position - focus;
-            let weight = (1.0 - offset.length() / light.radius).clamp(0.0, 0.65);
-            Vec3::Z
-                .lerp(offset.normalize_or_zero(), weight)
-                .normalize_or_zero()
+            let overridden = self.point_override.borrow();
+            shadow::interior_contact_direction(
+                overridden.as_deref().unwrap_or(&scene.points),
+                Vec3::new(x, y, z),
+                (radius * 2.0).clamp(0.45, 1.1),
+            )
         } else {
             Vec3::Z
         };
-        shadow::fit_actor_contacts(&contacts, light_to).map(|fit| (fit, selected))
+        shadow::fit_actor_contacts(&contacts, light_to)
     }
 
     /// Supply grounded actor positions for the baked-light footprint approximation.
@@ -3053,10 +3046,7 @@ impl Renderer {
         // shadows tilt the projection toward an authored fixture when one is eligible.
         if self.shadows.enabled && fit.is_none() && scene.lighting.sun_color.length_squared() <= 0.0
         {
-            if let Some((actor_fit, selected)) = self.actor_shadow_fit(scene) {
-                self.indoor_shadow_light.set(selected);
-                fit = Some(actor_fit);
-            }
+            fit = self.actor_shadow_fit(scene);
         }
         // An optional directional approximation of one authored point light. Only use it in
         // sunless areas; the engine-faithful sun path and its static maps stay untouched.
@@ -3422,7 +3412,10 @@ impl Renderer {
         } else {
             1.0
         };
-        camera.lightmap[2] = f32::from(self.highlight_shoulder || exposure > 1.0);
+        camera.lightmap[2] = f32::from(
+            self.highlight_shoulder.unwrap_or(scene.lighting.sun_color.length_squared() == 0.0)
+                || exposure > 1.0,
+        );
         camera.lightmap[3] = exposure;
         camera.lightmap[1] = f32::from(self.directional_lightmaps.get());
         camera.eye[3] = f32::from(u8::from(self.eye_catchlight));
@@ -3853,21 +3846,29 @@ impl Renderer {
                 );
             }
 
-            // The translucent draws in view, farthest first. A draw's depth is the clip-space w
-            // of its centre, its distance in front of the camera.
-            let mut translucent: Vec<(f32, usize)> = Vec::new();
+            // Reuse the visibility result for both hair passes. Draw opaque meshes front
+            // to back so the depth test can reject fragments behind closer surfaces.
+            let mut opaque = Vec::new();
+            let mut translucent = Vec::new();
             for (index, draw) in scene.draws.iter().enumerate() {
-                if draw.surface.is_translucent() && draw.drawn(&frustum, posed) {
-                    let centre = draw.state.get().transform.transform_point3(draw.centre);
-                    // A cloud layer sits behind everything else that is blended: it goes first.
-                    let depth = if draw.surface == Surface::Clouds {
+                if !draw.drawn(&frustum, posed) {
+                    continue;
+                }
+                let centre = draw.state.get().transform.transform_point3(draw.centre);
+                let depth = (view_proj * centre.extend(1.0)).w;
+                if draw.surface.is_translucent() {
+                    let depth = if draw.surface == Surface::Clouds { f32::INFINITY } else { depth };
+                    translucent.push((depth, index));
+                } else {
+                    let depth = if matches!(draw.surface, Surface::Sky | Surface::SkyShader) {
                         f32::INFINITY
                     } else {
-                        (view_proj * centre.extend(1.0)).w
+                        depth
                     };
-                    translucent.push((depth, index));
+                    opaque.push((depth, index));
                 }
             }
+            opaque.sort_by(|a, b| a.0.total_cmp(&b.0));
             translucent.sort_by(|a, b| b.0.total_cmp(&a.0));
 
             let pass_started = std::time::Instant::now();
@@ -3907,10 +3908,7 @@ impl Renderer {
                 pass.set_bind_group(0, &self.camera_group, &[]);
                 pass.set_bind_group(2, &scene.palette_group, &[]);
                 // Opaque draws first, then the translucent ones back to front.
-                let opaque = scene
-                    .draws
-                    .iter()
-                    .filter(|draw| !draw.surface.is_translucent() && draw.drawn(&frustum, posed));
+                let opaque = opaque.iter().map(|&(_, index)| &scene.draws[index]);
                 let translucent = translucent.iter().map(|&(_, index)| &scene.draws[index]);
                 let mut bound = Bound::default();
                 let mut drawn = 0;
@@ -3923,11 +3921,7 @@ impl Renderer {
                 let mut decal: Option<&wgpu::BindGroup> = None;
                 // Establish and shade the opaque hair cores alongside opaque geometry.
                 // Fringe passes remain sorted with the other translucent draws below.
-                for draw in scene
-                    .draws
-                    .iter()
-                    .filter(|d| d.surface == Surface::Hair && d.drawn(&frustum, posed))
-                {
+                for draw in translucent.clone().filter(|draw| draw.surface == Surface::Hair) {
                     let wanted = draw
                         .state
                         .get()

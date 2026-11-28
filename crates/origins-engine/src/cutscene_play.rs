@@ -2648,7 +2648,11 @@ fn posed_root_state(
 /// Recover the posed joint and the rotation from the model's neutral facing.
 fn head_frame(skeleton: &Skeleton, palette: &[Bone]) -> Option<(usize, glam::Mat4, Quat)> {
     let head = skeleton.nodes.iter().position(|node| {
-        node.bone.is_some() && node.name.to_ascii_lowercase().contains("head")
+        node.bone.is_some() && node.name.eq_ignore_ascii_case("head")
+    }).or_else(|| {
+        skeleton.nodes.iter().position(|node| {
+            node.bone.is_some() && node.name.to_ascii_lowercase().contains("head")
+        })
     })?;
     let bone = skeleton.nodes[head].bone?;
     let skin = glam::Mat4::from_cols_array(palette.get(bone)?);

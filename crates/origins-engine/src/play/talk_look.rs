@@ -371,6 +371,8 @@ fn limit_swing(current: Quat, target: Quat, max_angle: f32) -> Quat {
 pub(super) struct PosedEye {
     pub position: Vec3,
     pub forward: Vec3,
+    pub neutral_forward: Vec3,
+    pub up: Vec3,
     pub parent_rotation: Quat,
 }
 
@@ -378,9 +380,10 @@ pub(super) struct PosedEye {
 pub(super) fn eye_swing(eye: PosedEye, target: Vec3) -> Option<Quat> {
     let forward = eye.forward.try_normalize()?;
     let to = (target - eye.position).try_normalize()?;
-    let right = forward.cross(Vec3::Z).try_normalize()?;
-    let up = right.cross(forward).try_normalize()?;
-    let f = to.dot(forward);
+    let neutral = eye.neutral_forward.try_normalize()?;
+    let right = neutral.cross(eye.up).try_normalize()?;
+    let up = right.cross(neutral).try_normalize()?;
+    let f = to.dot(neutral);
     if f <= 0.0 {
         return None;
     }
@@ -394,7 +397,8 @@ pub(super) fn eye_swing(eye: PosedEye, target: Vec3) -> Option<Quat> {
         .clamp(-10f32.to_radians(), 10f32.to_radians());
     let yawed = Quat::from_axis_angle(up, -yaw);
     let pitched = Quat::from_axis_angle(yawed * right, pitch);
-    let swing = pitched * yawed;
+    let aimed = pitched * yawed * neutral;
+    let swing = Quat::from_rotation_arc(forward, aimed);
     Some((eye.parent_rotation.inverse() * swing * eye.parent_rotation).normalize())
 }
 
@@ -406,6 +410,8 @@ mod posed_eye_tests {
         let eye = PosedEye {
             position: Vec3::ZERO,
             forward: Vec3::Y,
+            neutral_forward: Vec3::Y,
+            up: Vec3::Z,
             parent_rotation: Quat::IDENTITY,
         };
         for target in [Vec3::new(0.1, 1.0, -0.1), Vec3::new(-0.1, 1.0, 0.1)] {
@@ -426,6 +432,8 @@ mod posed_eye_tests {
                 let eye = PosedEye {
                     position: Vec3::new(x, 0.0, 1.0),
                     forward: Vec3::Y,
+                    neutral_forward: Vec3::Y,
+                    up: Vec3::Z,
                     parent_rotation: parent,
                 };
                 for target in [Vec3::new(0.0, 2.0, 1.2), Vec3::new(0.0, 2.0, 0.8)] {
@@ -438,10 +446,27 @@ mod posed_eye_tests {
         let eye = PosedEye {
             position: Vec3::ZERO,
             forward: Vec3::Z,
+            neutral_forward: Vec3::Z,
+            up: Vec3::Z,
             parent_rotation: Quat::IDENTITY,
         };
         assert!(eye_swing(eye, Vec3::Z).is_none());
     }
+    #[test]
+    fn upward_gaze_is_limited_from_the_head_even_when_the_eyes_start_raised() {
+        let head = Quat::from_rotation_y(0.6);
+        let eye = PosedEye {
+            position: Vec3::ZERO,
+            forward: head * Quat::from_rotation_x(14f32.to_radians()) * Vec3::Y,
+            neutral_forward: head * Vec3::Y,
+            up: head * Vec3::Z,
+            parent_rotation: head,
+        };
+        let local = eye_swing(eye, head * Vec3::new(0.0, 1.0, 1.0)).unwrap();
+        let aimed = head * local * head.inverse() * eye.forward;
+        assert!((aimed.angle_between(eye.neutral_forward).to_degrees() - 10.0).abs() < 0.01);
+    }
+
     #[test]
     fn swing_speed_limit_tracks_a_moving_target_without_overshoot() {
         let target = Quat::from_rotation_z(30f32.to_radians());
