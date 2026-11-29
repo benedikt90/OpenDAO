@@ -1126,8 +1126,8 @@ impl Play {
             .is_some_and(|screens| screens.type_text(text))
     }
 
-    /// A key pressed or released. Escape closes what is open here, first: a cutscene to skip, a
-    /// conversation to end, a GUI screen to close; with none of those it opens the in-game menu. It
+    /// A key pressed or released. Escape skips a spoken line or cutscene, or closes a GUI
+    /// screen. With none of those it opens the in-game menu. It
     /// returns false only when the menu cannot be made, which is the caller's (the start menu). While a
     /// GUI screen is open the keys go to it. H shows and hides the HUD.
     pub fn key(&mut self, code: KeyCode, pressed: bool) -> bool {
@@ -1159,6 +1159,9 @@ impl Play {
             if self.game_screens.as_mut().is_some_and(|g| g.abort_drag()) {
                 return true;
             }
+            if self.skip_dialogue_line() {
+                return true;
+            }
             // Escape ends a movie the cutscene plays first; the cutscene goes on from there
             if self.skip_cinematic_movie() {
                 return true;
@@ -1170,16 +1173,6 @@ impl Play {
             }
             if let Some(cutscene) = self.cutscene.take() {
                 cutscene.skip(&mut self.world);
-                return true;
-            }
-            // Escape does not end a conversation (the exe's conversation object has no abort: its input is the reply
-            // and continue actions, `0x68d050` and `0x68dc10`); it cuts the line's voice-over short, which tells the
-            // movie the line finished. Pass 782, GUESSED: the original's key handling of the mode was not traced. A
-            // conversation is left through its replies; a slideshow ends at any key (`dialogue_select`).
-            if self.talk.is_some() {
-                if let Some(audio) = self.audio.as_mut() {
-                    audio.skip_line_voice();
-                }
                 return true;
             }
             // Escape closes the top GUI screen, and with none open it opens the in-game menu
@@ -1200,7 +1193,18 @@ impl Play {
         if self.dialogue_open() && self.cinematic_active() {
             return true;
         }
-        if self.dialogue_open() && digit(code).is_none() {
+        if self.talk.is_some() {
+            if let Some(reply) = digit(code).or((code == KeyCode::Digit0).then_some(9)) {
+                if pressed && self.keys.insert(code) && self.talk_has_replies() {
+                    self.choices.push_back(reply);
+                }
+                return true;
+            }
+        }
+        if self.dialogue_open() {
+            if self.dialogue_line_in_progress() {
+                return true;
+            }
             // The screen takes the keys its focus uses (arrows, Enter)
             if let (Some(key), Some(player)) = (
                 flash_key(code),
@@ -1239,9 +1243,8 @@ impl Play {
         if self.cinematic_input_blocked() {
             return true;
         }
-        // A GUI screen over the world takes the keys; the world does not see them. A digit that picks a talk reply
-        // is the talk's, even while the conversation's own screen is open (it is modal, and took the digit before)
-        if self.game_modal() && !(digit(code).is_some() && self.talk_has_replies()) {
+        // A modal GUI takes the remaining keys before they reach the world.
+        if self.game_modal() {
             if let Some(game) = self.game_screens.as_mut() {
                 game.key(code, pressed);
             }
@@ -1251,13 +1254,7 @@ impl Play {
             // A held key repeats: only the first press picks a reply or toggles the HUD
             let fresh = self.keys.insert(code);
             if fresh {
-                // A digit picks a reply only while the talk shows its reply menu; a line with no reply
-                // leaves the digit to the quickbar, which the talk used to swallow silently. The quickbar's keys are
-                // the bound ones (`ActivateQuickslot1..10`); the reply's digits are the digits.
-                let reply = digit(code).or((code == KeyCode::Digit0).then_some(9));
-                if let Some(number) = reply.filter(|_| self.talk_has_replies()) {
-                    self.choices.push_back(number);
-                } else if let Some(slot) = quickslot(code) {
+                if let Some(slot) = quickslot(code) {
                     self.press_quickslot(slot);
                 } else if is_bound(code, "ToggleInventory", KeyCode::KeyI) {
                     if self.talk.is_none() {
@@ -1356,7 +1353,7 @@ impl Play {
 
     /// Whether a conversation shows a reply menu now: the digit keys pick from it.
     pub(super) fn talk_has_replies(&self) -> bool {
-        self.talk
+        !self.dialogue_line_in_progress() && self.talk
             .as_ref()
             .is_some_and(|talk| !talk.replies.is_empty())
     }

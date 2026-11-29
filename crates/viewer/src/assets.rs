@@ -31,7 +31,7 @@ use render::model_dragonage::{
 use render::speedtree;
 
 use crate::scene::{
-    bounds_of, node_local, placed_meshes, placed_nodes, quat, Animation, Compressed, Draw,
+    bounds_of, node_local, placed_meshes, placed_nodes, quat, Aabb, Animation, Compressed, Draw,
     EmitterSource, Influence, LightProbeSource, Lighting, PointLightSource, Pose, ProbeCube, Scene,
     Surface, TerrainBlend, TerrainParams, Texture, Vertex, WaterParams,
 };
@@ -190,8 +190,11 @@ fn load_room_scene_with_loader(mut loader: Loader<'_>, resref: &str) -> Result<S
     let mut draws = Vec::new();
     let mut terrain_lod = Vec::new();
     let mut layouts = 0;
+    let use_room_proxies = crate::gpu::material_reflections();
+    let mut rooms = Vec::new();
 
     for room in room_files(rm, resref)? {
+        let first = draws.len();
         for layout in room_layouts(rm, &room) {
             let bytes = rm
                 .get(&layout, RML)
@@ -228,6 +231,9 @@ fn load_room_scene_with_loader(mut loader: Loader<'_>, resref: &str) -> Result<S
                 }
             }
         }
+        if use_room_proxies {
+            rooms.push(first..draws.len());
+        }
     }
 
     if layouts == 0 {
@@ -236,6 +242,10 @@ fn load_room_scene_with_loader(mut loader: Loader<'_>, resref: &str) -> Result<S
     if draws.is_empty() {
         bail!("{resref} has no drawable meshes");
     }
+    bind_probe_rooms(
+        &mut loader.probes,
+        rooms.into_iter().map(|range| draws[range].iter()),
+    );
     let mut scene = loader.finish(draws);
     scene.terrain_lod = terrain_lod;
     scene.lighting = lighting_for(rm, Some(resref));
@@ -2135,6 +2145,7 @@ impl<'a> Loader<'a> {
                     position,
                     sh: probe_matrices(&probe.sh),
                     cube,
+                    room: None,
                 });
             }
             if let Some(light) = &node.light {
@@ -2512,6 +2523,13 @@ impl<'a> Loader<'a> {
                 .specular_map
                 .as_deref()
                 .and_then(|name| self.texture(name))
+                .or_else(|| {
+                    if material.static_architecture && crate::gpu::material_reflections() {
+                        self.texture("Default_SpecularMask")
+                    } else {
+                        None
+                    }
+                })
         } else {
             None
         };
@@ -3254,6 +3272,7 @@ pub struct SceneBuilder<'a> {
     rm: &'a ResMan,
     placements: Vec<Placement>,
     terrain_pairs: Vec<(usize, usize)>,
+    room_placements: Vec<std::ops::Range<usize>>,
     /// Marker boxes: centre and half-size.
     markers: Vec<(Vec3, f32)>,
     /// Tree instances: index into `tree_names`, and world transform. See [`crate::trees`].
@@ -3269,6 +3288,7 @@ impl<'a> SceneBuilder<'a> {
             rm,
             placements: Vec::new(),
             terrain_pairs: Vec::new(),
+            room_placements: Vec::new(),
             markers: Vec::new(),
             trees: Vec::new(),
             tree_names: Vec::new(),
@@ -3341,6 +3361,7 @@ impl<'a> SceneBuilder<'a> {
     /// Load the room except a layout already loaded through a separately listed room.
     /// The exclusion is by resource identity, not by model position or light values.
     pub fn room_excluding_layout(&mut self, room: &str, excluded: Option<&str>) -> Result<usize> {
+        let first = self.placements.len();
         let mut layouts = 0;
         let mut lod_loader = Loader::new(self.rm);
         for layout in room_layouts(self.rm, room) {
@@ -3419,6 +3440,9 @@ impl<'a> SceneBuilder<'a> {
                 }
             }
         }
+        if first < self.placements.len() {
+            self.room_placements.push(first..self.placements.len());
+        }
         Ok(layouts)
     }
 
@@ -3433,6 +3457,7 @@ impl<'a> SceneBuilder<'a> {
             rm,
             placements,
             terrain_pairs,
+            room_placements,
             markers,
             trees,
             tree_names,
@@ -3626,6 +3651,12 @@ impl<'a> SceneBuilder<'a> {
                 .map(|(draw, _)| draw),
         );
         let warnings = std::mem::take(&mut loader.warnings);
+        bind_probe_rooms(
+            &mut loader.probes,
+            room_placements
+                .into_iter()
+                .map(|range| placed[range].iter().flat_map(|p| &draws[p.draws.clone()])),
+        );
         let mut scene = loader.finish(draws);
         scene.tree_lod = tree_lod;
         scene.terrain_lod = terrain_pairs
@@ -3653,6 +3684,60 @@ impl<'a> SceneBuilder<'a> {
             markers: marker_draws,
         })
     }
+}
+
+fn bind_probe_rooms<'a, I>(probes: &mut [LightProbeSource], layouts: impl Iterator<Item = I>)
+where
+    I: Iterator<Item = &'a Draw> + Clone,
+{
+    if !crate::gpu::material_reflections() || !probes.iter().any(|p| p.cube.is_some()) {
+        return;
+    }
+    let rooms: Vec<_> = layouts.filter_map(reflection_room).collect();
+    for probe in probes.iter_mut().filter(|p| p.cube.is_some()) {
+        probe.room = room_at_probe(&rooms, probe.position);
+    }
+}
+
+/// Use the baked opaque geometry of each RML room as a reflection proxy. Outdoor terrain,
+/// sky and effects do not bound a room. Walk the placed vertices once, during area load.
+fn reflection_room<'a>(draws: impl Iterator<Item = &'a Draw> + Clone) -> Option<Aabb> {
+    if draws.clone().any(|draw| draw.terrain) {
+        return None;
+    }
+    let mut walls = false;
+    let mut ceiling = false;
+    let mut bounds = Aabb::EMPTY;
+    for draw in draws.filter(|d| d.lightmap.is_some() && !d.cutout && d.surface == Surface::Opaque)
+    {
+        for vertex in &draw.vertices {
+            bounds.include(draw.transform.transform_point3(vertex.position.into()));
+            if !walls || !ceiling {
+                let direction = draw
+                    .transform
+                    .transform_vector3(vertex.normal.into())
+                    .normalize_or_zero();
+                walls |= direction.z.abs() < 0.25 && direction.length_squared() > 0.5;
+                ceiling |= direction.z < -0.75;
+            }
+        }
+    }
+    let size = bounds.max - bounds.min;
+    (walls && ceiling && size.min_element() >= 1.0 && size.max_element() <= 100.0).then_some(bounds)
+}
+
+fn room_at_probe(rooms: &[Aabb], position: Vec3) -> Option<Aabb> {
+    rooms
+        .iter()
+        .copied()
+        .filter(|room| position.cmpge(room.min).all() && position.cmple(room.max).all())
+        .min_by(|a, b| {
+            let extent = |room: &Aabb| {
+                let size = room.max - room.min;
+                size.x * size.y * size.z
+            };
+            extent(a).total_cmp(&extent(b))
+        })
 }
 
 /// Read a placed model and its skeleton. The warning, if any, is a missing MSH.

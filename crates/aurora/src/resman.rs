@@ -5,6 +5,7 @@
 
 use crate::det::HashMap;
 use std::collections::BTreeSet;
+use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -26,11 +27,19 @@ pub struct ArchiveEntry {
 pub trait ArchiveSource: Send + Sync {
     fn entries(&self) -> Vec<ArchiveEntry>;
     fn read(&self, index: usize) -> Result<Vec<u8>>;
+    /// Open an entry for seeking. By default, extract the entire entry with the existing reader.
+    fn open(&self, index: usize) -> Result<Box<dyn ResourceReader>> {
+        Ok(Box::new(Cursor::new(self.read(index)?)))
+    }
     /// Size of an entry's data. Archives that record sizes override this to avoid reading.
     fn size(&self, index: usize) -> Result<u64> {
         Ok(self.read(index)?.len() as u64)
     }
 }
+
+/// The winning resource as a seekable stream.
+pub trait ResourceReader: Read + Seek {}
+impl<T: Read + Seek> ResourceReader for T {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LayerId(u32);
@@ -309,6 +318,19 @@ impl ResMan {
         }
     }
 
+    /// Open the same winning resource as `get`, allowing a loose file to be read in parts.
+    /// Archives fall back to their existing whole-entry extraction, including decompression.
+    pub fn open(&self, name: &str, type_id: u16) -> Result<Box<dyn ResourceReader>> {
+        let e = self
+            .find(name, type_id)
+            .ok_or_else(|| Error::NotFound(format!("{}{}", name, filetype::extension(type_id))))?;
+        match &e.source {
+            Source::File(path) => Ok(Box::new(std::fs::File::open(path)?)),
+            Source::Archive(archive, index) => archive.open(*index),
+            Source::Blacklist => unreachable!(),
+        }
+    }
+
     /// Read the first existing resource out of `types`.
     pub fn get_any(&self, name: &str, types: &[u16]) -> Result<(u16, Vec<u8>)> {
         let t = self
@@ -394,6 +416,36 @@ mod tests {
         r.unload(lo);
         assert!(r.is_empty());
         assert!(matches!(r.get("foo", TGA), Err(Error::NotFound(_))));
+    }
+
+    #[test]
+    fn open_respects_loose_and_archived_overrides_and_blacklists() {
+        let dir =
+            std::env::temp_dir().join(format!("origins-resource-open-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("foo.tga"), b"loose").unwrap();
+
+        let mut resources = ResMan::new(HashAlgo::Fnv64);
+        resources.add_archive(Arc::new(Mock(vec![("foo", TGA, b"base")])), 10);
+        resources.add_dir(&dir, 0, 20).unwrap();
+        let archive = resources.add_archive(Arc::new(Mock(vec![("foo", TGA, b"archive")])), 30);
+        let read_tail = |resources: &ResMan| {
+            let mut reader = resources.open("FOO", TGA).unwrap();
+            reader.seek(std::io::SeekFrom::Start(2)).unwrap();
+            let mut suffix = String::new();
+            reader.read_to_string(&mut suffix).unwrap();
+            suffix
+        };
+        assert_eq!(read_tail(&resources), "chive");
+        resources.unload(archive);
+        assert_eq!(read_tail(&resources), "ose");
+        resources.blacklist("foo", TGA, 40);
+        assert!(matches!(
+            resources.open("foo", TGA),
+            Err(Error::NotFound(_))
+        ));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

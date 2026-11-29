@@ -2,8 +2,8 @@
 mod features;
 mod model;
 use model::{default_config_path, LauncherConfig};
-use std::io::{self, BufRead, Write};
-use std::process::{Command, ExitCode};
+use std::io::{self, BufRead, Read, Write};
+use std::process::{Command, ExitCode, Stdio};
 
 fn main() -> ExitCode {
     match run() {
@@ -45,24 +45,64 @@ fn run() -> Result<(), String> {
             // Validate arguments before saving. A launch error explicitly reports that the settings were saved.
             c.args()?;
             c.save(&path)?;
+            let (output, writer) = io::pipe().map_err(|e| e.to_string())?;
+            let stderr = writer.try_clone().map_err(|e| e.to_string())?;
             let mut child = c
-                .launch()
+                .launch(Stdio::from(writer), Stdio::from(stderr))
                 .map_err(|e| format!("Settings saved, but the player could not start: {e}"))?;
             println!("Player started. Settings saved.");
             io::stdout().flush().map_err(|e| e.to_string())?;
+            let diagnostics = player_diagnostics(output, io::stderr().lock());
             let result = child.wait().map_err(|e| e.to_string())?;
             if result.success() {
                 let _ = writeln!(io::stdout(), "Player exited successfully.");
             } else {
-                return Err(format!(
-                    "Player exited with {result}. See the launcher terminal for details."
-                ));
+                let detail =
+                    diagnostics.unwrap_or_else(|e| format!("Could not read player output: {e}"));
+                let summary = format!("Player exited with {result}.");
+                return Err(if detail.is_empty() {
+                    summary
+                } else {
+                    format!("{summary}\n{detail}")
+                });
             }
             Ok(())
         }
         "" => launch_ui(),
         _ => Err("This launcher takes no command-line arguments.".into()),
     }
+}
+
+/// Keep the most recent player output for the launcher's error window while streaming it to the terminal.
+fn player_diagnostics(mut output: impl Read, mut mirror: impl Write) -> io::Result<String> {
+    const LIMIT: usize = 4096;
+    let mut recent = Vec::with_capacity(2 * LIMIT);
+    let mut buffer = [0; LIMIT];
+    loop {
+        let count = match output.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let bytes = &buffer[..count];
+        let _ = mirror.write_all(bytes);
+        recent.extend_from_slice(bytes);
+        recent.drain(..recent.len().saturating_sub(LIMIT));
+    }
+    Ok(String::from_utf8_lossy(&recent).trim().to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_diagnostics_keeps_only_the_tail_and_mirrors_all_output() {
+    let mut output = vec![b'a'; 6000];
+    output.extend(b"\nUnable to open the selected save.\n");
+    let mut mirror = Vec::new();
+    let diagnostics = player_diagnostics(output.as_slice(), &mut mirror).unwrap();
+    assert_eq!(mirror, output);
+    assert_eq!(diagnostics.len(), 4095);
+    assert!(diagnostics.ends_with("Unable to open the selected save."));
 }
 fn launch_ui() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

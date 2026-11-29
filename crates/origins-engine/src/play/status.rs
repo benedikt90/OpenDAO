@@ -61,7 +61,7 @@ impl Play {
 
     #[cfg(test)]
     pub fn visible_reply_strrefs(&self) -> Vec<u32> {
-        self.talk.as_ref().filter(|_| self.dialogue_shown() && !self.voice_holds_talk())
+        self.talk.as_ref().filter(|_| self.dialogue_shown() && !self.dialogue_line_in_progress())
             .map(|talk| talk.replies.iter().map(|&i| talk.conv.nodes[i].text.strref).collect())
             .unwrap_or_default()
     }

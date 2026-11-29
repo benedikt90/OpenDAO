@@ -4,7 +4,7 @@
 //! samples with the decoder in this module. Other codecs are listed as
 //! `SampleFormat::Unknown` and fail to decode.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use aurora::error::format_err;
@@ -78,7 +78,7 @@ pub struct FsbBank {
 impl FsbBank {
     /// Parse the header and sample table. Sample data is kept and decoded on demand.
     pub fn parse(data: &[u8]) -> Result<FsbBank> {
-        let (samples, payload_start) = read_table(data)?;
+        let (samples, payload_start) = read_table(data, data.len())?;
         Ok(FsbBank {
             samples,
             payload: data[payload_start..].to_vec(),
@@ -133,7 +133,25 @@ pub struct FsbTable {
 impl FsbTable {
     /// Parse the header and sample table of `data`.
     pub fn parse(data: &[u8]) -> Result<FsbTable> {
-        let (samples, payload_start) = read_table(data)?;
+        let (samples, payload_start) = read_table(data, data.len())?;
+        Ok(FsbTable {
+            samples,
+            payload_start,
+        })
+    }
+
+    /// Read only the sample headers, checking that their payloads fit within the bank.
+    pub fn read_from(reader: &mut (impl Read + Seek + ?Sized)) -> Result<FsbTable> {
+        let size = usize::try_from(reader.seek(SeekFrom::End(0))?)
+            .map_err(|_| Error::Format("FSB bank is too large".to_owned()))?;
+        reader.seek(SeekFrom::Start(0))?;
+        let mut header = [0; HEADER_SIZE];
+        reader.read_exact(&mut header)?;
+        let payload_start = sample_headers_end(&header, size)?;
+        let mut metadata = vec![0; payload_start];
+        metadata[..HEADER_SIZE].copy_from_slice(&header);
+        reader.read_exact(&mut metadata[HEADER_SIZE..])?;
+        let (samples, payload_start) = read_table(&metadata, size)?;
         Ok(FsbTable {
             samples,
             payload_start,
@@ -152,24 +170,45 @@ impl FsbTable {
     /// The encoded bytes of sample `index`, copied out of `data`, which must be the file this
     /// table was parsed from.
     pub fn encoded(&self, data: &[u8], index: usize) -> Result<EncodedSample> {
-        let sample = self
-            .samples
-            .get(index)
-            .ok_or_else(|| Error::NotFound(format!("FSB sample index {index}")))?;
-        let start = self.payload_start + sample.offset;
+        let (sample, start) = self.encoded_location(index)?;
         let bytes = data.get(start..start + sample.size).ok_or_else(|| {
             Error::Format(format!(
                 "FSB sample \"{}\" runs past the end of the file",
                 sample.name
             ))
         })?;
-        Ok(EncodedSample {
-            format: sample.format,
-            frequency: sample.frequency,
-            channels: sample.channels,
-            length: sample.length,
-            data: bytes.to_vec(),
-        })
+        Ok(encoded_sample(sample, bytes.to_vec()))
+    }
+
+    /// Read just one encoded sample from the same bank its table came from.
+    pub fn read_encoded(
+        &self,
+        reader: &mut (impl Read + Seek + ?Sized),
+        index: usize,
+    ) -> Result<EncodedSample> {
+        let (sample, start) = self.encoded_location(index)?;
+        reader.seek(SeekFrom::Start(start as u64))?;
+        let mut bytes = vec![0; sample.size];
+        reader.read_exact(&mut bytes)?;
+        Ok(encoded_sample(sample, bytes))
+    }
+
+    fn encoded_location(&self, index: usize) -> Result<(&FsbSample, usize)> {
+        let sample = self
+            .samples
+            .get(index)
+            .ok_or_else(|| Error::NotFound(format!("FSB sample index {index}")))?;
+        Ok((sample, self.payload_start + sample.offset))
+    }
+}
+
+fn encoded_sample(sample: &FsbSample, data: Vec<u8>) -> EncodedSample {
+    EncodedSample {
+        format: sample.format,
+        frequency: sample.frequency,
+        channels: sample.channels,
+        length: sample.length,
+        data,
     }
 }
 
@@ -331,27 +370,35 @@ impl PcmStream for Mp3Stream {
     }
 }
 
-/// Read the header and sample table. Returns the samples and the offset of the sample data.
-fn read_table(data: &[u8]) -> Result<(Vec<FsbSample>, usize)> {
+/// End of the metadata declared by the fixed header, within the complete bank.
+fn sample_headers_end(data: &[u8], size: usize) -> Result<usize> {
     let mut r = Reader::new(data);
     let magic = r.take(4)?;
     if magic != MAGIC {
         return format_err(format!("not an FSB4 file (magic {magic:02x?})"));
     }
-    let count = r.u32_le()?;
+    r.skip(4)?; // sample count
     let info_size = r.u32_le()? as usize;
-    r.skip(4)?; // sample data size
-    r.skip(4)?; // version
+    HEADER_SIZE
+        .checked_add(info_size)
+        .filter(|&start| start <= size)
+        .ok_or_else(|| Error::Format("FSB sample headers run past the end of the file".to_owned()))
+}
+
+/// Read the sample table from the metadata and validate each offset against the full bank size.
+fn read_table(data: &[u8], size: usize) -> Result<(Vec<FsbSample>, usize)> {
+    let payload_start = sample_headers_end(data, size)?;
+    let metadata = data
+        .get(..payload_start)
+        .ok_or_else(|| Error::Format("FSB sample headers are truncated".to_owned()))?;
+    let mut r = Reader::new(metadata);
+    r.skip(4)?; // magic
+    let count = r.u32_le()?;
+    r.skip(12)?; // sample headers size, sample data size, version
     let flags = r.u32_le()?;
     r.skip(24)?; // unknown
 
-    let payload_start = HEADER_SIZE
-        .checked_add(info_size)
-        .filter(|&start| start <= data.len());
-    let Some(payload_start) = payload_start else {
-        return format_err("FSB sample headers run past the end of the file");
-    };
-    let payload = &data[payload_start..];
+    let payload_len = size - payload_start;
 
     let simple_info = flags & HEADER_FLAG_SIMPLE_INFO != 0;
     let mut samples: Vec<FsbSample> = Vec::new();
@@ -372,10 +419,12 @@ fn read_table(data: &[u8]) -> Result<(Vec<FsbSample>, usize)> {
         };
 
         sample.offset = offset;
-        offset = offset.saturating_add(sample.size);
-        if offset > payload.len() {
-            return format_err(format!("FSB sample {index} runs past the end of the file"));
-        }
+        offset = offset
+            .checked_add(sample.size)
+            .filter(|&end| end <= payload_len)
+            .ok_or_else(|| {
+                Error::Format(format!("FSB sample {index} runs past the end of the file"))
+            })?;
         samples.push(sample);
     }
 
@@ -630,6 +679,68 @@ mod tests {
         let mut block = vec![0u8; 36];
         block[4] = 0x04;
         block
+    }
+
+    #[test]
+    fn seekable_banks_read_the_table_and_selected_payload_only() {
+        struct ReadCounter<'a> {
+            input: Cursor<&'a [u8]>,
+            bytes_read: usize,
+        }
+
+        impl Read for ReadCounter<'_> {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                let size = self.input.read(output)?;
+                self.bytes_read += size;
+                Ok(size)
+            }
+        }
+
+        impl Seek for ReadCounter<'_> {
+            fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+                self.input.seek(position)
+            }
+        }
+
+        let data = build_fsb(
+            0,
+            &[
+                TestSample {
+                    name: "first.wav",
+                    flags: SAMPLE_FLAG_MP3,
+                    length: 100,
+                    channels: 2,
+                    data: &[0; 512],
+                },
+                TestSample {
+                    name: "second.wav",
+                    flags: SAMPLE_FLAG_MP3,
+                    length: 200,
+                    channels: 2,
+                    data: &[5, 8, 13],
+                },
+            ],
+        );
+        let mut reader = ReadCounter {
+            input: Cursor::new(&data),
+            bytes_read: 0,
+        };
+        let partial = FsbTable::read_from(&mut reader).unwrap();
+        let complete = FsbTable::parse(&data).unwrap();
+        assert_eq!(partial.samples(), complete.samples());
+        assert_eq!(reader.bytes_read, HEADER_SIZE + 160);
+
+        let index = partial.find("second.wav").unwrap();
+        let chosen = partial.read_encoded(&mut reader, index).unwrap();
+        let expected = complete.encoded(&data, index).unwrap();
+        assert_eq!(chosen.data, expected.data);
+        assert_eq!(chosen.frequency, expected.frequency);
+        assert_eq!(chosen.channels, expected.channels);
+        assert_eq!(chosen.length, expected.length);
+        assert_eq!(chosen.format, expected.format);
+        assert_eq!(reader.bytes_read, HEADER_SIZE + 160 + 3);
+        assert!(FsbTable::read_from(&mut Cursor::new(&data[..HEADER_SIZE + 159])).is_err());
+        assert!(FsbTable::read_from(&mut Cursor::new(&data[..data.len() - 1])).is_err());
     }
 
     #[test]

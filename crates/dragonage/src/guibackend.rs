@@ -392,6 +392,18 @@ impl GuiBackend {
         }
     }
 
+    /// Unset stored attributes that satisfy the predicate, notifying their observers as usual.
+    pub fn remove_values_matching(&mut self, matches: impl Fn(&str) -> bool) {
+        let removed: Vec<_> = self
+            .values
+            .extract_if(|name, _| matches(name))
+            .map(|(name, _)| name)
+            .collect();
+        for name in removed {
+            self.note_change(&name);
+        }
+    }
+
     /// Count a change under every dotted prefix of `name`.
     fn note_change(&mut self, name: &str) {
         for (at, _) in name.match_indices('.') {

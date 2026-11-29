@@ -571,10 +571,10 @@ impl SoundIndex {
                 continue;
             }
             index.stats.banks += 1;
-            let Ok(data) = rm.get(name, *ty) else {
+            let Ok(mut resource) = rm.open(name, *ty) else {
                 continue;
             };
-            let Ok(bank) = FsbTable::parse(&data) else {
+            let Ok(bank) = FsbTable::read_from(resource.as_mut()) else {
                 continue;
             };
             let mut exact = HashMap::default();
@@ -2838,16 +2838,15 @@ impl AppAudio {
         Ok(self.commands.play(Source::Stream(Box::new(stream)), params))
     }
 
-    /// Open one track as a stream. The bank is read whole (a music bank is hundreds of megabytes),
-    /// but only the track's encoded bytes are kept.
+    /// Open the encoded track without reading other samples in the bank.
     fn open_track(&self, wave: &WaveRef) -> Result<Mp3Stream> {
         let ty = filetype::from_extension("fsb").context("FSB file type is unknown")?;
-        let data = self.rm.get(&wave.bank, ty)?;
-        let table = FsbTable::parse(&data)?;
+        let mut resource = self.rm.open(&wave.bank, ty)?;
+        let table = FsbTable::read_from(resource.as_mut())?;
         let index = table
             .find(&wave.wave)
             .with_context(|| format!("no sample \"{}\" in bank \"{}\"", wave.wave, wave.bank))?;
-        let encoded = table.encoded(&data, index)?;
+        let encoded = table.read_encoded(resource.as_mut(), index)?;
         Ok(encoded.stream()?)
     }
 

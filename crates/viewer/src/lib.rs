@@ -17,6 +17,7 @@ pub mod gamma;
 pub mod gpu;
 pub mod gui;
 mod material_alpha;
+mod mirror;
 pub mod mem;
 pub mod panel_blur;
 pub mod particles;

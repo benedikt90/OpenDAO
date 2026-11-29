@@ -90,24 +90,17 @@ pub fn feed(
 /// tokens carry world positions, and the movie maps them with the area's bounds (`WorldToNormalizedMapCoordinateX|Y`,
 /// the same bounds as its background), so the markers sit where the background puts the world.
 pub(crate) fn feed_markers(hud: &mut GuiManager, world: &mut World, area: &HudArea) {
-    let givers = areamap::plot_givers(world).len();
-    for key in areamap::stale_plot_giver_keys(givers) {
-        hud.remove_value(&key);
-    }
-    for (name, value) in areamap::plot_giver_values(world) {
-        hud.set_value(&name, value);
-    }
+    let givers = areamap::plot_givers(world);
     let notes = areamap::visible_map_notes(world, area);
-    for key in areamap::stale_map_note_keys(notes.len()) {
-        hud.remove_value(&key);
-    }
-    for (name, value) in areamap::map_note_values(world, &notes) {
-        hud.set_value(&name, value);
-    }
-    for key in areamap::stale_plot_destination_keys(areamap::plot_destination_count(world)) {
-        hud.remove_value(&key);
-    }
-    for (name, value) in areamap::plot_destination_values(world) {
+    let destinations = areamap::plot_destinations(world);
+    hud.remove_values_matching(|name| {
+        areamap::stale_marker_key(name, givers.len(), notes.len(), destinations.len())
+    });
+    for (name, value) in areamap::plot_giver_values(world, &givers)
+        .into_iter()
+        .chain(areamap::map_note_values(world, &notes))
+        .chain(areamap::plot_destination_values(world, &destinations))
+    {
         hud.set_value(&name, value);
     }
 }

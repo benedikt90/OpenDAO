@@ -582,6 +582,147 @@ fn camp_ops_enter_and_leave_the_camp() {
     assert!(parse_script("camp outside").is_err());
 }
 
+#[test]
+#[ignore = "needs DAO_PATH and a GPU adapter"]
+fn voiced_dialogue_reveals_its_replies_on_completion_or_escape() {
+    use flash::avm::HostValue;
+    use std::sync::Arc;
+
+    let (mut play, _) = crate::frontend::tests::area_for_test("arl100ar_redcliffe_village");
+    play.world.end_cutscene();
+    play.world.take_conversations();
+    play.world.take_sound_requests();
+    let (audio, _commands) = crate::audio::AppAudio::offline(
+        play.rm.clone(),
+        Arc::new(play.names.clone()),
+        crate::audio::BusGains::default(),
+    );
+    play.audio = Some(audio);
+    let npc = play.world.object_with_tag_in_play("arl100cr_despmerch").unwrap();
+    play.start_talk(npc, "arl100cr_despmerch", [play.hero, npc], false);
+    let line = play.talk.as_ref().unwrap().line;
+    for skip in [false, true] {
+        assert!(play.dialogue_line_in_progress(), "the merchant's current line has voice");
+        let held = play.talk.as_ref().unwrap().held_expression.as_ref().unwrap();
+        let speaker = held.object;
+        assert!(play.world.speaking_line(speaker).is_some());
+        let requests = play.world.take_sound_requests();
+        let audio = play.audio.as_mut().unwrap();
+        audio.apply(requests, &play.world);
+        assert!(audio.line_voice_playing());
+        play.dialogue_frame(0.017);
+        let screens = &play.dialogue.as_ref().unwrap().screens;
+        assert_eq!(screens.top_value("Conversation.ResponsesReady"), HostValue::Boolean(false));
+        assert_eq!(screens.top_value("Conversation.Responses.0.Text"), HostValue::Null);
+        assert!(play.visible_reply_strrefs().is_empty());
+        play.key(KeyCode::Digit1, true);
+        play.key(KeyCode::Digit1, false);
+        play.dialogue_button((0.0, 0.0), true);
+        play.dialogue_button((0.0, 0.0), false);
+        play.response_from_screen(0);
+        assert!(play.choices.is_empty());
+        assert_eq!(play.talk.as_ref().unwrap().line, line);
+
+        if skip {
+            assert!(play.key(KeyCode::Escape, true));
+        } else {
+            play.audio.as_mut().unwrap().advance_line_voice(300.0);
+            play.line_voice_finished();
+        }
+        assert!(!play.audio.as_ref().unwrap().line_voice_playing());
+        assert!(play.world.speaking_line(speaker).is_none());
+        assert!(!play.visible_reply_strrefs().is_empty());
+        assert_eq!(play.talk.as_ref().unwrap().line, line);
+        play.dialogue_frame(0.017);
+        let screens = &mut play.dialogue.as_mut().unwrap().screens;
+        assert_eq!(screens.top_value("Conversation.ResponsesReady"), HostValue::Boolean(true));
+        assert!(matches!(
+            screens.top_value("Conversation.Responses.0.Text"),
+            HostValue::String(text) if !text.is_empty()
+        ));
+        let player = screens.top().unwrap();
+        assert!(
+            player.draw_list().iter().any(|item| item.transform.ty >= 0.0
+                && player.text(item.clip).is_some_and(|text| text.contains("trying to steal"))),
+            "{:?}",
+            screens.dump_top("MainTextContainer_mc")
+        );
+        if !skip {
+            play.say_current();
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs DAO_PATH and a GPU adapter"]
+fn a_script_autosave_serializes_a_just_dispatched_ambient_line() {
+    use aurora::gff4_write::Value;
+    use dragonage::script::host::DaHost;
+    use nwscript::{FunctionContext, Host, Variable, VariableContainer};
+
+    let (mut play, _) = crate::frontend::tests::area_for_test("arl100ar_redcliffe_village");
+    play.world.end_cutscene();
+    play.world.take_conversations();
+    play.pending_talks.clear();
+    play.take_autosave();
+    let hero = play.hero;
+    let actor = play
+        .world
+        .object_with_tag_in_play("arl100cr_doomsayer")
+        .expect("the area has its Doomsayer");
+    let hero_pos = play.world.object(hero).unwrap().position;
+    play.world.object_mut(actor).unwrap().position = hero_pos;
+    let resref = "arl100cr_gravedigger";
+    for (routine, params) in [
+        (
+            440, // BeginConversation
+            vec![
+                Variable::Object(hero),
+                Variable::Object(actor),
+                Variable::String(resref.to_string()),
+            ],
+        ),
+        (513, Vec::new()), // DoAutoSave
+    ] {
+        let mut env = VariableContainer::default();
+        let mut ctx = FunctionContext {
+            params_specified: params.len(),
+            params,
+            ret: Variable::Void,
+            caller: hero,
+            triggerer: hero,
+            env: &mut env,
+        };
+        DaHost::dao(&mut play.world).call(routine, &mut ctx).unwrap();
+    }
+    assert!(!play.take_autosave(), "the script request has not reached the UI");
+    let request = play.world.take_conversations().pop().expect("queued talk");
+    play.pending_talks.push(
+        request.listener,
+        request.resref,
+        [request.speaker, request.listener],
+        false,
+    );
+    assert!(!play.take_autosave(), "the talk is waiting in the UI queue");
+    let (npc, resref, parties, slideshow) = play.pending_talks.next_if_free(false).unwrap();
+    play.start_talk(npc, &resref, parties, slideshow);
+    assert_eq!(play.ambient_talks.len(), 1);
+    assert!(play.take_autosave(), "a running bark can be saved");
+    assert!(!play.take_autosave(), "the request is consumed exactly once");
+
+    let (root, _) = play.save_tree().unwrap();
+    let Some(Value::Struct(campaign)) = root.get(16000) else {
+        panic!("save is missing its campaign");
+    };
+    let Some(Value::List(_, rows)) = campaign.get(16530) else {
+        panic!("save is missing its ambient dialogue list");
+    };
+    assert!(rows.iter().any(|row| {
+        matches!(row, Value::Struct(dialogue) if dialogue.get(16533) ==
+            Some(&Value::String(format!("{resref}.dlg"))))
+    }));
+}
+
 /// Seeded: a conversation begun while a talk runs waits for it, and the waiting ones start in
 /// order (the Prelude's cook talk came while Gilmore's ran, and was dropped before).
 #[test]

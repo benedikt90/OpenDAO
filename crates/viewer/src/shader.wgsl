@@ -96,6 +96,7 @@ struct Camera {
     actor_contacts: array<vec4<f32>, 16>,
     // XY projection per metre of height, floor Z, and the exact picking ID.
     actor_shadow_projection: array<vec4<f32>, 16>,
+    probe_rooms: array<array<vec4<f32>, 3>, 24>,
 }
 
 // The point lights' light on a directional-lit surface is scaled by this (a guess: the game's
@@ -496,7 +497,7 @@ fn water(f: VertexOut) -> vec4<f32> {
     var sky = reflected_sky(reflected);
     let probe_index = u32(object.probe.x + 0.5);
     if (probe_index > 0u) {
-        sky = decode(textureSampleLevel(probe_cubes, probe_sampler, reflected, probe_index - 1u, 0.0).rgb);
+        sky = sample_probe(f.world, reflected, probe_index - 1u, 0.0);
     }
     let reflection = min(
         wp.y * (sky + camera.sun_color.rgb * spec),
@@ -607,6 +608,65 @@ fn eye_highlight(f: VertexOut, alpha: f32) -> f32 {
     return fade * (cornea + iris) + catchlight;
 }
 
+// This constant is selected when the renderer creates the shader module.
+const MATERIAL_REFLECTIONS = false;
+
+struct SpecularLobe {
+    exponent: f32,
+    peak: f32,
+    lod: f32,
+}
+
+@diagnostic(off, derivative_uniformity)
+fn specular_lobe(mask: vec4<f32>, n: vec3<f32>, strength: f32) -> SpecularLobe {
+    let authored = 1.0 + 255.0 * mask.a;
+    if (!MATERIAL_REFLECTIONS) {
+        return SpecularLobe(authored, 1.0, max((1.0 - authored / 255.0) * 9.0, 0.0));
+    }
+
+    // Preserve RGB reflectance and the ranking of authored gloss. Give weak reflectors a
+    // wider lobe, and fold normal variation across the pixel into the same roughness.
+    let dx = dpdx(n);
+    let dy = dpdy(n);
+    let variance = min(0.025, 0.25 * (dot(dx, dx) + dot(dy, dy)));
+    let reflectance = max(max(mask.r, mask.g), mask.b) * strength;
+    let matte = 1.0 - smoothstep(0.04, 0.40, reflectance);
+    let roughness2 = min(1.0, 2.0 / (authored + 2.0) + variance + 0.014 * matte);
+    let exponent = max(1.0, 2.0 / roughness2 - 2.0);
+    // Scale the peak as the lobe widens, to keep a blurry highlight from gaining energy.
+    let peak = (exponent + 2.0) / (authored + 2.0);
+    let lod = max((1.0 - exponent / 255.0) * 9.0, 0.0);
+    return SpecularLobe(exponent, peak, lod);
+}
+
+fn probe_ray(world: vec3<f32>, ray: vec3<f32>, probe: u32) -> vec3<f32> {
+    if (MATERIAL_REFLECTIONS) {
+        let room = camera.probe_rooms[probe];
+        let lo = room[0].xyz;
+        let hi = room[1].xyz;
+        if (room[0].w != 0.0) {
+            let bounded = clamp(world, lo, hi);
+            let outside = abs(world - bounded);
+            let weight = 1.0 - smoothstep(0.0, 0.35, max(outside.x, max(outside.y, outside.z)));
+            if (weight > 0.0) {
+                let far_wall = select(lo, hi, ray >= vec3<f32>(0.0));
+                let nonzero = abs(ray) > vec3<f32>(1e-5);
+                let distance = select(vec3<f32>(1e6), abs(far_wall - bounded) / max(abs(ray), vec3<f32>(1e-5)), nonzero);
+                let exit = min(distance.x, min(distance.y, distance.z));
+                let corrected = bounded + ray * exit - room[2].xyz;
+                if (dot(corrected, corrected) > 1e-8) {
+                    return mix(ray, normalize(corrected), weight);
+                }
+            }
+        }
+    }
+    return ray;
+}
+
+fn sample_probe(world: vec3<f32>, ray: vec3<f32>, probe: u32, lod: f32) -> vec3<f32> {
+    return decode(textureSampleLevel(probe_cubes, probe_sampler, probe_ray(world, ray, probe), probe, lod).rgb);
+}
+
 // The specular term of a character, as `ch1notnt.psh` forms it (decoded from its bytecode, see NOTES).
 // The mask's RGB is the intensity and its alpha the exponent, 1 + 255 A. The lights are the sun's colour
 // and the point lights (`char_sun`, `point_pos`), each times (N.H)^p where N.L is positive, summed three
@@ -615,7 +675,8 @@ fn eye_highlight(f: VertexOut, alpha: f32) -> f32 {
 // `smpCubemap0` is not added (the MAO names no cube map).
 fn character_specular(f: VertexOut, n: vec3<f32>, mask: vec4<f32>) -> vec3<f32> {
     let view = normalize(camera.view_dir.xyz);
-    let exponent = 1.0 + 255.0 * mask.a;
+    let lobe = specular_lobe(mask, n, object.probe.y);
+    let exponent = lobe.exponent;
     var light = vec3<f32>(0.0);
     let sun = normalize(camera.sun_to.xyz);
     if (dot(n, sun) >= 0.0) {
@@ -663,21 +724,20 @@ fn character_specular(f: VertexOut, n: vec3<f32>, mask: vec4<f32>) -> vec3<f32> 
     if (probe_index > 0u && object.probe.y * falloff != 0.0 && any(mask.rgb != vec3<f32>(0.0))) {
         let to_eye = normalize(camera.eye.xyz - f.world);
         let r = reflect(-to_eye, n);
-        let lod = max((1.0 - exponent / 255.0) * 9.0, 0.0);
         let primary = probe_index - 1u;
         if (object.probe_blend[primary / 4u][primary % 4u] == 1.0) {
-            cube = decode(textureSampleLevel(probe_cubes, probe_sampler, r, primary, lod).rgb);
+            cube = sample_probe(f.world, r, primary, lobe.lod);
         } else {
             for (var i = 0u; i < 24u; i++) {
                 let weight = object.probe_blend[i / 4u][i % 4u];
                 if (weight > 0.0) {
-                    cube += decode(textureSampleLevel(probe_cubes, probe_sampler, r, i, lod).rgb) * weight;
+                    cube += sample_probe(f.world, r, i, lobe.lod) * weight;
                 }
             }
         }
         cube *= object.probe.z;
     }
-    return mask.rgb * object.probe.y * (3.0 * light + cube) * falloff;
+    return mask.rgb * object.probe.y * (3.0 * light * lobe.peak + cube) * falloff;
 }
 
 // The room evaluates diffuse and specular together, sharing the light direction and
@@ -693,7 +753,8 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
     let has_spec = dot(eye, eye) >= 1e-12 && f.room_falloff != 0.0 && object.probe.y != 0.0
         && any(mask.rgb != vec3<f32>(0.0));
     var view = vec3<f32>(0.0);
-    let exponent = 1.0 + 255.0 * mask.a;
+    let lobe = specular_lobe(mask, n, object.probe.y);
+    let exponent = lobe.exponent;
     var sun_glint = vec3<f32>(0.0);
     if (has_spec) {
         view = normalize(eye);
@@ -769,12 +830,11 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
         var cube = vec3<f32>(0.0);
         let probe_index = u32(object.probe.x + 0.5);
         if (probe_index > 0u && object.probe.z != 0.0) {
-            let lod = max((1.0 - exponent / 255.0) * 9.0, 0.0);
-            cube = decode(textureSampleLevel(probe_cubes, probe_sampler, reflect(-view, n), probe_index - 1u, lod).rgb)
+            cube = sample_probe(f.world, reflect(-view, n), probe_index - 1u, lobe.lod)
                 * object.probe.z;
         }
         shine = mask.rgb * object.probe.y * f.room_falloff
-            * (3.0 * ((sun_glint + stat_glint) * s * max(lm_alpha, 0.2) + dynamic_glint) + cube);
+            * (3.0 * ((sun_glint + stat_glint) * s * max(lm_alpha, 0.2) + dynamic_glint) * lobe.peak + cube);
     }
     return RoomLights(diffuse, shine);
 }
@@ -1286,9 +1346,10 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             // adds a reflected cube map (below).
             let view = normalize(camera.view_dir.xyz);
             let sun_dir = normalize(camera.sun_to.xyz);
+            let lobe = specular_lobe(terrain.spec, n, terrain.albedo.a);
             var glint = 0.0;
             if (dot(n, sun_dir) >= 0.0) {
-                glint = pow(max(dot(n, normalize(view + sun_dir)), 0.0), terrain.spec.a * 255.0 + 1.0);
+                glint = pow(max(dot(n, normalize(view + sun_dir)), 0.0), lobe.exponent) * lobe.peak;
             }
             let fade = clamp((11.0 - f.depth) * 0.25, 0.0, 1.0);
             // The reflected cube map (`smpCubemap0`, `terrain1.psh` as `ch1.psh`: read along the reflection of
@@ -1300,8 +1361,7 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             let probe_index = u32(object.probe.x + 0.5);
             if (probe_index > 0u) {
                 let r = reflect(-normalize(camera.eye.xyz - f.world), n);
-                let lod = max((1.0 - (terrain.spec.a * 255.0 + 1.0) / 255.0) * 9.0, 0.0);
-                cube = decode(textureSampleLevel(probe_cubes, probe_sampler, r, probe_index - 1u, lod).rgb)
+                cube = sample_probe(f.world, r, probe_index - 1u, lobe.lod)
                     * object.probe.z;
             }
             shine = (camera.sun_color.rgb * (3.0 * glint) + cube) * terrain.spec.rgb * terrain.albedo.a

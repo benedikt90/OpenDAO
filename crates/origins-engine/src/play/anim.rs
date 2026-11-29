@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use dragonage::actions::Body;
 use dragonage::facefx::{Actor, BoneDelta};
+use dragonage::frame_effects::FrameEffect;
 use dragonage::game_state::{PlayKind, SoundRequest};
 use glam::{Mat4, Quat, Vec3};
 use nwscript::ObjectId;
@@ -471,12 +472,19 @@ fn script_bloom(
     Some(p)
 }
 
-/// The colour matrix the scripts set on `da_HSVMatrix` (defaults 0, 1, 1, 1 of the effect file); None when they set
-/// nothing or disabled it.
-fn script_colour_matrix(world: &dragonage::world::World) -> Option<viewer::gamma::ColourMatrix> {
-    let fx = world.frame_effect("da_hsvmatrix")?;
+/// Resolve the area's grading with the script's enable state and parameter overrides.
+fn area_colour_matrix(
+    fx: Option<&FrameEffect>,
+    area: Option<viewer::gamma::ColourMatrix>,
+) -> Option<viewer::gamma::ColourMatrix> {
+    let Some(fx) = fx else {
+        return area;
+    };
     if fx.enabled == Some(false) {
         return None;
+    }
+    if fx.params.is_empty() {
+        return area;
     }
     Some(viewer::gamma::hsl_matrix(
         fx.value("Hue").unwrap_or(0.0),
@@ -574,8 +582,9 @@ impl Play {
             self.cutscene
                 .as_ref()
                 .and_then(|c| c.colour_matrix())
-                .or_else(|| script_colour_matrix(&self.world))
-                .or(scene.lighting.grade),
+                .or_else(|| {
+                    area_colour_matrix(self.world.frame_effect("da_hsvmatrix"), scene.lighting.grade)
+                }),
         );
         live.renderer
             .set_motion_blur(self.cutscene.as_ref().and_then(|c| c.motion_blur()));
@@ -2488,6 +2497,27 @@ mod tests {
             (lower_turn + 10.2).abs() < 0.3,
             "lower lid turned {lower_turn}"
         );
+    }
+
+    #[test]
+    fn scripts_can_disable_and_restore_an_authored_colour_grade() {
+        use viewer::gamma::hsl_matrix;
+
+        let authored = Some(hsl_matrix(0.0, 0.4, 1.0, 1.0));
+        let mut fx = FrameEffect::default();
+        assert_eq!(area_colour_matrix(None, authored), authored);
+        fx.enabled = Some(false);
+        assert_eq!(area_colour_matrix(Some(&fx), authored), None);
+        fx.enabled = Some(true);
+        assert_eq!(area_colour_matrix(Some(&fx), authored), authored);
+
+        fx.params.insert("saturation".into(), 0.8);
+        assert_eq!(
+            area_colour_matrix(Some(&fx), authored),
+            Some(hsl_matrix(0.0, 0.8, 1.0, 1.0))
+        );
+        fx.enabled = Some(false);
+        assert_eq!(area_colour_matrix(Some(&fx), authored), None);
     }
 
     #[test]

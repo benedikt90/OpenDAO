@@ -47,6 +47,10 @@ impl TalkQueue {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Drop the waiting conversations (an area change ends them).
     pub(super) fn clear(&mut self) {
         self.0.clear();

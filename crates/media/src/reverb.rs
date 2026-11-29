@@ -305,6 +305,21 @@ impl Reverb {
         }
     }
 
+    /// Forget sound already sent to the room while keeping its selected response.
+    pub(crate) fn clear_history(&mut self) {
+        self.delay_line.fill(0.0);
+        self.reflection_filter = [0.0; 2];
+        for channel in &mut self.channels {
+            for comb in &mut channel.combs {
+                comb.buf.fill(0.0);
+                comb.store = 0.0;
+            }
+            for allpass in &mut channel.allpasses {
+                allpass.buf.fill(0.0);
+            }
+        }
+    }
+
     /// Whether the unit has anything to add (a return that is on, or a tail still sounding).
     pub fn active(&self) -> bool {
         self.params.is_some()

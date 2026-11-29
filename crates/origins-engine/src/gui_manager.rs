@@ -1575,6 +1575,13 @@ impl GuiManager {
         }
     }
 
+    /// Unset matching attributes already present on each displayed screen.
+    pub(crate) fn remove_values_matching(&mut self, matches: impl Fn(&str) -> bool) {
+        for screen in &self.screens {
+            screen.backend.borrow_mut().remove_values_matching(&matches);
+        }
+    }
+
     /// Set an attribute that every screen opened from now on starts with. A screen reads some
     /// attributes while it starts, before the game could set them on it.
     pub fn set_default(&mut self, name: &str, value: HostValue) {
@@ -1633,6 +1640,7 @@ impl GuiManager {
         responses: &[(String, i32)],
         previous: usize,
         serial: u32,
+        ready: bool,
     ) {
         for (i, (text, icon)) in responses.iter().enumerate() {
             let value = HostValue::String(text.as_str().into());
@@ -1654,7 +1662,7 @@ impl GuiManager {
             "Conversation.Responses",
             HostValue::Number(f64::from(serial)),
         );
-        self.set_value("Conversation.ResponsesReady", HostValue::Boolean(true));
+        self.set_value("Conversation.ResponsesReady", HostValue::Boolean(ready));
     }
 
     /// The value of an attribute of the screen `movie`, Null if it is not on display or not set.
@@ -2395,7 +2403,7 @@ mod tests {
                     .iter()
                     .map(|(text, icon)| (text.to_string(), *icon))
                     .collect();
-                screens.set_conversation_responses(&rows, previous, serial);
+                screens.set_conversation_responses(&rows, previous, serial, true);
                 for _ in 0..3 {
                     screens.update(17);
                     screens.deliver_tokens();

@@ -334,6 +334,8 @@ struct Talk {
     /// line has played: a shot is taken when the clock reaches its start.
     later_shots: Vec<(f32, dragonage::cutscene::LineShot)>,
     line_clock: f32,
+    /// The current line has pending speech or a dialogue-owned cut. Replies are hidden until it finishes.
+    line_in_progress: bool,
     /// Embedded staging follows the line clock. A separately loaded CUT has its own clock,
     /// which can be held by a movie, seeked by Escape, or finished by a script.
     cut_end: Option<LineCutEnd>,
@@ -430,6 +432,8 @@ struct Dialogue {
     /// Whether the screen shows its continue instead of responses. As the movie decides it, a line
     /// with no responses, or with one response whose text is empty, has the continue.
     continues: bool,
+    /// Whether a pointer press began on this response page.
+    pressed: bool,
     /// Counts the lines shown, so the screen reads its responses again for each one.
     serial: u32,
 }
@@ -1601,8 +1605,7 @@ impl Host for Play {
                     self.auto_choose(time.dt);
                 }
                 self.auto_fight();
-                // The replies queued while a line's voice-over plays wait for it to end
-                while !self.voice_holds_talk() {
+                while !self.dialogue_line_in_progress() {
                     let Some(number) = self.choices.pop_front() else {
                         break;
                     };
@@ -2129,9 +2132,9 @@ impl Play {
         self.world.take_screenshot_request()
     }
 
-    /// Whether a script asked for an autosave since the last call (`DoAutoSave`, see `World::take_autosave`).
+    /// Take a script's autosave after the conversations waiting for the UI have started.
     pub fn take_autosave(&mut self) -> bool {
-        self.world.take_autosave()
+        self.pending_talks.is_empty() && self.world.take_autosave()
     }
 
     /// Take the sound back, to hand it to the next screen.

@@ -6,6 +6,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+from tkinter.scrolledtext import ScrolledText
 
 exe = sys.argv[1]
 root = tk.Tk()
@@ -37,6 +38,34 @@ def show_error(text):
     status.set(text)
     messagebox.showerror('OpenDAO Launcher', text, parent=root)
 
+def show_launch_failure(text):
+    summary, _, details = text.partition('\n')
+    if not details.strip():
+        show_error(summary)
+        return
+    status.set(summary)
+    dialog = tk.Toplevel(root)
+    dialog.title('Could not run OpenDAO')
+    dialog.transient(root)
+    frame = ttk.Frame(dialog, padding=12)
+    frame.pack(fill='both', expand=True)
+    ttk.Label(frame, text=summary, wraplength=520).pack(anchor='w', pady=(0, 8))
+    log = ScrolledText(frame, width=68, height=12, wrap='word')
+    log.insert('1.0', details)
+    log.configure(state='disabled')
+    log.pack(fill='both', expand=True)
+    log.see('end')
+    actions = ttk.Frame(frame)
+    actions.pack(fill='x', pady=(8, 0))
+    def copy_details():
+        root.clipboard_clear()
+        root.clipboard_append(text)
+    ttk.Button(actions, text='Copy details', command=copy_details).pack(side='left')
+    close = ttk.Button(actions, text='Close', command=dialog.destroy)
+    close.pack(side='right')
+    dialog.bind('<Escape>', lambda _event: dialog.destroy())
+    close.focus_set()
+
 def save():
     try:
         result = backend('--ui-save', encode())
@@ -65,7 +94,7 @@ def launch():
             code = p.wait()
             def done():
                 launch_button.configure(state='normal')
-                if code: show_error(rest or first or 'Could not start player.')
+                if code: show_launch_failure(rest or first or 'Could not start player.')
                 else: status.set(rest or first or 'Player exited.')
             try: root.after(0, done)
             except RuntimeError: pass

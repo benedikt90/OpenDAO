@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const RETIRED_SHADOW_LOG: &str = "ORIGINS_INTERIOR_SHADOW_LOG";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LauncherConfig {
     pub game_dir: String,
@@ -66,7 +68,13 @@ impl LauncherConfig {
                     return Err(format!("unknown or duplicate setting: {key}"));
                 }
                 let value = unhex(value)?;
-                validate_feature(name, &value)?;
+                if name == RETIRED_SHADOW_LOG {
+                    if !matches!(value.as_str(), "0" | "1") {
+                        return Err(format!("invalid legacy feature override: {name}"));
+                    }
+                } else {
+                    validate_feature(name, &value)?;
+                }
                 if value.is_empty() {
                     return Err(format!("empty feature override: {name}"));
                 }
@@ -94,6 +102,8 @@ impl LauncherConfig {
                 return Err(format!("unknown or duplicate setting: {key}"));
             }
         }
+        // Older launchers could save this diagnostic even after it stopped affecting the engine.
+        features.remove(RETIRED_SHADOW_LOG);
         let get = |key| -> Result<String, String> {
             let value = fields
                 .get(key)
@@ -254,7 +264,7 @@ impl LauncherConfig {
         Ok(args)
     }
 
-    pub fn launch(&self) -> Result<Child, String> {
+    pub fn launch(&self, stdout: Stdio, stderr: Stdio) -> Result<Child, String> {
         let game = if self.game_dir.is_empty() {
             std::env::var_os("DAO_PATH").map(PathBuf::from)
         } else {
@@ -294,8 +304,7 @@ impl LauncherConfig {
         let mut command = Command::new(&engine);
         command.args(self.args()?);
         self.apply_features(&mut command)?;
-        // The launcher backend reserves stdout for its response protocol.
-        command.stdout(Stdio::from(std::io::stderr()));
+        command.stdout(stdout).stderr(stderr);
         if !self.saves_dir.is_empty() {
             command.env("DAO_SAVES", &self.saves_dir);
         }
@@ -531,6 +540,12 @@ mod tests {
         );
         assert!(LauncherConfig::decode(&v2.replace("no_hud=66616c7365", "no_hud=31")).is_err());
         assert!(LauncherConfig::decode(&format!("{v2}feature.ORIGINS_BLOOM=31\n")).is_err());
+        let v3 = v2.replacen("launcher 2", "launcher 3", 1);
+        let legacy = format!("{v3}feature.{RETIRED_SHADOW_LOG}=31\n");
+        assert_eq!(
+            LauncherConfig::decode(&legacy).unwrap(),
+            LauncherConfig::default()
+        );
     }
     #[test]
     fn launch_rejects_missing_game_and_optional_paths() {
@@ -540,13 +555,22 @@ mod tests {
             game_dir: dir.to_string_lossy().into(),
             ..Default::default()
         };
-        assert!(cfg.launch().unwrap_err().contains("Game folder"));
+        assert!(cfg
+            .launch(Stdio::null(), Stdio::null())
+            .unwrap_err()
+            .contains("Game folder"));
         fs::create_dir_all(&dir).unwrap();
         cfg.config_file = dir.join("missing.ini").to_string_lossy().into();
-        assert!(cfg.launch().unwrap_err().contains("configuration file"));
+        assert!(cfg
+            .launch(Stdio::null(), Stdio::null())
+            .unwrap_err()
+            .contains("configuration file"));
         cfg.config_file.clear();
         cfg.saves_dir = dir.join("missing-saves").to_string_lossy().into();
-        assert!(cfg.launch().unwrap_err().contains("Save folder"));
+        assert!(cfg
+            .launch(Stdio::null(), Stdio::null())
+            .unwrap_err()
+            .contains("Save folder"));
         fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(unix)]
@@ -574,7 +598,12 @@ mod tests {
             extra_args: "--area 'literal value'".into(),
             ..Default::default()
         };
-        assert!(cfg.launch().unwrap().wait().unwrap().success());
+        assert!(cfg
+            .launch(Stdio::null(), Stdio::null())
+            .unwrap()
+            .wait()
+            .unwrap()
+            .success());
         assert_eq!(
             fs::read_to_string(output).unwrap(),
             format!(

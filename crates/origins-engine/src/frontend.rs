@@ -896,17 +896,14 @@ impl Front {
         })
     }
 
-    /// Handle what the GUI asked for since the last frame, then advance the screens and the world
-    /// by `dt`. This is the window's frame, without the drawing.
-    fn advance(&mut self, dt: Duration) -> Control {
+    #[cfg(test)]
+    fn advance_without_draw(&mut self, dt: Duration) -> Control {
         let control = self.advance_state(dt);
-        // The writes of a frame (uniforms, palettes, camera) are staged until the next submit, and
-        // the window submits only when it draws. A frame that draws nothing (a minimised or
-        // occluded window, a surface error) must still submit, or the staging grows every frame.
-        self.gpu.queue.submit(std::iter::empty());
+        self.finish_frame(None);
         control
     }
 
+    /// Handle the GUI's pending requests and advance the screens and world by `dt`.
     fn advance_state(&mut self, dt: Duration) -> Control {
         // Harness only: `ORIGINS_FIXED_DT_MS=17` takes every frame's step as that many milliseconds, so a
         // scripted run's particles and animations are repeatable (the wall-clock step varies run to run).
@@ -2004,6 +2001,22 @@ impl Front {
         }
     }
 
+    /// Submit the writes staged by the update, using the world draw when one is available.
+    fn finish_frame(&mut self, target: Option<&wgpu::TextureView>) {
+        // A world draw always submits. Menus and movies can have no draws to submit, as
+        // can headless frames or a window without a surface image. Flush those frames
+        // explicitly so staged writes cannot accumulate.
+        if target.is_none()
+            || self.world.is_none()
+            || self.intro.as_ref().is_some_and(Playlist::is_active)
+        {
+            profile::time("flush frame writes", || self.gpu.queue.submit(std::iter::empty()));
+        }
+        if let Some(target) = target {
+            profile::time("front draw", || self.draw(target));
+        }
+    }
+
     /// Draw the frame into `view`: the 3D view, then the HUD, then the screens over them. Without
     /// a world, the screens are over black.
     fn draw(&mut self, view: &wgpu::TextureView) {
@@ -2243,7 +2256,8 @@ impl App {
                 }
             }
         }
-        if profile::time("front advance", || running.front.advance(dt)) == Control::Exit {
+        if profile::time("front advance", || running.front.advance_state(dt)) == Control::Exit {
+            running.front.finish_frame(None);
             event_loop.exit();
             return;
         }
@@ -2278,17 +2292,21 @@ impl App {
         let frame = match profile::time("acquire", || running.surface.get_current_texture()) {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+                running.front.finish_frame(None);
                 running
                     .surface
                     .configure(&running.front.gpu.device, &running.config);
                 return;
             }
-            Err(_) => return,
+            Err(_) => {
+                running.front.finish_frame(None);
+                return;
+            }
         };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        profile::time("front draw", || running.front.draw(&view));
+        running.front.finish_frame(Some(&view));
         profile::time("present", || frame.present());
     }
 
@@ -2751,14 +2769,18 @@ impl Timer {
             }
         };
         let begun = profile::frame_begin();
-        let control = profile::time("front advance", || front.advance(dt));
-        if control == Control::Continue && std::env::var_os("ORIGINS_DRAW_FRAMES").is_some() {
+        let control = profile::time("front advance", || front.advance_state(dt));
+        let draw = control == Control::Continue && std::env::var_os("ORIGINS_DRAW_FRAMES").is_some();
+        let target = if draw {
             let target = self.target.get_or_insert_with(|| {
                 let texture = gui::offscreen_target(&front.gpu, front.size);
                 texture.create_view(&wgpu::TextureViewDescriptor::default())
             });
-            profile::time("front draw", || front.draw(target));
-        }
+            Some(&*target)
+        } else {
+            None
+        };
+        front.finish_frame(target);
         if let Some(summary) = profile::frame_end(begun) {
             let phases = profile::take_report(summary.frames)
                 + &dragonage::profile::take_phases(summary.frames);
@@ -3263,7 +3285,7 @@ pub(crate) mod tests {
         front.run_new_game();
         for (frames, expected) in [(120, "game_intro"), (80, "bed100cs_intro")] {
             for _ in 0..frames {
-                front.advance(Duration::from_millis(u64::from(FRAME_MS)));
+                front.advance_without_draw(Duration::from_millis(u64::from(FRAME_MS)));
             }
             let world = front.world.as_mut().expect("new game");
             let status = world.play.status("");
@@ -3274,7 +3296,7 @@ pub(crate) mod tests {
         }
         // Wine skips the whole introduction and opens Tamlen’s next dialogue shot.
         for _ in 0..120 {
-            front.advance(Duration::from_millis(u64::from(FRAME_MS)));
+            front.advance_without_draw(Duration::from_millis(u64::from(FRAME_MS)));
         }
         let world = front.world.as_ref().unwrap();
         let playback = world.play.current_cutscene().expect("Tamlen speaking to the Warden");
@@ -3282,7 +3304,7 @@ pub(crate) mod tests {
         assert!((1.5..2.5).contains(&playback.time), "live shot at {} s", playback.time);
         let expected_replies = [51794, 51829, 51827, 51825];
         for _ in 0..3000 {
-            front.advance(Duration::from_millis(u64::from(FRAME_MS)));
+            front.advance_without_draw(Duration::from_millis(u64::from(FRAME_MS)));
             if front.world.as_ref().unwrap().play.visible_reply_strrefs() == expected_replies {
                 return;
             }

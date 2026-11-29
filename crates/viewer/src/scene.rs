@@ -290,6 +290,8 @@ pub struct LightProbeSource {
     pub sh: [Mat4; 3],
     /// The cube map (`<layout>_probe_<id>.dds`), if it read.
     pub cube: Option<ProbeCube>,
+    /// Interior enclosure used to project the probe's environment at finite distance.
+    pub room: Option<Aabb>,
 }
 
 /// A probe's cube map, as RGBA8: `faces[face][mip]` (faces in the DDS order +X, -X, +Y, -Y, +Z, -Z,

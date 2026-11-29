@@ -996,8 +996,8 @@ impl CutscenePlay {
         true
     }
 
-    /// End the cutscene now, as a skip does, and run its end script.
-    pub fn skip(mut self, world: &mut World) {
+    /// End the cutscene now and run its end script. A skipped dialogue can keep the sampled shot.
+    pub fn skip(mut self, world: &mut World) -> Self {
         self.restore_actors(world);
         if let Some(script) = world.end_cutscene() {
             let event =
@@ -1005,6 +1005,7 @@ impl CutscenePlay {
             world.run_script(&script, &event);
         }
         self.release(world);
+        self
     }
 
     /// Give the creatures made for the cutscene's actors to the cutscene (see [`spawn_unbound`]):
@@ -1537,6 +1538,24 @@ impl CutscenePlay {
     /// Movie soundtracks can also be authored as independent sound tracks at time zero.
     pub fn stop_started_sounds(&self, world: &mut World) {
         world.request_sound(SoundRequest::StopCutscene { owner: self.sound_owner });
+    }
+
+    /// Stop the lip sync from statements this cut already started on its bound actors.
+    pub fn stop_spoken_faces(&mut self, world: &mut World) {
+        for (index, (actor, object)) in self.cut.actors.iter().zip(&self.objects).enumerate() {
+            let Some(face) = object.and_then(|object| world.speaking_line(object).cloned()) else {
+                continue;
+            };
+            if actor.tracks.iter().any(|track| {
+                track.start <= self.time && matches!(&track.action,
+                    Action::SpokenLine(line) if line.voice().is_some_and(|(_, id)| id == face.str_ref))
+            }) {
+                world.stop_line_face(&face);
+                if let Some(pose) = self.posed_faces.get_mut(index) {
+                    *pose = None;
+                }
+            }
+        }
     }
 
     /// End the movie the cutscene plays, as Escape does. True when a movie was playing.

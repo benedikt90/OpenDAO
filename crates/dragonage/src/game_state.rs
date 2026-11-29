@@ -570,6 +570,11 @@ impl World {
         std::mem::take(&mut self.game.sounds)
     }
 
+    /// Cancel foreground statements that have not been sent to the audio player yet.
+    pub fn discard_queued_line_voices(&mut self) {
+        self.game.sounds.retain(|request| !matches!(request, SoundRequest::LineVoice { .. }));
+    }
+
     /// Start a screen shake with `screenshake` row `row` (presentation 8). The window moves the camera (see
     /// `origins_engine::screen_shake`).
     pub fn push_screen_shake(&mut self, row: i32) {

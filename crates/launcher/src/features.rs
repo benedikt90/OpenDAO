@@ -88,7 +88,6 @@ pub static FEATURES: &[Feature] = &[
     Feature { name: "ORIGINS_FLOATY_LOG", section: "Diagnostics", label: "Floating text log", description: "Log floating text updates.", kind: Kind::Presence },
     Feature { name: "ORIGINS_GLASS_AUDIT", section: "Diagnostics", label: "Glass audit", description: "Log glass material audit details.", kind: Kind::Presence },
     Feature { name: "ORIGINS_IMG_LOG", section: "Diagnostics", label: "Image log", description: "Log GUI image activity.", kind: Kind::Presence },
-    Feature { name: "ORIGINS_INTERIOR_SHADOW_LOG", section: "Diagnostics", label: "Interior shadow log", description: "Log interior shadow details.", kind: Kind::Presence },
     Feature { name: "ORIGINS_LIGHT_LOG", section: "Diagnostics", label: "Light log", description: "Log light loading and selection.", kind: Kind::Presence },
     Feature { name: "ORIGINS_PICK_LOG", section: "Diagnostics", label: "Picking log", description: "Log object picking details.", kind: Kind::Presence },
     Feature { name: "ORIGINS_POSE_REGION_LOG", section: "Diagnostics", label: "Pose region log", description: "Log actor pose region details.", kind: Kind::Presence },

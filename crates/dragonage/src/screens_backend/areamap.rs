@@ -15,7 +15,7 @@ use nwscript::ObjectId;
 
 /// The list of the plot givers the map pins (`Journal.PlotGivers.<i>`).
 pub const PLOT_GIVERS: &str = "Journal.PlotGivers";
-/// The most plot-giver entries a feed clears past the count it sets.
+/// The marker index limit used by the feed when removing stale attributes.
 pub const MAX_PINS: usize = 64;
 
 /// `Area.Name`: the area's name.
@@ -149,11 +149,10 @@ fn map_note_visible(world: &World, position: [f32; 3]) -> bool {
 /// The plot-giver values of the map (`Journal.PlotGivers`): one index entry per giver, and its `.Name`,
 /// `.WorldPositionX|Y` (the world position, which the movie maps onto the map with the area's bounds) and
 /// `.MapNoteVisible` (within reach of an explored cell). The list token is the ids, so the movie's observer sees a change.
-pub fn plot_giver_values(world: &mut World) -> Vec<(String, HostValue)> {
-    let givers = plot_givers(world);
+pub fn plot_giver_values(world: &mut World, givers: &[ObjectId]) -> Vec<(String, HostValue)> {
     let mut out = Vec::new();
     let mut ids = Vec::new();
-    for (index, giver) in givers.into_iter().enumerate() {
+    for (index, &giver) in givers.iter().enumerate() {
         let Some(position) = world.object(giver).map(|o| o.position) else {
             continue;
         };
@@ -184,22 +183,6 @@ pub fn plot_giver_values(world: &mut World) -> Vec<(String, HostValue)> {
         HostValue::String(ids.join(",").into()),
     ));
     out
-}
-
-/// The plot-giver keys from `count` on, up to [`MAX_PINS`] (for a feed to unset the ones a shorter list no longer has).
-pub fn stale_plot_giver_keys(count: usize) -> Vec<String> {
-    (count..MAX_PINS)
-        .flat_map(|index| {
-            let token = format!("{PLOT_GIVERS}.{index}");
-            [
-                format!("{token}.Name"),
-                format!("{token}.WorldPositionX"),
-                format!("{token}.WorldPositionY"),
-                format!("{token}.MapNoteVisible"),
-                token,
-            ]
-        })
-        .collect()
 }
 
 /// The list of the quest destinations the minimap and the map draw (`Journal.PlotDestinations.<i>`).
@@ -260,11 +243,14 @@ pub fn plot_destinations(world: &World) -> Vec<ObjectId> {
 /// looked up) and `.ActiveQuest` (1: every destination is the followed quest's), which the movie draws with the
 /// active icon (`SetActivePlotDestinationIcon`). The marker of the followed quest is GUESSED to be this
 /// token's `ActiveQuest` (pass 738).
-pub fn plot_destination_values(world: &mut World) -> Vec<(String, HostValue)> {
+pub fn plot_destination_values(
+    world: &mut World,
+    destinations: &[ObjectId],
+) -> Vec<(String, HostValue)> {
     let plot = world.active_plot().to_string();
     let mut out = Vec::new();
     let mut ids = Vec::new();
-    for (index, id) in plot_destinations(world).into_iter().enumerate() {
+    for (index, &id) in destinations.iter().enumerate() {
         let Some(position) = world.object(id).map(|o| o.position) else {
             continue;
         };
@@ -305,29 +291,6 @@ pub fn plot_destination_values(world: &mut World) -> Vec<(String, HostValue)> {
         HostValue::String(ids.join(",").into()),
     ));
     out
-}
-
-/// The destination keys from `count` on, up to [`MAX_PINS`] (for a feed to unset the ones a shorter list no longer has).
-pub fn stale_plot_destination_keys(count: usize) -> Vec<String> {
-    (count..MAX_PINS)
-        .flat_map(|index| {
-            let token = format!("{PLOT_DESTINATIONS}.{index}");
-            [
-                format!("{token}.Object.Name"),
-                format!("{token}.Object.WorldPositionX"),
-                format!("{token}.Object.WorldPositionY"),
-                format!("{token}.Object.MapNoteVisible"),
-                format!("{token}.Tooltip"),
-                format!("{token}.ActiveQuest"),
-                token,
-            ]
-        })
-        .collect()
-}
-
-/// How many destinations the feed shows (for the stale keys).
-pub fn plot_destination_count(world: &World) -> usize {
-    plot_destinations(world).len()
 }
 
 /// The notes of `area` the map shows: a waypoint a script set the pin of (`SetMapPinState`) shows its note when the state is
@@ -401,21 +364,56 @@ pub fn map_note_values(
     out
 }
 
-/// The map-note keys from `count` on, up to [`MAX_PINS`] (for a feed to unset the ones a shorter list no longer has).
-pub fn stale_map_note_keys(count: usize) -> Vec<String> {
-    (count..MAX_PINS)
-        .flat_map(|index| {
-            let token = format!("{MAP_NOTES}.{index}");
-            [
-                format!("{token}.MapNote"),
-                format!("{token}.Icon"),
-                format!("{token}.WorldPositionX"),
-                format!("{token}.WorldPositionY"),
-                format!("{token}.MapNoteVisible"),
-                token,
-            ]
-        })
-        .collect()
+/// Whether a marker attribute belongs to an entry the current feed no longer supplies.
+pub fn stale_marker_key(name: &str, givers: usize, notes: usize, destinations: usize) -> bool {
+    let lists: [(&str, usize, &[&str]); 3] = [
+        (
+            PLOT_GIVERS,
+            givers,
+            &["Name", "WorldPositionX", "WorldPositionY", "MapNoteVisible"],
+        ),
+        (
+            MAP_NOTES,
+            notes,
+            &[
+                "MapNote",
+                "Icon",
+                "WorldPositionX",
+                "WorldPositionY",
+                "MapNoteVisible",
+            ],
+        ),
+        (
+            PLOT_DESTINATIONS,
+            destinations,
+            &[
+                "Object.Name",
+                "Object.WorldPositionX",
+                "Object.WorldPositionY",
+                "Object.MapNoteVisible",
+                "Tooltip",
+                "ActiveQuest",
+            ],
+        ),
+    ];
+    let Some((entry, count, fields)) = lists.into_iter().find_map(|(list, count, fields)| {
+        let entry = name.strip_prefix(list)?.strip_prefix('.')?;
+        Some((entry, count, fields))
+    }) else {
+        return false;
+    };
+    let (index, field) = entry
+        .split_once('.')
+        .map_or((entry, None), |(index, field)| (index, Some(field)));
+    // The feed's attributes use canonical decimal indices in the range it manages.
+    if (index.len() > 1 && index.starts_with('0'))
+        || !index.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    index.parse::<usize>().is_ok_and(|index| {
+        (count..MAX_PINS).contains(&index) && field.is_none_or(|field| fields.contains(&field))
+    })
 }
 
 /// The world map closed (`WorldMap.WorldMapClosed <by travel>`, which the movie sends from its close): the module gets
@@ -527,6 +525,56 @@ mod tests {
     }
 
     #[test]
+    fn marker_refresh_clears_stale_attributes_already_on_a_screen() {
+        use crate::guibackend::{GuiBackend, NoGameCallbacks};
+
+        let current = [
+            "Journal.PlotGivers.0.Name",
+            "MapNoteList.MapNotes.1.Icon",
+            "Journal.PlotDestinations.0.Object.Name",
+        ];
+        let stale = [
+            "Journal.PlotGivers.1",
+            "Journal.PlotGivers.1.Name",
+            "MapNoteList.MapNotes.2.Icon",
+            "Journal.PlotDestinations.63.Object.WorldPositionY",
+            "Journal.PlotDestinations.63.Tooltip",
+        ];
+        let unmanaged = [
+            "Journal.PlotGivers",
+            "Journal.PlotGivers.1.Icon",
+            "Journal.PlotGivers.01",
+            "MapNoteList.MapNotes.+2.Icon",
+            "Journal.PlotDestinations.64.Object.Name",
+            "Journal.PlotDestinations.63.",
+        ];
+        let mut screen = GuiBackend::new(Box::new(NoGameCallbacks));
+        let present = HostValue::Number(1.0);
+        for name in current.into_iter().chain(stale).chain(unmanaged) {
+            screen.set_value(name, present.clone());
+        }
+        let before = screen.notify_value("Journal.PlotGivers.1");
+        screen.remove_values_matching(|name| stale_marker_key(name, 1, 2, 1));
+        for name in current.into_iter().chain(unmanaged) {
+            assert_eq!(screen.value(name), present, "{name}");
+        }
+        for name in stale {
+            assert_eq!(screen.value(name), HostValue::Null, "{name}");
+        }
+        assert_ne!(screen.notify_value("Journal.PlotGivers.1"), before);
+
+        // A larger list may reuse an erased slot. Moving to an empty area removes it again.
+        screen.set_value(stale[0], present.clone());
+        screen.remove_values_matching(|name| stale_marker_key(name, 2, 2, 1));
+        assert_eq!(screen.value(stale[0]), present);
+        screen.remove_values_matching(|name| stale_marker_key(name, 0, 0, 0));
+        assert_eq!(screen.value(stale[0]), HostValue::Null);
+        for name in current {
+            assert_eq!(screen.value(name), HostValue::Null, "{name}");
+        }
+    }
+
+    #[test]
     fn the_map_counts_the_plot_givers_of_its_area_through_the_backend() {
         use crate::guibackend::{GuiBackend, NoGameCallbacks};
         use crate::world::{object_type, test_world, Object};
@@ -544,7 +592,8 @@ mod tests {
         world.script.plots.set_giver(elsewhere, true);
 
         let mut backend = GuiBackend::new(Box::new(NoGameCallbacks));
-        for (key, value) in plot_giver_values(&mut world) {
+        let givers = plot_givers(&world);
+        for (key, value) in plot_giver_values(&mut world, &givers) {
             backend.set_value(&key, value);
         }
         assert_eq!(

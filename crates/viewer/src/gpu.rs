@@ -21,6 +21,7 @@ use glam::{Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::camera::Frustum;
+use crate::mirror;
 use crate::particles::{self, Layers, ParticlePipelines};
 use crate::profile;
 use crate::scene::{
@@ -48,6 +49,18 @@ static TRILINEAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 pub fn set_texture_filtering(anisotropy: u32, trilinear: bool) {
     ANISOTROPY_LEVEL.store(anisotropy, std::sync::atomic::Ordering::Relaxed);
     TRILINEAR.store(trilinear, std::sync::atomic::Ordering::Relaxed);
+}
+
+static MATERIAL_REFLECTIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Select the enhanced specular and reflection shaders for newly created renderers.
+pub fn set_material_reflections(enabled: bool) {
+    MATERIAL_REFLECTIONS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn material_reflections() -> bool {
+    MATERIAL_REFLECTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The sampler's anisotropy clamp and mip filter for the options set with [`set_texture_filtering`].
@@ -903,6 +916,8 @@ struct CameraUniform {
     /// Nearby actor contact footprints, xyz floor position, w radius (zero marks an unused slot).
     actor_contacts: [[f32; 4]; 16],
     actor_shadow_projection: [[f32; 4]; 16],
+    /// For each cube: lower and upper bounds and the original capture position.
+    probe_rooms: [[[f32; 4]; 3]; MAX_PROBES],
 }
 
 /// `ORIGINS_NO_TERRAIN_LIGHT=1`: terrain takes no point lights (the state before pass 296), for comparing.
@@ -1098,6 +1113,7 @@ impl CameraUniform {
             probe_sh,
             actor_contacts: [[0.0; 4]; 16],
             actor_shadow_projection: [[0.0; 4]; 16],
+            probe_rooms: [[[0.0; 4]; 3]; MAX_PROBES],
         }
     }
 }
@@ -1107,6 +1123,7 @@ impl CameraUniform {
 /// (each static and skinned) and the particles. A renderer has one set for one target (see
 /// [`Renderer::new_msaa`]).
 pub(crate) struct PipelineSet {
+    mirror: Option<wgpu::RenderPipeline>,
     opaque: wgpu::RenderPipeline,
     skinned: wgpu::RenderPipeline,
     /// The opaque pipelines of the alpha-tested draws (the only ones whose fragment stage discards).
@@ -1165,6 +1182,9 @@ pub struct Renderer {
     /// The pipelines at one sample count: the view's, and the depth of field's, which is drawn
     /// unsampled (see `draw_cleared`).
     single: PipelineSet,
+    material_reflections: bool,
+    mirror_targets: RefCell<Vec<MirrorTarget>>,
+    mirror_layout: Option<wgpu::BindGroupLayout>,
     /// The pipelines of the main view when it is multisampled, and its sample count.
     multi: Option<(u32, PipelineSet)>,
     /// Builds the main view's pipelines at a sample count (see [`Renderer::set_samples`]).
@@ -1297,7 +1317,9 @@ pub struct GpuScene {
     flicker_params: Vec<crate::scene::LightFlickerParams>,
     flicker: RefCell<(Option<f32>, Vec<crate::scene::LightFlicker>)>,
     /// Where each of the scene's light probes is, and its irradiance matrices (written with the camera).
+    mirrors: Vec<MirrorPanel>,
     probe_positions: Vec<Vec3>,
+    probe_rooms: [[[f32; 4]; 3]; MAX_PROBES],
     probe_sh: Vec<[Mat4; 3]>,
     /// The bounds of the scene's vertices, which the sun's depth range must cover.
     bounds: Aabb,
@@ -1315,6 +1337,130 @@ pub struct GpuScene {
     pub(crate) posed: RefCell<Vec<Aabb>>,
     /// The bytes of each GPU category, as uploaded (see `mem`).
     mem: Vec<crate::mem::Row>,
+}
+
+struct MirrorPanel {
+    draw: usize,
+    plane: glam::Vec4,
+    bounds: Aabb,
+    indices: wgpu::Buffer,
+    index_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MirrorUniform {
+    view_proj: [[f32; 4]; 4],
+    viewport: [f32; 4],
+}
+
+struct MirrorTarget {
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    camera: wgpu::Buffer,
+    camera_group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    overlay_group: wgpu::BindGroup,
+}
+
+impl MirrorTarget {
+    fn new(renderer: &Renderer, gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> Self {
+        let size = (mirror::MAX_SIDE, mirror::MAX_SIDE);
+        let color = target_view(
+            gpu,
+            size,
+            renderer.color_format,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let depth = target_view(
+            gpu,
+            size,
+            DEPTH_FORMAT,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let buffer = |label, size| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let camera = buffer("mirror camera", std::mem::size_of::<CameraUniform>() as u64);
+        let uniform = buffer(
+            "mirror viewport",
+            std::mem::size_of::<MirrorUniform>() as u64,
+        );
+        let camera_group = camera_bind_group(
+            &gpu.device,
+            &renderer.camera_layout,
+            &camera,
+            &renderer.shadows,
+        );
+        let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let overlay_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mirror overlay"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Self {
+            color,
+            depth,
+            camera,
+            camera_group,
+            uniform,
+            overlay_group,
+        }
+    }
+}
+
+fn camera_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    camera: &wgpu::Buffer,
+    shadows: &shadow::Shadows,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("camera"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&shadows.sample_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(&shadows.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&shadows.local_view),
+            },
+        ],
+    })
 }
 
 fn modulate_placed_lights(
@@ -1641,10 +1787,29 @@ impl Renderer {
     }
 
     fn create(gpu: &Gpu, color_format: wgpu::TextureFormat, samples: u32) -> Renderer {
+        Self::create_with_material_reflections(gpu, color_format, samples, material_reflections())
+    }
+
+    fn create_with_material_reflections(
+        gpu: &Gpu,
+        color_format: wgpu::TextureFormat,
+        samples: u32,
+        material_reflections: bool,
+    ) -> Self {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewer shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(if material_reflections {
+                SHADER
+                    .replacen(
+                        "MATERIAL_REFLECTIONS = false",
+                        "MATERIAL_REFLECTIONS = true",
+                        1,
+                    )
+                    .into()
+            } else {
+                SHADER.into()
+            }),
         });
 
         let uniform = wgpu::BindingType::Buffer {
@@ -1789,6 +1954,38 @@ impl Renderer {
                 &particle_texture_layout,
             ],
             push_constant_ranges: &[],
+        });
+        let mirror_layout = material_reflections.then(|| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("mirror reflection"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: uniform,
+                        count: None,
+                    },
+                    texture_entry(1),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            })
+        });
+        let mirror_pipeline = mirror_layout.as_ref().map(|capture| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("mirror"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("mirror.wgsl").into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mirror"),
+                bind_group_layouts: &[&camera_layout, &object_layout, capture],
+                push_constant_ranges: &[],
+            });
+            (shader, layout)
         });
         let static_buffers = [wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
@@ -1973,7 +2170,26 @@ impl Renderer {
                     hair_pipelines(&static_layout, "vs_main"),
                     hair_pipelines(&skinned_layout, "vs_skinned"),
                 ];
+                let mirror = mirror_pipeline.as_ref().map(|(shader, layout)| {
+                    make_pipeline_full(
+                        device,
+                        shader,
+                        Pipeline {
+                            label: "mirror",
+                            layout,
+                            vertex: "vs_mirror",
+                            fragment: "fs_mirror",
+                            format: color_format,
+                            samples,
+                        },
+                        &static_buffers,
+                        Some(ALPHA_BLEND),
+                        false,
+                        Some(wgpu::Face::Back),
+                    )
+                });
                 PipelineSet {
+                    mirror,
                     hair,
                     opaque,
                     skinned,
@@ -2063,28 +2279,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let camera_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("camera"),
-            layout: &camera_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadows.sample_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&shadows.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&shadows.local_view),
-                },
-            ],
-        });
+        let camera_group = camera_bind_group(device, &camera_layout, &camera_buffer, &shadows);
         let camera_plain_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("camera plain"),
             layout: &camera_plain_layout,
@@ -2120,6 +2315,9 @@ impl Renderer {
         let default_decal = particles::white_texture_group(gpu, &particle_texture_layout, &sampler);
         Renderer {
             single,
+            material_reflections,
+            mirror_targets: RefCell::new(Vec::new()),
+            mirror_layout,
             multi,
             build_pipelines: build,
             msaa: RefCell::new(None),
@@ -2214,7 +2412,7 @@ impl Renderer {
     }
 
     /// Bloom the frames drawn from now on with `params` in place of the area's bloom, or the area's own (`None`). Used
-    /// by the cutscenes' `da_bloom` tracks. The depth of field pass has no bloom, so a frame with both is blurred only.
+    /// by the cutscenes' `da_bloom` tracks.
     pub fn set_bloom_override(&self, params: Option<crate::bloom::BloomParams>) {
         self.bloom_override.set(params);
     }
@@ -2506,6 +2704,7 @@ impl Renderer {
         let mut object_bytes = vec![0u8; scene.draws.len().max(1) * stride];
         let mut groups: HashMap<BindKey, Rc<wgpu::BindGroup>> = HashMap::new();
         let mut draws = Vec::with_capacity(scene.draws.len());
+        let mut mirrors = Vec::new();
         let mut terrain_for_draw = vec![None; scene.draws.len()];
         let terrain_lod: Vec<_> = scene
             .terrain_lod
@@ -2728,6 +2927,21 @@ impl Renderer {
                     }
                     boxes.iter().map(|&(j, _)| j as u32).collect()
                 });
+            if self.material_reflections {
+                if let Some(panel) = mirror::Panel::from_draw(draw) {
+                    mirrors.push(MirrorPanel {
+                        draw: draws.len(),
+                        plane: panel.plane,
+                        bounds: panel.bounds,
+                        index_count: panel.indices.len() as u32,
+                        indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("mirror panel"),
+                            contents: bytemuck::cast_slice(&panel.indices),
+                            usage: wgpu::BufferUsages::INDEX,
+                        }),
+                    });
+                }
+            }
             draws.push(GpuDraw {
                 joints,
                 surface: draw.surface,
@@ -2833,12 +3047,27 @@ impl Renderer {
                     })
                     .collect(),
             )),
+            mirrors,
             probe_positions: scene
                 .probes
                 .iter()
                 .take(MAX_PROBES)
                 .map(|p| p.position)
                 .collect(),
+            probe_rooms: std::array::from_fn(|i| {
+                scene
+                    .probes
+                    .get(i)
+                    .and_then(|p| {
+                        let room = p.room?;
+                        Some([
+                            room.min.extend(1.0).to_array(),
+                            room.max.extend(0.0).to_array(),
+                            p.position.extend(0.0).to_array(),
+                        ])
+                    })
+                    .unwrap_or_default()
+            }),
             probe_sh: scene.probes.iter().take(MAX_PROBES).map(|p| p.sh).collect(),
             bounds: scene.bounds,
             palette,
@@ -3002,14 +3231,18 @@ impl Renderer {
         }
     }
 
-    /// Write the camera uniform for a frame: `view_proj`, the scene's light and fog, and the time.
-    ///
-    /// Returns the sun's partitions for the frame, when the sun's shadows are on and there is a sun.
-    pub(crate) fn write_camera(
+    /// Upload the camera and light state used by the picking pass.
+    pub(crate) fn write_camera(&self, gpu: &Gpu, scene: &GpuScene, view_proj: Mat4) {
+        self.prepare_camera(gpu, scene, view_proj, None);
+    }
+
+    /// Prepare camera, light and shadow state for the main pass and any mirror captures.
+    fn prepare_camera(
         &self,
         gpu: &Gpu,
         scene: &GpuScene,
         view_proj: Mat4,
+        capture: Option<&mut Option<CameraUniform>>,
     ) -> Option<shadow::Fit> {
         let layers = self.layers.borrow();
         let time = self
@@ -3400,6 +3633,9 @@ impl Renderer {
             }
         }
         self.local_shadow.set(local);
+        if self.material_reflections {
+            camera.probe_rooms = scene.probe_rooms;
+        }
         camera.sky_up[3] = f32::from(self.foliage_backlight.get());
         camera.fog_params[3] = f32::from(self.cinematic_lighting.get());
         let exposure = if self.interior_exposure {
@@ -3426,6 +3662,9 @@ impl Renderer {
         };
         gpu.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
+        if let Some(capture) = capture {
+            *capture = Some(camera);
+        }
         for (draw, pick) in scene.draws.iter().zip(&picks) {
             // Character lighting blends probes at the draw centre (or the skinned model origin).
             // Lightmapped rooms, terrain and water use nearest-probe reflections. The average override uses
@@ -3561,9 +3800,7 @@ impl Renderer {
         );
     }
 
-    /// The scene drawn into `color` through the frame passes: the depth of field or the bloom, and then the gamma curve
-    /// when `gamma` is given and is not the identity (the scene goes to the curve's frame first, which the curve writes
-    /// to `color`).
+    /// Draw the scene through depth of field, bloom, and the final colour passes when enabled.
     #[allow(clippy::too_many_arguments)]
     fn draw_frame(
         &self,
@@ -3601,6 +3838,14 @@ impl Renderer {
         .then(|| exponent.unwrap_or(1.0));
         let through = curve.map(|_| self.gamma.scene_view(&gpu.device, size));
         let out = through.as_ref().unwrap_or(color);
+        let bloom = self
+            .bloom_override
+            .get()
+            .or(scene.lighting.bloom)
+            .filter(|_| self.bloom_enabled && effects);
+        // Bloom reads the image after depth of field, or the scene itself when the shot is sharp.
+        let bloom_frame = bloom.map(|_| self.bloom.scene_view(&gpu.device, size));
+        let target = bloom_frame.as_ref().unwrap_or(out);
         match self.dof_params.get().filter(|_| effects) {
             Some(params) => {
                 // The depth of field reads the scene's depth, so the scene is drawn unsampled.
@@ -3618,17 +3863,9 @@ impl Renderer {
                 if let Some(contact) = self.contact.as_ref().filter(|_| gamma.is_some()) {
                     contact.apply(gpu, &frame, depth, view_proj, size, false);
                 }
-                self.dof.apply(gpu, out, depth, view_proj, params);
+                self.dof.apply(gpu, target, depth, view_proj, params);
             }
             None => {
-                // With the area's bloom the scene is drawn into the pass's frame, which it writes to `out`.
-                let bloom = self
-                    .bloom_override
-                    .get()
-                    .or(scene.lighting.bloom)
-                    .filter(|_| self.bloom_enabled && effects);
-                let frame = bloom.map(|_| self.bloom.scene_view(&gpu.device, size));
-                let target = frame.as_ref().unwrap_or(out);
                 match &self.multi {
                     Some((_, set)) => {
                         self.ensure_msaa(gpu, size);
@@ -3664,10 +3901,10 @@ impl Renderer {
                         }
                     }
                 }
-                if let Some(params) = bloom {
-                    self.bloom.apply(gpu, out, params);
-                }
             }
+        }
+        if let Some(params) = bloom {
+            self.bloom.apply(gpu, out, params);
         }
         if blur.is_none() {
             self.gamma.forget_history();
@@ -3740,6 +3977,82 @@ impl Renderer {
     /// The scene drawn into `color` with `set`'s pipelines. When `resolve` is given, `color` is a
     /// multisampled target that is resolved into it.
     #[allow(clippy::too_many_arguments)]
+    fn draw_mirror_capture(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &GpuScene,
+        panel: &MirrorPanel,
+        view: &mirror::View,
+        target: &MirrorTarget,
+        mut camera: CameraUniform,
+        decals: &[wgpu::BindGroup],
+        clear: Option<wgpu::Color>,
+    ) {
+        let vp = view.view_proj;
+        let eye = eye_of(&vp);
+        camera.view_proj = vp.to_cols_array_2d();
+        camera.eye[..3].copy_from_slice(&eye.to_array());
+        camera.view_dir = (-vp.row(3).truncate())
+            .normalize_or_zero()
+            .extend(0.0)
+            .to_array();
+        gpu.queue
+            .write_buffer(&target.camera, 0, bytemuck::bytes_of(&camera));
+        let width = view.size.0 as f32;
+        let height = view.size.1 as f32;
+        let uniform = MirrorUniform {
+            view_proj: camera.view_proj,
+            viewport: [
+                width / mirror::MAX_SIDE as f32,
+                height / mirror::MAX_SIDE as f32,
+                view.opacity,
+                0.0,
+            ],
+        };
+        gpu.queue
+            .write_buffer(&target.uniform, 0, bytemuck::bytes_of(&uniform));
+
+        let posed = scene.posed.borrow();
+        let lists = visible_draws(scene, &Frustum::new(vp), &vp, &posed, Some(panel.draw));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("mirror capture"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target.color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear.unwrap_or(wgpu::Color::BLACK)),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &target.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
+        pass.set_bind_group(0, &target.camera_group, &[]);
+        pass.set_bind_group(2, &scene.palette_group, &[]);
+        draw_world(
+            &mut pass,
+            scene,
+            &self.single,
+            &lists,
+            eye,
+            decals,
+            &self.default_decal,
+            |_| false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_scene(
         &self,
         gpu: &Gpu,
@@ -3754,8 +4067,43 @@ impl Renderer {
         profile::time("draw submission", || {
             scene.update_terrain_lod(&view_proj);
             let layers = self.layers.borrow();
-            let fit = profile::time("write camera", || self.write_camera(gpu, scene, view_proj));
             let frustum = Frustum::new(view_proj);
+            let final_target = resolve.unwrap_or(color);
+            let size = (
+                final_target.texture().width(),
+                final_target.texture().height(),
+            );
+            let mut reflected = Vec::new();
+            if clear.is_some() && self.mirror_layout.is_some() && !scene.mirrors.is_empty() {
+                let eye = eye_of(&view_proj);
+                for panel in &scene.mirrors {
+                    let draw = &scene.draws[panel.draw];
+                    if !draw.drawn(&frustum, &[]) {
+                        continue;
+                    }
+                    if let Some(view) = mirror::View::new(
+                        view_proj,
+                        eye,
+                        draw.state.get().transform,
+                        panel.plane,
+                        panel.bounds,
+                        size,
+                    ) {
+                        reflected.push((panel, view));
+                    }
+                }
+                reflected.sort_unstable_by(|a, b| b.1.coverage.total_cmp(&a.1.coverage));
+                reflected.truncate(mirror::MAX_VIEWS);
+            }
+            let mut capture = None;
+            let fit = profile::time("write camera", || {
+                self.prepare_camera(
+                    gpu,
+                    scene,
+                    view_proj,
+                    (!reflected.is_empty()).then_some(&mut capture),
+                )
+            });
             let refraction_view = (self.refraction_enabled
                 && clear.is_some()
                 && crate::gamma::frame_buffer_effects())
@@ -3787,7 +4135,6 @@ impl Renderer {
             } else {
                 None
             };
-            let final_target = resolve.unwrap_or(color);
             let (color, resolve) = match (frame, resolve) {
                 (Some(r), Some(_)) => (color, Some(&r.scene)),
                 (Some(r), None) => (&r.scene, None),
@@ -3841,30 +4188,14 @@ impl Renderer {
                 );
             }
 
-            // Reuse the visibility result for both hair passes. Draw opaque meshes front
-            // to back so the depth test can reject fragments behind closer surfaces.
-            let mut opaque = Vec::new();
-            let mut translucent = Vec::new();
-            for (index, draw) in scene.draws.iter().enumerate() {
-                if !draw.drawn(&frustum, posed) {
-                    continue;
-                }
-                let centre = draw.state.get().transform.transform_point3(draw.centre);
-                let depth = (view_proj * centre.extend(1.0)).w;
-                if draw.surface.is_translucent() {
-                    let depth = if draw.surface == Surface::Clouds { f32::INFINITY } else { depth };
-                    translucent.push((depth, index));
-                } else {
-                    let depth = if matches!(draw.surface, Surface::Sky | Surface::SkyShader) {
-                        f32::INFINITY
-                    } else {
-                        depth
-                    };
-                    opaque.push((depth, index));
+            let lists = visible_draws(scene, &frustum, &view_proj, posed, None);
+            let decals = self.effect_textures.groups.borrow();
+            let mut targets = self.mirror_targets.borrow_mut();
+            if let Some(layout) = &self.mirror_layout {
+                while targets.len() < reflected.len() {
+                    targets.push(MirrorTarget::new(self, gpu, layout));
                 }
             }
-            opaque.sort_by(|a, b| a.0.total_cmp(&b.0));
-            translucent.sort_by(|a, b| b.0.total_cmp(&a.0));
 
             let pass_started = std::time::Instant::now();
             let mut encoder = gpu
@@ -3872,6 +4203,24 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("viewer"),
                 });
+            if let Some(camera) = capture {
+                profile::time("mirror captures", || {
+                    for ((panel, view), target) in reflected.iter().zip(targets.iter()) {
+                        self.draw_mirror_capture(
+                            gpu,
+                            &mut encoder,
+                            scene,
+                            panel,
+                            view,
+                            target,
+                            camera,
+                            &decals,
+                            clear,
+                        );
+                    }
+                });
+            }
+            profile::count("mirror captures", reflected.len() as u32);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("viewer"),
@@ -3902,73 +4251,39 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &self.camera_group, &[]);
                 pass.set_bind_group(2, &scene.palette_group, &[]);
-                // Opaque draws first, then the translucent ones back to front.
-                let opaque = opaque.iter().map(|&(_, index)| &scene.draws[index]);
-                let translucent = translucent.iter().map(|&(_, index)| &scene.draws[index]);
-                let mut bound = Bound::default();
-                let mut drawn = 0;
-                let mut skinned = 0;
-                let mut tree_triangles = 0;
-                let eye = eye_of(&view_proj);
-                // The decal of each draw's remote material is group 3: an effect texture, or the
-                // default one for a draw with none.
-                let decals = self.effect_textures.groups.borrow();
-                let mut decal: Option<&wgpu::BindGroup> = None;
-                // Establish and shade the opaque hair cores alongside opaque geometry.
-                // Fringe passes remain sorted with the other translucent draws below.
-                for draw in translucent.clone().filter(|draw| draw.surface == Surface::Hair) {
-                    let wanted = draw
-                        .state
-                        .get()
-                        .remote
-                        .and_then(|r| decals.get(r.decal))
-                        .unwrap_or(&self.default_decal);
-                    if !decal.is_some_and(|d| std::ptr::eq(d, wanted)) {
-                        pass.set_bind_group(3, wanted, &[]);
-                        decal = Some(wanted);
-                    }
-                    let hair = &set.hair[usize::from(draw.influences.is_some())];
-                    bound.draw(&mut pass, &hair[0], draw);
-                    bound.draw(&mut pass, &hair[1], draw);
-                }
-                for draw in opaque.chain(translucent) {
-                    let wanted = draw
-                        .state
-                        .get()
-                        .remote
-                        .and_then(|r| decals.get(r.decal))
-                        .unwrap_or(&self.default_decal);
-                    if !decal.is_some_and(|d| std::ptr::eq(d, wanted)) {
-                        pass.set_bind_group(3, wanted, &[]);
-                        decal = Some(wanted);
-                    }
-                    if draw.surface == Surface::Hair {
-                        let hair = &set.hair[usize::from(draw.influences.is_some())];
-                        bound.draw(&mut pass, &hair[2], draw);
-                        bound.draw(&mut pass, &hair[3], draw);
-                        drawn += 2;
-                        skinned += u32::from(draw.influences.is_some());
-                        continue;
-                    }
-                    let pipeline = pipeline_for(set, draw);
-                    if let Some(lod) = &draw.tree_lod {
-                        let mut runs = lod.runs(eye);
-                        let Some(first) = runs.next() else { continue };
-                        bound.bind(&mut pass, pipeline, draw);
-                        for range in std::iter::once(first).chain(runs) {
-                            tree_triangles += (range.end - range.start) / 3;
-                            pass.draw_indexed(range, 0, 0..1);
-                            drawn += 1;
+                let stats = draw_world(
+                    &mut pass,
+                    scene,
+                    set,
+                    &lists,
+                    eye_of(&view_proj),
+                    &decals,
+                    &self.default_decal,
+                    |pass| {
+                        if let Some(pipeline) =
+                            set.mirror.as_ref().filter(|_| !reflected.is_empty())
+                        {
+                            pass.set_pipeline(pipeline);
+                            for ((panel, _), target) in reflected.iter().zip(targets.iter()) {
+                                let draw = &scene.draws[panel.draw];
+                                pass.set_bind_group(1, Some(&*draw.group), &[draw.uniform_offset]);
+                                pass.set_bind_group(2, &target.overlay_group, &[]);
+                                pass.set_vertex_buffer(0, draw.vertices.slice(..));
+                                pass.set_index_buffer(
+                                    panel.indices.slice(..),
+                                    wgpu::IndexFormat::Uint16,
+                                );
+                                pass.draw_indexed(0..panel.index_count, 0, 0..1);
+                            }
+                            pass.set_bind_group(2, &scene.palette_group, &[]);
+                            return true;
                         }
-                    } else {
-                        bound.draw(&mut pass, pipeline, draw);
-                        drawn += 1;
-                    }
-                    skinned += u32::from(draw.influences.is_some());
-                }
-                profile::count("main draws", drawn);
-                profile::count("main tree LOD triangles", tree_triangles);
-                profile::count("main skinned draws", skinned);
+                        false
+                    },
+                );
+                profile::count("main draws", stats.draws);
+                profile::count("main tree LOD triangles", stats.tree_triangles);
+                profile::count("main skinned draws", stats.skinned);
                 // The particles last: blended over the scene, depth-read but not written.
                 for batch in &particles {
                     if matches!(batch.blend, particles::ParticleBlend::Distortion(_)) {
@@ -4256,6 +4571,129 @@ impl Renderer {
 
         image::RgbaImage::from_raw(width, height, pixels).context("building the image")
     }
+}
+
+#[derive(Default)]
+struct VisibleDraws {
+    opaque: Vec<(f32, usize)>,
+    translucent: Vec<(f32, usize)>,
+}
+
+fn visible_draws(
+    scene: &GpuScene,
+    frustum: &Frustum,
+    view_proj: &Mat4,
+    posed: &[Aabb],
+    skip: Option<usize>,
+) -> VisibleDraws {
+    let mut lists = VisibleDraws::default();
+    for (index, draw) in scene.draws.iter().enumerate() {
+        if Some(index) == skip || !draw.drawn(frustum, posed) {
+            continue;
+        }
+        let centre = draw.state.get().transform.transform_point3(draw.centre);
+        let depth = (*view_proj * centre.extend(1.0)).w;
+        if draw.surface.is_translucent() {
+            let depth = if draw.surface == Surface::Clouds {
+                f32::INFINITY
+            } else {
+                depth
+            };
+            lists.translucent.push((depth, index));
+        } else {
+            let depth = if matches!(draw.surface, Surface::Sky | Surface::SkyShader) {
+                f32::INFINITY
+            } else {
+                depth
+            };
+            lists.opaque.push((depth, index));
+        }
+    }
+    // Front-to-back opaque draws let the depth test reject shaded fragments.
+    lists.opaque.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lists.translucent.sort_by(|a, b| b.0.total_cmp(&a.0));
+    lists
+}
+
+#[derive(Default)]
+struct DrawStats {
+    draws: u32,
+    skinned: u32,
+    tree_triangles: u32,
+}
+
+/// Submit the same materials and posed geometry from either the player's or a mirror's camera.
+#[allow(clippy::too_many_arguments)]
+fn draw_world(
+    pass: &mut wgpu::RenderPass<'_>,
+    scene: &GpuScene,
+    set: &PipelineSet,
+    lists: &VisibleDraws,
+    eye: Vec3,
+    decals: &[wgpu::BindGroup],
+    default_decal: &wgpu::BindGroup,
+    overlays: impl FnOnce(&mut wgpu::RenderPass<'_>) -> bool,
+) -> DrawStats {
+    let bind_decal = |pass: &mut wgpu::RenderPass<'_>, last: &mut Option<usize>, draw: &GpuDraw| {
+        let index = draw
+            .state
+            .get()
+            .remote
+            .and_then(|r| decals.get(r.decal).map(|_| r.decal));
+        let id = index.unwrap_or(usize::MAX);
+        if *last != Some(id) {
+            pass.set_bind_group(3, index.map_or(default_decal, |i| &decals[i]), &[]);
+            *last = Some(id);
+        }
+    };
+    let mut stats = DrawStats::default();
+    let mut bound = Bound::default();
+    let mut decal = None;
+    for draw in lists
+        .translucent
+        .iter()
+        .map(|&(_, i)| &scene.draws[i])
+        .filter(|d| d.surface == Surface::Hair)
+    {
+        bind_decal(pass, &mut decal, draw);
+        let hair = &set.hair[usize::from(draw.influences.is_some())];
+        bound.draw(pass, &hair[0], draw);
+        bound.draw(pass, &hair[1], draw);
+    }
+    let mut overlays = Some(overlays);
+    for list in [&lists.opaque, &lists.translucent] {
+        for &(_, i) in list {
+            let draw = &scene.draws[i];
+            bind_decal(pass, &mut decal, draw);
+            if draw.surface == Surface::Hair {
+                let hair = &set.hair[usize::from(draw.influences.is_some())];
+                bound.draw(pass, &hair[2], draw);
+                bound.draw(pass, &hair[3], draw);
+                stats.draws += 2;
+            } else {
+                let pipeline = pipeline_for(set, draw);
+                if let Some(lod) = &draw.tree_lod {
+                    let mut runs = lod.runs(eye);
+                    let Some(first) = runs.next() else { continue };
+                    bound.bind(pass, pipeline, draw);
+                    for range in std::iter::once(first).chain(runs) {
+                        stats.tree_triangles += (range.end - range.start) / 3;
+                        pass.draw_indexed(range, 0, 0..1);
+                        stats.draws += 1;
+                    }
+                } else {
+                    bound.draw(pass, pipeline, draw);
+                    stats.draws += 1;
+                }
+            }
+            stats.skinned += u32::from(draw.influences.is_some());
+        }
+        if overlays.take().is_some_and(|overlay| overlay(pass)) {
+            bound = Bound::default();
+            decal = None;
+        }
+    }
+    stats
 }
 
 /// The pipeline of a draw, by its surface and whether it is skinned, from `set`.
@@ -4696,7 +5134,7 @@ fn make_pipeline_constants(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: depth_write,
-            depth_compare: if pipeline.label == "hair core" {
+            depth_compare: if pipeline.label == "hair core" || pipeline.fragment == "fs_mirror" {
                 wgpu::CompareFunction::Equal
             } else if pipeline.vertex == "vs_sky" || pipeline.label.starts_with("viewer eyelash") {
                 wgpu::CompareFunction::LessEqual
@@ -6181,6 +6619,7 @@ mod tests {
                 .collect();
             scene.probes.push(crate::scene::LightProbeSource {
                 position,
+                room: None,
                 sh: [Mat4::ZERO; 3],
                 cube: Some(crate::scene::ProbeCube {
                     name: "cube".into(),
@@ -6204,6 +6643,109 @@ mod tests {
                 .get_pixel(32, 32)
                 .0,
         )
+    }
+
+    #[test]
+    fn a_local_probe_projects_its_cube_from_the_original_capture_position() {
+        let Ok(gpu) = headless() else {
+            eprintln!("probe projection test skipped: no headless GPU");
+            return;
+        };
+        let mut scene = probe_scene(&[(Vec3::new(-0.2, 2.0, 0.0), [0, 0, 0, 255])], [255; 4]);
+        let probe = &mut scene.probes[0];
+        probe.room = Some(Aabb {
+            min: Vec3::new(-0.8, -0.5, -2.0),
+            max: Vec3::new(2.0, 3.0, 2.0),
+        });
+        let faces = &mut probe.cube.as_mut().unwrap().faces;
+        for texel in &mut faces[1] {
+            for pixel in texel.chunks_exact_mut(4) {
+                pixel[0] = 255; // -X, the direct reflection
+            }
+        }
+        for texel in &mut faces[3] {
+            for pixel in texel.chunks_exact_mut(4) {
+                pixel[1] = 255; // -Y, towards the room's virtual wall from the probe
+            }
+        }
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
+        let pixel = |renderer: &Renderer, scene: &Scene| {
+            let uploaded = renderer.upload(&gpu, scene);
+            renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 64, 64)
+                .unwrap()
+                .get_pixel(32, 32)
+                .0
+        };
+        let stock = Renderer::create_with_material_reflections(&gpu, OFFSCREEN_FORMAT, 1, false);
+        let enhanced = Renderer::create_with_material_reflections(&gpu, OFFSCREEN_FORMAT, 1, true);
+        let direct = pixel(&stock, &scene);
+        let projected = pixel(&enhanced, &scene);
+        scene.probes[0].room = None;
+        assert_eq!(pixel(&enhanced, &scene), direct);
+        assert!(direct[0] > 40 && direct[1] < 4, "{direct:?}");
+        assert!(projected[1] > 40 && projected[0] < 4, "{projected:?}");
+    }
+
+    #[test]
+    fn a_physical_mirror_reflects_geometry_behind_the_eye_and_clips_the_back_of_the_mirror() {
+        let Ok(gpu) = headless() else {
+            eprintln!("mirror test skipped: no headless GPU");
+            return;
+        };
+        let mut scene = triangle_scene(true);
+        let panel = &mut scene.draws[0];
+        panel.material = "prp_mirror01".into();
+        panel.vertices[2].position[1] = -1.0;
+        panel.vertices.push(Vertex {
+            position: [0.0, 1.0, 1.0],
+            ..Vertex::default()
+        });
+        panel.indices.extend([0, 2, 3]);
+        for vertex in &mut panel.vertices {
+            vertex.uv0 = [0.5, 0.5];
+        }
+
+        let add = |scene: &mut Scene, x: f32, color: [u8; 4]| {
+            let mut draw = scene.draws[0].clone();
+            draw.material = "test".into();
+            draw.transform = Mat4::from_translation(Vec3::X * x);
+            draw.diffuse = scene.textures.len();
+            draw.vertices.iter_mut().for_each(|v| {
+                v.position[1] *= 3.0;
+                v.position[2] *= 3.0;
+            });
+            for face in draw.indices.chunks_exact_mut(3) {
+                face.swap(1, 2);
+            }
+            scene.draws.push(draw);
+            scene.textures.push(Texture {
+                name: format!("color at {x}"),
+                width: 1,
+                height: 1,
+                rgba: color.to_vec(),
+                compressed: None,
+            });
+        };
+        add(&mut scene, -4.0, [220, 0, 0, 255]);
+        add(&mut scene, 1.0, [0, 200, 0, 255]);
+
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
+        let pixel = |enabled| {
+            let renderer =
+                Renderer::create_with_material_reflections(&gpu, OFFSCREEN_FORMAT, 1, enabled);
+            let uploaded = renderer.upload(&gpu, &scene);
+            assert_eq!(uploaded.mirrors.len(), usize::from(enabled));
+            let image = renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 96, 96)
+                .unwrap();
+            assert_eq!(renderer.mirror_targets.borrow().len(), usize::from(enabled));
+            image.get_pixel(48, 48).0
+        };
+        let off = pixel(false);
+        let on = pixel(true);
+        assert!(off[0] > 200 && off[1] > 200, "{off:?}");
+        assert!(on[0] > 160 && on[1] < 50, "{on:?}");
     }
 
     /// static1.psh applies the room mask and vertex falloff to both the cube and
@@ -7182,6 +7724,53 @@ mod tests {
                 "{got:?} against {want:?}"
             );
         }
+    }
+
+    #[test]
+    fn depth_of_field_keeps_the_area_bloom() {
+        let Ok(gpu) = headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        renderer.bloom_enabled = true;
+        let mut scene = triangle_scene(true);
+        let no_bloom = renderer.upload(&gpu, &scene);
+        scene.lighting.bloom = Some(crate::bloom::BloomParams::default());
+        let with_bloom = renderer.upload(&gpu, &scene);
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
+        let view_proj = camera.view_proj(1.0);
+        let size = (64, 64);
+        let depth = target_view(
+            &gpu,
+            size,
+            DEPTH_FORMAT,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let render = |scene: &GpuScene| {
+            renderer
+                .read_frame(&gpu, size.0, size.1, |color| {
+                    renderer.draw_cleared(&gpu, scene, color, &depth, view_proj, CLEAR_COLOR, size);
+                })
+                .unwrap()
+        };
+        let sharp_with_bloom = render(&with_bloom);
+        renderer.set_dof(Some(crate::dof::DofParams {
+            focus: 0.1,
+            focal_radius: 0.0,
+            near_fade: 0.5,
+            far_fade: 0.5,
+            max_blur: 1.0,
+            size,
+        }));
+        let blurred_without_bloom = render(&no_bloom);
+        let blurred_with_bloom = render(&with_bloom);
+
+        // The far triangle is blurred in both captures, but the bloom still lifts the
+        // uniform background away from its edges.
+        assert_ne!(blurred_with_bloom, sharp_with_bloom);
+        assert!(blurred_with_bloom.get_pixel(0, 0)[0] > blurred_without_bloom.get_pixel(0, 0)[0]);
     }
 
     #[test]

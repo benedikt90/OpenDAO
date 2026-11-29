@@ -22,6 +22,8 @@ use crate::keymap;
 
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+const MATERIAL_REFLECTIONS: &str = "VideoOptions.MaterialReflections";
+
 pub const DYNAMIC_REVERB: &str = "AudioOptions.DynamicReverb";
 
 /// The primary keys the player rebound, by the binding's label (the ones the config file or the Controls tab set).
@@ -86,7 +88,7 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
         .filter_map(|line| {
             let (key, value) = line.split_once('=')?;
             let key = key.trim();
-            (key == DYNAMIC_REVERB || gui_options::is_option(key))
+            (matches!(key, DYNAMIC_REVERB | MATERIAL_REFLECTIONS) || gui_options::is_option(key))
                 .then(|| (key.to_string(), value.trim().to_string()))
         })
         .collect()
@@ -226,6 +228,9 @@ pub fn saved_graphics_detail() -> i32 {
 /// default 1) and the texture filtering (`AnisotropicFilteringLevel` 0 and `UseTrilinearFiltering` 0 by default, so a
 /// fresh profile filters bilinearly and without anisotropy, as the exe does). `ForceLowSettings` also turns the shadows off.
 pub fn apply_render_options() {
+    viewer::gpu::set_material_reflections(
+        flag(MATERIAL_REFLECTIONS, false) && !force_low_settings(),
+    );
     viewer::shadow::set_enabled(flag("VideoOptions.EnableShadows", true) && !force_low_settings());
     viewer::gpu::set_texture_filtering(
         value("VideoOptions.AnisotropicFilteringLevel").map_or(0, |n| n.round().max(0.0) as u32),
@@ -740,7 +745,7 @@ mod tests {
 
     #[test]
     fn a_changed_option_is_written_and_read_back() {
-        let config = "volume_music = 0.5\nGameOptions.DifficultyLevel = 1\nAudioOptions.DynamicReverb = 1\n";
+        let config = "volume_music = 0.5\nGameOptions.DifficultyLevel = 1\nAudioOptions.DynamicReverb = 1\nVideoOptions.MaterialReflections = 1\n";
         let text = with_option(config, "GameOptions.DifficultyLevel", "2");
         let text = with_option(&text, "AudioOptions.MusicVolume", "4");
         // The new value is read back, the old line is replaced and not duplicated
@@ -749,6 +754,7 @@ mod tests {
             vec![
                 ("GameOptions.DifficultyLevel".to_string(), "2".to_string()),
                 (DYNAMIC_REVERB.to_string(), "1".to_string()),
+                (MATERIAL_REFLECTIONS.to_string(), "1".to_string()),
                 ("AudioOptions.MusicVolume".to_string(), "4".to_string()),
             ]
         );

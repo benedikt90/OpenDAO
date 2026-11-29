@@ -231,6 +231,7 @@ impl Play {
                 left,
                 speaker,
             });
+            self.sync_ambient_dialogs();
             return;
         }
         // The two creatures the script named enter the dialogue: their commands are cleared (the exe's enter-dialogue
@@ -280,6 +281,7 @@ impl Play {
             stage_poses: HashMap::default(),
             later_shots: Vec::new(),
             line_clock: 0.0,
+            line_in_progress: false,
             cut_end: None,
         });
         self.world.set_talk_participants(parties);
@@ -496,6 +498,12 @@ impl Play {
             &heights,
             dt,
         );
+        self.sync_ambient_dialogs();
+    }
+
+    /// Keep the native save's ambient dialogue records current, including a bark that
+    /// starts after this frame's ambient updates and before the next autosave.
+    fn sync_ambient_dialogs(&mut self) {
         let live = self
             .ambient_talks
             .iter()
@@ -618,6 +626,7 @@ impl Play {
                         seen: 0,
                         shown: 0,
                         continues: false,
+                        pressed: false,
                         serial: 0,
                     });
                 }
@@ -651,22 +660,15 @@ impl Play {
                 "GameModeController.CurrentGameMode",
                 HostValue::Number(CONVERSATION_GAME_MODE),
             );
-            // `show_line` sets HasVO per line and `dialogue_frame` sends OnNPCLineFinished when the sample ends; the
-            // talk's own next step waits for the voice-over too (`voice_holds_talk`).
+            // `show_line` sets HasVO and publishes replies when the line finishes.
             dialogue
                 .screens
                 .set_value("Conversation.HasVO", HostValue::Boolean(false));
         }
     }
 
-    /// Whether the line's voice-over holds the talk: a talk is open and the voice-over of its line still plays. The
-    /// talk does not go on (no auto answer, no continue, no reply) until it ends (the engine's `OnNPCLineFinished`).
-    pub(super) fn voice_holds_talk(&self) -> bool {
-        self.talk.is_some()
-            && self
-                .audio
-                .as_ref()
-                .is_some_and(|audio| audio.line_voice_playing())
+    pub(super) fn dialogue_line_in_progress(&self) -> bool {
+        self.talk.as_ref().is_some_and(|talk| talk.line_in_progress)
     }
 
     /// The authored camera of a line cut's shot: its camera place carried with its stage's `actor1` and `actor2` places
@@ -717,20 +719,14 @@ impl Play {
         }
         // The cut's end (`0x7cd290`, the exe's cutscene branch of `0x68ddd0`, which stores the 1 s lock at `0x68e065`):
         // a lone empty reply is taken then. The cut's voice-over holds the end like it holds a cutscene's.
-        if cut_over && !self.voice_holds_talk() {
+        if cut_over && !self.audio.as_ref().is_some_and(|audio| audio.line_voice_playing()) {
             if let Some(talk) = self.talk.as_mut() {
                 talk.cut_end = None;
             }
-            if self.select_lone_empty_reply() {
-                println!(
-                    "[talk] (the line's cut is over, its one reply is empty: selected) at frame {}",
-                    self.frame
-                );
-            } else if matches!(cut_end, Some(LineCutEnd::Playback)) {
-                // The GUI can reveal a caption it was holding until the owner's voice finished.
-                if let Some(dialogue) = self.dialogue.as_mut() {
-                    dialogue.screens.call_top("Conversation.OnNPCLineFinished", &[]);
-                }
+            if matches!(cut_end, Some(LineCutEnd::Playback)) {
+                self.finish_spoken_line(true);
+            } else if !self.dialogue_line_in_progress() {
+                self.select_lone_empty_reply();
             }
         }
     }
@@ -782,35 +778,21 @@ impl Play {
     /// Give the conversation screen the current line and its responses. A line whose replies are
     /// all the NPC's own next lines has no responses: the screen shows a continue button instead,
     /// and its SelectResponse 0 takes the first reply.
-    pub(super) fn show_line(&mut self) {
-        let (conv, current, reply_ids) = {
+    fn show_line(&mut self, finishing: bool) {
+        let (conv, current, reply_ids, ready) = {
             let Some(talk) = self.talk.as_ref() else {
                 return;
             };
             let Some(current) = talk.line else {
                 return;
             };
-            (Rc::clone(&talk.conv), current, talk.replies.clone())
+            let ready = !talk.line_in_progress;
+            let replies = if ready { talk.replies.clone() } else { Vec::new() };
+            (Rc::clone(&talk.conv), current, replies, ready)
         };
         let caption = self.line_text(&conv.nodes[current].text);
         let description = caption.starts_with("<desc>");
         let line = dialogue_caption(&caption);
-        // The movie's HasVO: the line has a sample. With the subtitle setting at 0 the movie then holds the text back
-        // until `OnNPCLineFinished` (`UpdateMainText`, conversation.gfx); a line with no sample shows its text at once
-        // at any level, and any level above 0 shows it at once. The exe's own source for HasVO is not found (no such
-        // string in `DAOrigins.exe`): HasVO as "has a sound handle" is inferred from the callback's gate (`0xa5c9d0`).
-        let has_vo = self
-            .talk
-            .as_ref()
-            .and_then(|t| {
-                let (bank, str_ref) = line_voice(&t.conv, t.line?)?;
-                Some((bank.to_string(), str_ref))
-            })
-            .is_some_and(|(bank, str_ref)| {
-                self.audio
-                    .as_mut()
-                    .is_some_and(|a| a.line_has_voice(&bank, str_ref))
-            });
         let subtitles = self.subtitles_level();
         // The slideshow's picture: the line's texture (the movie's `Conversation.Picture`). The picture is fed, and the
         // movie's `LoadImageWithCallback` draws it (pass 606: `slide_a.png` and `slide_b.png` of `end_slides`).
@@ -854,26 +836,41 @@ impl Play {
             return;
         };
         dialogue.serial += 1;
+        dialogue.pressed = false;
         let screens = &mut dialogue.screens;
-        screens.set_value("Conversation.HasVO", HostValue::Boolean(has_vo));
+        screens.set_value("Conversation.HasVO", HostValue::Boolean(!ready));
         screens.set_value(
             "ClientOptions.GameOptions.SubtitlesLevel",
             HostValue::Number(f64::from(subtitles)),
         );
-        screens.set_value("Conversation.NPCLine", HostValue::String(line.into()));
+        screens.set_value("Conversation.NPCLine", HostValue::String(line.as_str().into()));
+        // The caption token can be unchanged. Refresh it now instead of using the movie's
+        // OnNPCLineFinished timer, which delays the caption after the response page appears.
+        if finishing && subtitles == 0 {
+            // Start at the movie's refresh pose so the caption is readable with the replies.
+            if let Some(vm) = screens.vm_of(DIALOGUE_SCREEN) {
+                use flash::avm::Value;
+                if let Ok(Value::Object(conversation)) = vm.get_variable("Conversation") {
+                    let _ = vm.set_member(conversation, "m_bPlayMainTextIntro", Value::Boolean(false));
+                    let _ = vm.call_method(conversation, "UpdateMainText", &[Value::String(line.into())]);
+                }
+            } else {
+                screens.refresh_observers(SLIDESHOW_SCREEN, "Conversation.NPCLine");
+            }
+        }
         if let Some(picture) = picture {
             screens.set_value("Conversation.Picture", HostValue::String(picture.into()));
         }
-        screens.set_conversation_responses(&responses, dialogue.shown, dialogue.serial);
+        screens.set_conversation_responses(&responses, dialogue.shown, dialogue.serial, ready);
         dialogue.shown = responses.len();
-        dialogue.continues =
-            responses.is_empty() || (responses.len() == 1 && responses[0].0.is_empty());
+        dialogue.continues = ready
+            && (responses.is_empty() || (responses.len() == 1 && responses[0].0.is_empty()));
     }
 
     /// The screen sent a SelectResponse: the reply with that index, or the end of the talk when
     /// there are no replies left.
     pub(super) fn response_from_screen(&mut self, index: usize) {
-        if self.reply_locked("a reply click") {
+        if self.dialogue_line_in_progress() || self.reply_locked("a reply click") {
             return;
         }
         let at_end = self.talk.as_ref().is_some_and(|t| t.replies.is_empty());
@@ -887,6 +884,9 @@ impl Play {
     /// A pointer event for the conversation screen at window pixel `at`: a press (Some(true)), a
     /// release (Some(false)), or a move (None).
     pub(super) fn dialogue_pointer(&mut self, at: (f64, f64), press: Option<bool>) {
+        if self.dialogue_line_in_progress() {
+            return;
+        }
         let Some(dialogue) = self.dialogue.as_mut() else {
             return;
         };
@@ -908,6 +908,16 @@ impl Play {
     /// screen. On a line with no responses the release is the Select action, which goes on to the
     /// next line: the screen has nothing else to click.
     pub(super) fn dialogue_button(&mut self, at: (f64, f64), pressed: bool) {
+        if self.dialogue_line_in_progress() {
+            return;
+        }
+        let Some(dialogue) = self.dialogue.as_mut() else {
+            return;
+        };
+        let was_pressed = std::mem::replace(&mut dialogue.pressed, pressed);
+        if !pressed && !was_pressed {
+            return;
+        }
         self.dialogue_pointer(at, Some(pressed));
         if !pressed && self.dialogue.as_ref().is_some_and(|d| d.continues) {
             self.dialogue_select();
@@ -917,6 +927,9 @@ impl Play {
     /// Queue the answer to a waiting `reply STRREF` when the menu on screen offers it: the reply's index among the
     /// menu's replies is chosen, and the request is done. True when an answer was queued this frame.
     pub(super) fn take_pending_reply(&mut self) -> bool {
+        if self.dialogue_line_in_progress() || self.cinematic_active() {
+            return false;
+        }
         let Some(talk) = self.talk.as_ref() else {
             return false;
         };
@@ -956,7 +969,7 @@ impl Play {
             }
         }
         // The second is counted from the end of the line's voice-over, not from its start
-        if self.voice_holds_talk() {
+        if self.dialogue_line_in_progress() {
             self.auto_clock = 0.0;
             return;
         }
@@ -984,7 +997,7 @@ impl Play {
     }
 
     pub(super) fn dialogue_select(&mut self) {
-        if self.voice_holds_talk() || self.reply_locked("the continue") {
+        if self.dialogue_line_in_progress() || self.reply_locked("the continue") {
             return;
         }
         // A line with a reply to take (one empty reply counts) is answered by that reply. The movie's continue button
@@ -1054,44 +1067,96 @@ impl Play {
         true
     }
 
-    /// Tell the conversation movie its line's sample has run out, the frame it does (see
-    /// [`AppAudio::take_line_voice_end`]): the exe's update (`0x68ddd0`) calls `Conversation.OnNPCLineFinished`
-    /// (`0x68cc60`), and the movie shows a text it held back. Run right after the audio clock moves, since the
-    /// talk's next line (which replaces the voice-over) can come the frame after.
-    pub(super) fn line_voice_finished(&mut self) {
-        let ended = self
-            .audio
-            .as_mut()
-            .is_some_and(|audio| audio.take_line_voice_end());
-        if !ended || self.talk.is_none() || self.dialogue.is_none() {
-            return;
-        }
-        // Each statement in a named CUT has its own voice ending. The enclosing dialogue
-        // entry completes once the whole CUT finishes, including after a seek.
-        if self.talk.as_ref().is_some_and(|talk| {
-            matches!(talk.cut_end, Some(LineCutEnd::Playback))
-        }) {
-            return;
-        }
-        // The exe's update (`0x68ddd0`) does not send OnNPCLineFinished for a line whose lone reply is empty: it
-        // selects that reply (`0x68d020(0)`) and arms its 1 s timer (`this+0x258`: `Play::reply_lock`).
-        if self.select_lone_empty_reply() {
-            println!(
-                "[talk] (the line's voice-over ended, its one reply is empty: selected) at frame {}",
-                self.frame
-            );
-            return;
-        }
-        let Some(dialogue) = self.dialogue.as_mut() else {
+    /// Publish the response page after speech, or keep the native automatic transition
+    /// for a line whose only reply is empty.
+    fn finish_spoken_line(&mut self, auto_continue: bool) {
+        let Some(talk) = self.talk.as_mut() else {
             return;
         };
-        dialogue
-            .screens
-            .call_top("Conversation.OnNPCLineFinished", &[]);
-        println!(
-            "[talk] (the line's voice-over ended: OnNPCLineFinished) at frame {}",
-            self.frame
-        );
+        if let Some(face) = talk.held_expression.take() {
+            self.world.stop_line_face(&face);
+        }
+        if let Some(cut) = talk.held_cut.as_mut() {
+            cut.stop_spoken_faces(&mut self.world);
+        }
+        if !std::mem::take(&mut talk.line_in_progress) {
+            return;
+        }
+        if let Some(dialogue) = self.dialogue.as_mut() {
+            dialogue.seen = dialogue.screens.messages().len();
+        }
+        if !auto_continue || !self.select_lone_empty_reply() {
+            self.show_line(true);
+        }
+    }
+
+    /// An audio update has attempted the queued line. A sample that could not be played
+    /// completes here too, so a bad or unavailable sample cannot strand its response page.
+    pub(super) fn line_voice_finished(&mut self) {
+        let voice_playing = self.audio.as_mut().is_some_and(|audio| {
+            audio.take_line_voice_end();
+            audio.line_voice_playing()
+        });
+        if !voice_playing && !self.cinematic_active() && self.talk.as_ref().is_some_and(|talk| {
+            talk.line_in_progress && !matches!(talk.cut_end, Some(LineCutEnd::Playback))
+        }) {
+            self.finish_spoken_line(true);
+        }
+    }
+
+    /// Escape ends the current dialogue line as a unit, leaving its caption and replies on screen.
+    pub(super) fn skip_dialogue_line(&mut self) -> bool {
+        let Some(talk) = self.talk.as_ref() else {
+            return false;
+        };
+        let line_cut = matches!(talk.cut_end, Some(LineCutEnd::Playback))
+            && self.world.game().cutscene.as_ref().is_some_and(|cut| !cut.moves_actors);
+        if self.cinematic_active() && !line_cut {
+            return false;
+        }
+        if !talk.line_in_progress && talk.held_expression.is_none() {
+            return true;
+        }
+        let speaker = talk.line.map(|line| {
+            let node = &talk.conv.nodes[line];
+            self.world.line_speaker(&node.speaker, talk.npc)
+        });
+
+        self.world.discard_queued_line_voices();
+        if let Some(audio) = self.audio.as_mut() {
+            audio.skip_line_voice();
+            audio.take_line_voice_end();
+        }
+        if line_cut {
+            if let Some(mut cut) = self.cutscene.take() {
+                cut.stop_started_sounds(&mut self.world);
+                cut.stop_spoken_faces(&mut self.world);
+                cut.end_movie();
+                let held = cut.skip(&mut self.world);
+                if let Some(talk) = self.talk.as_mut().filter(|_| held.has_camera()) {
+                    talk.held_cut = Some(held);
+                }
+            } else if let Some(owner) = self.world.game().cutscene.as_ref().map(|cut| cut.object) {
+                if let Some(script) = self.world.end_cutscene() {
+                    use dragonage::events::{Event, EventType};
+                    let event = Event::new(EventType::INVALID, owner, owner).into_value();
+                    self.world.run_script(&script, &event);
+                }
+            }
+        }
+        if let Some(speaker) = speaker {
+            self.reset_line_animation(speaker);
+        }
+        if let Some(talk) = self.talk.as_mut() {
+            talk.cut_end = None;
+            talk.later_shots.clear();
+            talk.stage_headtracks.clear();
+        }
+        self.choices.clear();
+        self.auto_clock = 0.0;
+        self.reply_lock = 0.0;
+        self.finish_spoken_line(false);
+        true
     }
 
     /// Run the conversation screen for a frame: the requests it made, its own frame, and the
@@ -1101,9 +1166,9 @@ impl Play {
         if self.cutscene.is_some() || self.world.game().cutscene.is_some() {
             return;
         }
-        let holds = self.voice_holds_talk();
         self.reply_lock = (self.reply_lock - dt).max(0.0);
         self.advance_line_shots(dt);
+        let holds = self.dialogue_line_in_progress();
         let Some(dialogue) = self.dialogue.as_mut() else {
             return;
         };
@@ -1114,13 +1179,13 @@ impl Play {
         dialogue.screens.update((dt * 1000.0) as u32);
         dialogue.screens.deliver_tokens();
         dialogue.screens.fit_conversation_backdrops(self.size);
-        // The screen's replies (its SelectResponse) wait in its messages until the voice-over ends
+        let messages = dialogue.screens.messages();
+        let start = dialogue.seen.min(messages.len());
+        dialogue.seen = messages.len();
         if holds {
             return;
         }
-        let messages = dialogue.screens.messages();
-        let fresh: Vec<Message> = messages[dialogue.seen.min(messages.len())..].to_vec();
-        dialogue.seen = messages.len();
+        let fresh: Vec<Message> = messages[start..].to_vec();
         let open = dialogue.screens.has_open();
         for message in fresh {
             if message.name == SELECT_RESPONSE {
@@ -1130,9 +1195,11 @@ impl Play {
                     .and_then(|a| a.trim().parse::<usize>().ok())
                 {
                     self.response_from_screen(index);
+                    break;
                 }
             } else if message.name == SKIP_DIALOG {
                 self.dialogue_select();
+                break;
             }
         }
         if !open && self.talk.is_some() {
@@ -1145,6 +1212,7 @@ impl Play {
     /// With no replies the line is the last one: the screen waits for its continue, and the console
     /// ends the talk.
     pub(super) fn say_current(&mut self) {
+        self.choices.clear();
         if let Some(talk) = self.talk.as_mut() {
             if let Some(face) = talk.held_expression.take() {
                 self.world.stop_line_face(&face);
@@ -1182,6 +1250,10 @@ impl Play {
         } else {
             None
         };
+        let line_in_progress = named_cut.is_some()
+            || line_voice(&talk.conv, line).is_some_and(|(bank, str_ref)| {
+                self.audio.as_mut().is_some_and(|audio| audio.line_has_voice(bank, str_ref))
+            });
         let line_camera = node
             .shot
             .as_ref()
@@ -1365,6 +1437,7 @@ impl Play {
         if let Some(talk) = self.talk.as_mut() {
             talk.later_shots = later_shots;
             talk.line_clock = 0.0;
+            talk.line_in_progress = line_in_progress;
             talk.cut_end = cut_end;
         }
         let mut started_face = false;
@@ -1404,7 +1477,7 @@ impl Play {
                 reply_talks[number].strref
             );
         }
-        self.show_line();
+        self.show_line(false);
     }
 
     /// Choose the reply at index `number` (0-based) of the talk's replies. The number keys and the
@@ -1464,6 +1537,7 @@ impl Play {
     }
 
     pub(super) fn end_talk(&mut self) {
+        self.choices.clear();
         let Some(talk) = self.talk.take() else {
             return;
         };

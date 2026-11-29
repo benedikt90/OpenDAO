@@ -794,8 +794,12 @@ impl World {
         std::mem::take(&mut self.script.state.ambient_clears)
     }
 
-    /// Whether a script asked for an autosave (`DoAutoSave`) since the last call. Several calls in one frame make one save.
+    /// Take a script's pending autosave (`DoAutoSave`) once its conversations are ready to save.
+    /// A queued request or active foreground dialogue has no save representation.
     pub fn take_autosave(&mut self) -> bool {
+        if self.script.state.talking || !self.script.state.conversations.is_empty() {
+            return false;
+        }
         std::mem::take(&mut self.script.state.autosave_due)
     }
 
@@ -2463,6 +2467,32 @@ pub(crate) const AREA_LOAD_SAVE_ORDER: [EventType; 3] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_script_autosave_waits_for_unprocessed_and_foreground_conversations() {
+        use crate::script::funcs_state::ConversationRequest;
+
+        let mut world = test_world();
+        world.script.state.autosave_due = true;
+        assert!(world.take_autosave());
+        assert!(!world.take_autosave());
+
+        let speaker = world.create_fake_pc();
+        world.script.state.autosave_due = true;
+        world.script.state.conversations.push(ConversationRequest {
+            speaker,
+            listener: speaker,
+            resref: "test_conversation".to_string(),
+        });
+        assert!(!world.take_autosave());
+        assert_eq!(world.take_conversations().len(), 1);
+
+        world.set_talk_running(true);
+        assert!(!world.take_autosave());
+        world.set_talk_running(false);
+        assert!(world.take_autosave());
+        assert!(!world.take_autosave());
+    }
 
     /// Pass 767: the module CIF's type-12 resource locals (the party banter files) go in the resource slot that
     /// `GetLocalResource` reads, and a string local stays in the string slot. (The GFF4 writer cannot write a string

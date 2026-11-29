@@ -31,7 +31,7 @@ The full gallery covers eight scenes across interiors, outdoors, dialogue, and c
 - **Dynamic lighting and shadows.** Selected local lights can cast soft shadows that follow the poses of the player and other characters. Contact shadows help ground nearby objects. Blending between lighting probes can smooth lighting transitions as characters move.
 - **More expressive close-ups.** Skin scattering softens facial lighting during dialogue. When a scene has no authored gaze, eligible speakers can look toward their conversation partner’s eyes. Optional effects add subtle shadows around the eyes and jaw, eye highlights, expression-driven wrinkle shading, and gradual focus changes in eligible shots.
 - **More from the existing materials.** Backlit foliage can transmit sunlight, and coverage-preserving mipmaps help fine leaves retain their shape at a distance. Selected stone, wood, and floors can gain shallow relief inferred from existing textures. The relief changes the apparent depth of the surface while preserving its mesh and silhouette.
-- **A native desktop launcher.** Choose an installation, campaign, save slot, and graphics configuration. The **Engine options** tab explains 174 registered rendering, advanced, diagnostic, and benchmark controls. Settings are saved locally.
+- **A native desktop launcher.** Choose an installation, campaign, save slot, and graphics configuration. The **Engine options** tab explains rendering, advanced, diagnostic, and benchmark controls. Settings are saved locally.
 
 ## Build and run
 
@@ -43,7 +43,7 @@ From the release folder:
 cargo build --release --locked -p opendao-launcher -p origins-engine
 ```
 
-Run `./target/release/opendao-launcher` on macOS or Linux, or `.\target\release\opendao-launcher.exe` on Windows. Select your **Game folder** and click **Launch game**. Choose **Save settings** to keep your selections without starting the engine.
+Run `./target/release/opendao-launcher` on macOS or Linux, or `.\target\release\opendao-launcher.exe` on Windows. Select your **Game folder** and click **Launch game**. Choose **Save settings** to keep your selections without starting the engine. If the engine exits with an error, the launcher shows its recent output so you can copy the details.
 
 You can also run the engine directly without Python:
 
@@ -54,6 +54,11 @@ You can also run the engine directly without Python:
 
 Audio defaults to the game's authored reverb presets. To add room geometry and material effects, put
 `AudioOptions.DynamicReverb = 1` in the settings file passed to `--config`.
+
+Set `VideoOptions.MaterialReflections = 1` in the same file to soften small specular highlights,
+project indoor cube maps from their capture positions, and render reflections in physical mirrors.
+The setting is optional and defaults to off. Mirrors use up to two cropped, reduced-resolution views
+per frame.
 
 ## Performance
 

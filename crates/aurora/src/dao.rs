@@ -20,7 +20,7 @@ use crate::erf;
 use crate::error::{Error, Result};
 use crate::filetype;
 use crate::hash::HashAlgo;
-use crate::resman::{ArchiveEntry, ArchiveSource, ResMan};
+use crate::resman::{ArchiveEntry, ArchiveSource, ResMan, ResourceReader};
 
 /// RIMs that `initResources` indexes explicitly, relative to `packages/core`, with priorities.
 const MANDATORY_RIMS: &[(&str, u32)] = &[
@@ -337,6 +337,14 @@ impl ArchiveSource for LooseFiles {
             .get(index)
             .ok_or_else(|| Error::NotFound(format!("loose file index {index}")))?;
         Ok(std::fs::read(&file.path)?)
+    }
+
+    fn open(&self, index: usize) -> Result<Box<dyn ResourceReader>> {
+        let file = self
+            .0
+            .get(index)
+            .ok_or_else(|| Error::NotFound(format!("loose file index {index}")))?;
+        Ok(Box::new(std::fs::File::open(&file.path)?))
     }
 
     fn size(&self, index: usize) -> Result<u64> {
@@ -920,6 +928,25 @@ mod da2_tests {
 
         let rm = index_da2(scratch.root()).unwrap();
         assert!(rm.has("rimp_only", ty("gda")));
+    }
+
+    #[test]
+    fn indexed_loose_audio_can_be_read_directly_from_its_file() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let scratch = Scratch::new("dao_seekable_audio");
+        dao_install(&scratch);
+        let bank = "packages/core/audio/sound/bank.fsb";
+        scratch.write(bank, b"header first");
+        let rm = index_dao(scratch.root()).unwrap();
+        let mut resource = rm.open("bank", ty("fsb")).unwrap();
+
+        // A file reader sees the new payload. A whole-entry copy taken at open would be stale.
+        scratch.write(bank, b"header newer");
+        resource.seek(SeekFrom::Start(7)).unwrap();
+        let mut tail = Vec::new();
+        resource.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"newer");
     }
 
     #[test]

@@ -282,6 +282,7 @@ fn foreground_listener_eye_contact_uses_retail_eye_bones() {
         stage_poses: Default::default(),
         later_shots: Vec::new(),
         line_clock: 0.0,
+        line_in_progress: false,
         cut_end: None,
         focus_pull: crate::conversation_camera::FocusPull::default(),
         focus_pull_allowed: true,
@@ -556,6 +557,7 @@ fn ending_dialogue_restores_the_staged_npc_without_undoing_later_moves() {
         stage_poses: Default::default(),
         later_shots: Vec::new(),
         line_clock: 0.0,
+        line_in_progress: false,
         cut_end: None,
     };
     play.world.object_mut(partner).unwrap().position = staged.to_array();

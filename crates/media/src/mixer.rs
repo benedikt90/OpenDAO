@@ -687,7 +687,10 @@ impl Mixer {
             } => {
                 self.start(id, source, params, lifetime);
             }
-            Command::StopAll => self.voices.clear(),
+            Command::StopAll => {
+                self.voices.clear();
+                self.reverb.clear_history();
+            }
             Command::Stop(id) => self.voices.retain(|v| v.id != id),
             Command::Release(id, milliseconds) => {
                 let frames = (self.sample_rate as u64 * milliseconds as u64 / 1000).max(1) as usize;
@@ -702,8 +705,12 @@ impl Mixer {
                 self.with_voice(id, |v| v.pitch = pitch.clamp(1.0 / MAX_PITCH, MAX_PITCH))
             }
             Command::SetEmitter(id, emitter) => self.with_voice(id, |v| v.emitter = emitter),
-            Command::SetBusGain(bus, gain) => self.buses[bus as usize].gain = gain.max(0.0),
-            Command::SetBusMuted(bus, muted) => self.buses[bus as usize].muted = muted,
+            Command::SetBusGain(bus, gain) => {
+                self.update_bus(bus, |state| state.gain = gain.max(0.0));
+            }
+            Command::SetBusMuted(bus, muted) => {
+                self.update_bus(bus, |state| state.muted = muted);
+            }
             Command::SetListener(listener) => self.listener = listener,
             Command::SetReverb(params) => self.reverb.set(params),
         }
@@ -750,6 +757,21 @@ impl Mixer {
         }
     }
 
+    fn reverb_audible(&self) -> bool {
+        self.buses[Bus::Master as usize].effective() > 0.0
+            && [Bus::Sfx, Bus::Voice]
+                .iter()
+                .any(|&bus| self.buses[bus as usize].effective() > 0.0)
+    }
+
+    fn update_bus(&mut self, bus: Bus, update: impl FnOnce(&mut BusState)) {
+        let audible = self.reverb_audible();
+        update(&mut self.buses[bus as usize]);
+        if audible && !self.reverb_audible() {
+            self.reverb.clear_history();
+        }
+    }
+
     /// Left and right gain a voice should have now, from its gain, bus, pan and emitter.
     fn target_gains(&self, v: &Voice) -> [f32; 2] {
         let mut gain = v.source_gain * v.gain * self.buses[Bus::Master as usize].effective();
@@ -783,7 +805,7 @@ impl Mixer {
 
         let device_rate = self.sample_rate as f64;
         // The send of the reverb: what the effect and voice buses play (not the music and the movies)
-        let mut send = if self.reverb.active() {
+        let mut send = if self.reverb_audible() && self.reverb.active() {
             vec![[0.0f32; 2]; frames]
         } else {
             Vec::new()
@@ -937,6 +959,53 @@ mod tests {
         let dialogue = tail(Bus::Voice, true, 0.5);
         assert!((dialogue / full - 0.25).abs() < 1e-5);
         assert_eq!(tail(Bus::Voice, true, 0.0), 0.0);
+    }
+
+    #[test]
+    fn stopping_all_voices_or_muting_the_mix_discards_old_reverb() {
+        let silence: [fn(&Commands); 4] = [
+            Commands::stop_all,
+            |cmds| cmds.set_bus_muted(Bus::Master, true),
+            |cmds| {
+                cmds.set_bus_muted(Bus::Sfx, true);
+                cmds.set_bus_muted(Bus::Voice, true);
+            },
+            |cmds| cmds.set_bus_gain(Bus::Master, 0.0),
+        ];
+        for silence in silence {
+            let (mut mixer, cmds, rx) = setup(2);
+            let params = crate::reverb::ReverbParams::from_eax(3.0, 0.8, 0, 0);
+            cmds.set_reverb(Some(params));
+            mixer.drain(&rx);
+            render_frames(&mut mixer, DEV_RATE as usize);
+            let click = mono(DEV_RATE, &[16384; 50]);
+            play_buffer(&cmds, click.clone(), PlayParams::default());
+            mixer.drain(&rx);
+            render_frames(&mut mixer, 100);
+            assert_eq!(mixer.active_voices(), 0);
+
+            silence(&cmds);
+            mixer.drain(&rx);
+            assert!(render_frames(&mut mixer, 4000)
+                .iter()
+                .all(|&sample| sample == 0.0));
+            cmds.set_bus_gain(Bus::Master, 1.0);
+            for bus in [Bus::Master, Bus::Sfx, Bus::Voice] {
+                cmds.set_bus_muted(bus, false);
+            }
+            mixer.drain(&rx);
+            assert!(render_frames(&mut mixer, 4000)
+                .iter()
+                .all(|&sample| sample == 0.0));
+
+            assert_eq!(mixer.reverb(), Some(params));
+            play_buffer(&cmds, click, PlayParams::default());
+            mixer.drain(&rx);
+            render_frames(&mut mixer, 100);
+            assert!(render_frames(&mut mixer, 4000)
+                .iter()
+                .any(|&sample| sample != 0.0));
+        }
     }
 
     #[test]
