@@ -16,8 +16,8 @@
 //! multiplier (`FUN_00550860`, `FUN_005607c0`; the scale is the quad's half extent). A particle of an emitter with inheritance follows
 //! the emitter when it moves.
 //!
-//! Not modelled: follow-path, collision, wind and the spawn volume, and
-//! the age map's interpolation is linear (as the engine's is).
+//! Follow-path, collision and spawn volumes are partial. Optional outdoor wind advects
+//! eligible placed emitters as a separate velocity. Age maps are interpolated linearly.
 //!
 //! [`Layers`] is what a frame adds to a scene: the particle batches and the point lights of the
 //! effects. The GPU side (the pipelines and the draw) is at the end of this file.
@@ -25,7 +25,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use render::model_dragonage::{AgeKey, Emitter as EmitterParams};
 
 use crate::gpu::{Gpu, Renderer};
@@ -100,6 +100,8 @@ pub struct Layers {
     pub batches: Vec<ParticleBatch>,
     /// Point lights of the effects, in world space, added to the scene's.
     pub lights: Vec<PointLightSource>,
+    /// The shared outdoor air velocity and its animation time.
+    pub wind: Option<(Vec2, f32)>,
     /// The point the lights are chosen from when there are more than the shader takes: the
     /// camera's eye. None: the centre of the scene's bounds.
     pub eye: Option<Vec3>,
@@ -308,6 +310,8 @@ pub struct Emitter {
     pub mesh: Option<ParticleMesh>,
     /// Whether the emitter births particles. A stopped emitter lets its live particles die.
     pub birthing: bool,
+    /// Nonzero only for exposed, continuously placed ambient effects.
+    pub wind_response: f32,
     particles: Vec<Particle>,
     /// Particles due but not yet born, as a fraction (the birth rate times the time).
     due: f32,
@@ -352,6 +356,7 @@ impl Emitter {
             floor: None,
             mesh: None,
             birthing: true,
+            wind_response: 0.0,
             particles: Vec::new(),
             due: 0.0,
             bursts_due: 0,
@@ -430,6 +435,13 @@ impl Emitter {
 
     /// Advance by `dt` seconds with the emitter at `transform`.
     pub fn update(&mut self, dt: f32, transform: Mat4) {
+        self.update_with_wind(dt, transform, Vec2::ZERO);
+    }
+
+    /// Advance with an area air velocity in metres per second. The existing particle velocity,
+    /// gravity and lifetime still come from the emitter.
+    pub fn update_with_wind(&mut self, dt: f32, transform: Mat4, wind: Vec2) {
+        let wind_step = (wind * (dt * self.wind_response)).extend(0.0);
         if self.params.link_particles {
             let frames = (self.params.flipbook_rows.max(1)
                 * self.params.flipbook_columns.max(1)) as f32;
@@ -511,7 +523,7 @@ impl Emitter {
                     p.velocity.y *= PHYSICS_FRICTION;
                 }
             } else {
-                p.position += p.velocity * dt;
+                p.position += p.velocity * dt + wind_step;
                 // Gravity is the change of 0.5 g t^2 over the step (the engine's form)
                 let before = (p.age - dt).max(0.0);
                 p.position.z -= 0.5 * gravity * (p.age * p.age - before * before);
@@ -1521,6 +1533,32 @@ mod tests {
     }
 
     #[test]
+    fn shared_wind_advects_only_eligible_ambient_particles() {
+        let mut mist = params();
+        mist.material = "fx_st_cloud".into();
+        let response = crate::wind::response(&mist, "vfx_height_fog_p", "", "");
+        assert!(response > 0.0);
+        let smoke = crate::wind::response(&mist, "fxe_smoke_large_p", "", "");
+        assert!(smoke > response);
+        assert_eq!(crate::wind::response(&mist, "fxa_poison_aoe", "smoke", ""), 0.0);
+        mist.follow_path = true;
+        assert_eq!(crate::wind::response(&mist, "vfx_height_fog_p", "", ""), 0.0);
+        mist.follow_path = false;
+
+        let mut calm = Emitter::new(mist.clone(), Mat4::IDENTITY, 0, ParticleBlend::Alpha, 5);
+        let mut outside = Emitter::new(mist, Mat4::IDENTITY, 0, ParticleBlend::Alpha, 5);
+        outside.wind_response = response;
+        let air = Vec2::new(2.0, -0.4);
+        for _ in 0..2 {
+            calm.update_with_wind(0.1, Mat4::IDENTITY, air);
+            outside.update_with_wind(0.1, Mat4::IDENTITY, air);
+        }
+        let offset = outside.particles[0].position - calm.particles[0].position;
+        assert!(offset.abs_diff_eq((0.1 * response * air).extend(0.0), 1e-6));
+        assert_eq!(outside.particles[0].velocity, calm.particles[0].velocity);
+    }
+
+    #[test]
     fn birth_rate_gives_particles_per_second() {
         let mut e = Emitter::new(params(), Mat4::IDENTITY, 0, ParticleBlend::Alpha, 7);
         for _ in 0..100 {
@@ -2181,6 +2219,7 @@ mod tests {
             color: [1.0; 4],
         };
         let layers = |count: usize| Layers {
+            wind: None,
             batches: vec![ParticleBatch {
                 texture,
                 blend: ParticleBlend::Alpha,

@@ -918,6 +918,8 @@ struct CameraUniform {
     actor_shadow_projection: [[f32; 4]; 16],
     /// For each cube: lower and upper bounds and the original capture position.
     probe_rooms: [[[f32; 4]; 3]; MAX_PROBES],
+    /// xy: shared air velocity, z: whether the area uses it, w: its frame clock.
+    wind: [f32; 4],
 }
 
 /// `ORIGINS_NO_TERRAIN_LIGHT=1`: terrain takes no point lights (the state before pass 296), for comparing.
@@ -1114,6 +1116,7 @@ impl CameraUniform {
             actor_contacts: [[0.0; 4]; 16],
             actor_shadow_projection: [[0.0; 4]; 16],
             probe_rooms: [[[0.0; 4]; 3]; MAX_PROBES],
+            wind: [0.0; 4],
         }
     }
 }
@@ -1318,6 +1321,7 @@ pub struct GpuScene {
     flicker: RefCell<(Option<f32>, Vec<crate::scene::LightFlicker>)>,
     /// Where each of the scene's light probes is, and its irradiance matrices (written with the camera).
     mirrors: Vec<MirrorPanel>,
+    wind: Option<crate::wind::Wind>,
     probe_positions: Vec<Vec3>,
     probe_rooms: [[[f32; 4]; 3]; MAX_PROBES],
     probe_sh: Vec<[Mat4; 3]>,
@@ -3048,6 +3052,7 @@ impl Renderer {
                     .collect(),
             )),
             mirrors,
+            wind: scene.wind,
             probe_positions: scene
                 .probes
                 .iter()
@@ -3635,6 +3640,11 @@ impl Renderer {
         self.local_shadow.set(local);
         if self.material_reflections {
             camera.probe_rooms = scene.probe_rooms;
+        }
+        if let Some((air, elapsed)) = layers.wind.or_else(|| {
+            scene.wind.map(|wind| (wind.velocity(f64::from(time)), time))
+        }) {
+            camera.wind = [air.x, air.y, 1.0, elapsed];
         }
         camera.sky_up[3] = f32::from(self.foliage_backlight.get());
         camera.fog_params[3] = f32::from(self.cinematic_lighting.get());

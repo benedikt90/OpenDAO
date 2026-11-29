@@ -325,7 +325,7 @@ pub(crate) fn build_instances_with_props<'a>(
                         set.idle_ani(blueprint_placeable_state(rm, &placeable.template_resref))
                     })
                     .and_then(|ani| clips.get(rm, &ani, &mut warnings));
-                let handle = builder.model(model, transform, idle);
+                let handle = builder.ambient_model(model, transform, idle);
                 pending.push(Pending {
                     kind: InstanceKind::Placeable(index),
                     handles: vec![handle],
@@ -409,7 +409,7 @@ pub(crate) fn build_instances_with_props<'a>(
     let props: Vec<_> = props.into_iter().map(|(actor, model)| {
         (actor, model, builder.model(model, Mat4::IDENTITY, None))
     }).collect();
-    let mut built = builder.build()?;
+    let mut built = build_environment(builder, rm, area, world)?;
     built.scene.colour_curve = viewer::assets::area_colour_curve(rm, &area.resref);
     built.warnings.splice(0..0, warnings);
     for (handles, tints, shape) in &tinted.heads {
@@ -512,6 +512,34 @@ pub(crate) fn build_instances_with_props<'a>(
         room_draws,
         cutscene_props,
     })
+}
+
+/// Determine outdoor exposure from the authored sky and the same static geometry used by
+/// movement and acoustic probes. Preview scenes use the same lookup as live areas.
+pub(crate) fn build_environment(
+    builder: SceneBuilder<'_>,
+    rm: &ResMan,
+    area: &Area,
+    world: Option<&World>,
+) -> Result<BuiltScene> {
+    use viewer::wind::{self, Wind};
+    if !wind::enabled() {
+        return builder.build();
+    }
+    if area.skydome.is_empty() {
+        return builder.build_with_wind(Some(Wind::CALM), &mut |_| true);
+    }
+    let existing = world.and_then(World::loaded_area_collision);
+    let fallback = if existing.is_none() {
+        dragonage::physics::Collision::for_area(rm, area).ok()
+    } else {
+        None
+    };
+    let collision = existing.or(fallback.as_ref());
+    builder.build_with_wind(
+        Some(Wind::for_area(&area.environment)),
+        &mut |p| collision.is_some_and(|c| c.shelters_from_wind(p.to_array())),
+    )
 }
 
 /// An instance whose models are placed, until the scene is built.

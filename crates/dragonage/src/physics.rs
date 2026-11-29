@@ -881,6 +881,19 @@ impl Collision {
         (closest < range).then_some((closest, material))
     }
 
+    /// Check for meaningful cover at an outdoor ambient source. A roof should cover at
+    /// least two neighboring rays; this ignores thin projections and freestanding walls.
+    pub fn shelters_from_wind(&self, point: Vec3) -> bool {
+        let mut covered = 0;
+        for [x, y] in [[0.0, 0.0], [0.55, 0.35], [-0.55, -0.35]] {
+            let origin = [point[0] + x, point[1] + y, point[2] + 0.15];
+            if self.acoustic_surface(origin, [0.0, 0.0, 1.0], 32.0).is_some() {
+                covered += 1;
+            }
+        }
+        covered >= 2
+    }
+
     /// The ARL upper bound of the indoor room under the point, where a roof could be present.
     pub fn acoustic_room_top(&self, point: Vec3, indoor_zone: bool) -> Option<f32> {
         if self.room_tops.is_empty() || (self.has_skydome && !indoor_zone) {
@@ -3048,6 +3061,24 @@ mod tests {
             .floor_height(0.5, 0.5, 3.0)
             .is_some_and(|z| (z - 0.7).abs() < 1e-5));
         assert_eq!(above.floor_material(0.5, 0.5, 3.0), Some(5));
+    }
+
+    #[test]
+    fn wind_shelter_is_local_and_ignores_a_narrow_overhang() {
+        let roof = |width: f32| {
+            let a = [-width, -width, 3.0];
+            let b = [width, -width, 3.0];
+            let c = [width, width, 3.0];
+            let d = [-width, width, 3.0];
+            Collision::from_triangles_with_groups(vec![
+                ([a, b, c], group::STATICGEOMETRY),
+                ([a, c, d], group::STATICGEOMETRY),
+            ])
+        };
+        assert!(roof(2.0).shelters_from_wind([0.0, 0.0, 0.0]));
+        assert!(!roof(2.0).shelters_from_wind([3.0, 0.0, 0.0]));
+        assert!(!roof(2.0).shelters_from_wind([0.0, 0.0, 3.5]));
+        assert!(!roof(0.1).shelters_from_wind([0.0, 0.0, 0.0]));
     }
 
     /// The floor's material is the material of the surface the height comes from: a stone floor at

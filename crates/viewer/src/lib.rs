@@ -31,3 +31,4 @@ pub mod terrain;
 pub mod tree_mesh;
 pub mod trees;
 pub mod window;
+pub mod wind;

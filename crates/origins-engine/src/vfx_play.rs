@@ -697,6 +697,12 @@ fn scroll_offset(speed: [f32; 2], elapsed: f64) -> [f32; 2] {
     speed.map(|s| (f64::from(s) * elapsed).rem_euclid(1.0) as f32)
 }
 
+struct WindLeaves {
+    leaves: viewer::wind::Leaves,
+    staging: Option<Arc<Texture>>,
+    uploaded: usize,
+}
+
 /// A particle emitter in play, and what places it: an effect (by its id), or the area (`None`,
 /// with `local` its fixed transform). An emitter of a crust hangs from a hook of its creature
 /// (`hook`: the creature and the hook's node name), and `local` is then relative to the hook.
@@ -885,6 +891,8 @@ pub struct VfxPlay {
     /// Time accumulated across effect phases and area changes, in seconds. This approximates
     /// the renderer's application-uptime uniform without restarting a scroll at each phase.
     elapsed: f64,
+    wind: Option<viewer::wind::Wind>,
+    wind_leaves: Option<WindLeaves>,
     /// The `vfx_base` table, read the first time a visual is asked for.
     table: Option<Vec<VisualEffect>>,
     models: HashMap<String, Option<Arc<ModelData>>>,
@@ -924,7 +932,7 @@ const TRAIL_TEXTURE: &str = "weapontrail_streaks";
 /// one particle lifetime before its first frame, so persistent flames do not start from empty on
 /// every area load. Long-lived effects and the number of integration steps are bounded; this is
 /// an approximation, not a reconstruction of the original area's particle history.
-fn prewarm_area_emitter(emitter: &mut particles::Emitter) {
+fn prewarm_area_emitter(emitter: &mut particles::Emitter, wind: Option<viewer::wind::Wind>, time: f64) {
     if emitter.params.burst || emitter.params.birth_rate + emitter.params.birth_rate_range <= 0.0 {
         return;
     }
@@ -934,8 +942,11 @@ fn prewarm_area_emitter(emitter: &mut particles::Emitter) {
     }
     let steps = ((duration * 30.0).ceil() as usize).clamp(1, 32);
     let dt = duration / steps as f32;
-    for _ in 0..steps {
-        emitter.update(dt, emitter.transform);
+    for step in (0..steps).rev() {
+        let air = wind.filter(|_| emitter.wind_response != 0.0).map_or(glam::Vec2::ZERO, |wind| {
+            wind.velocity(time - f64::from(step as f32 * dt))
+        });
+        emitter.update_with_wind(dt, emitter.transform, air);
     }
 }
 
@@ -987,6 +998,10 @@ impl VfxPlay {
                     .or_insert_with(|| Arc::new(source.clone())),
             ))
         };
+        self.wind = scene.wind;
+        self.wind_leaves = scene.wind_leaves.as_ref().and_then(|leaves| {
+            Some(WindLeaves { leaves: leaves.clone(), staging: Some(texture_for(leaves.texture)?), uploaded: 0 })
+        });
         for source in &scene.emitters {
             if let Some(texture) = texture_for(source.texture) {
                 self.area_pending.push((source.clone(), texture));
@@ -1003,17 +1018,21 @@ impl VfxPlay {
     pub fn area_frame(&mut self, dt: f32, rm: &ResMan, live: &Live<'_>, camera: &Camera) {
         self.elapsed += f64::from(dt.max(0.0));
         self.upload_area(rm, live);
+        let wind = self.wind_frame();
+        let air = wind.map_or(glam::Vec2::ZERO, |(air, _)| air);
         for sim in &mut self.sims {
             sim.emitter.uv_offset = scroll_offset(sim.emitter.scroll_speed, self.elapsed);
-            sim.emitter.update(dt, sim.local);
+            sim.emitter.update_with_wind(dt, sim.local, air);
             sim.emitter
                 .fade_by_distance(camera.eye.distance(sim.local.w_axis.truncate()), dt);
         }
         let mut batches = particles::batch(self.sims.iter().map(|s| &s.emitter), camera);
         batches.extend(self.area_meshes.iter().cloned());
+        self.add_wind_leaves(camera, &mut batches);
         live.set_layers(Layers {
             batches,
             lights: Vec::new(),
+            wind,
             eye: Some(camera.eye),
         });
     }
@@ -1407,6 +1426,8 @@ impl VfxPlay {
         // Hook emitters, and how many of their hooks the creature's pose has (for the log)
         let mut hooks = (0usize, 0usize);
         let aims = &self.aims;
+        let wind = self.wind_frame();
+        let air = wind.map_or(glam::Vec2::ZERO, |(air, _)| air);
         for sim in &mut self.sims {
             let on_hook = match &sim.hook {
                 Some((object, name)) => hook(*object, name),
@@ -1465,7 +1486,7 @@ impl VfxPlay {
                 curve.apply(&mut sim.emitter.params, clip);
             }
             sim.emitter.uv_offset = scroll_offset(sim.emitter.scroll_speed, self.elapsed);
-            sim.emitter.update(dt, transform);
+            sim.emitter.update_with_wind(dt, transform, air);
             // An emitter fades out beyond the distance of its class (the camera to the emitter)
             let distance = camera.eye.distance(transform.w_axis.truncate());
             sim.emitter.fade_by_distance(distance, dt);
@@ -1543,6 +1564,7 @@ impl VfxPlay {
 
         let mut batches = particles::batch(self.sims.iter().map(|s| &s.emitter), camera);
         batches.extend(self.area_meshes.iter().cloned());
+        self.add_wind_leaves(camera, &mut batches);
         self.mesh_batches(&attach, hook, world.area_collision(), &mut batches);
         self.trail_batches(dt, rm, live, trail_edges, &mut batches);
         self.reticle_batches(rm, live, reticles, &mut batches);
@@ -1552,6 +1574,7 @@ impl VfxPlay {
         live.set_layers(Layers {
             batches,
             lights,
+            wind,
             eye: Some(camera.eye),
         });
     }
@@ -1981,8 +2004,27 @@ impl VfxPlay {
         );
     }
 
+    fn wind_frame(&self) -> Option<(glam::Vec2, f32)> {
+        self.wind.map(|wind| (wind.velocity(self.elapsed), self.elapsed as f32))
+    }
+
+    fn add_wind_leaves(&self, camera: &Camera, batches: &mut Vec<particles::ParticleBatch>) {
+        if let (Some(wind), Some(leaf_sources)) = (self.wind, &self.wind_leaves) {
+            let batch = leaf_sources.leaves.batch(wind, self.elapsed, camera, leaf_sources.uploaded);
+            if !batch.vertices.is_empty() {
+                batches.push(batch);
+            }
+        }
+    }
+
     /// Upload the textures of the area's emitters, and start the emitters.
     fn upload_area(&mut self, rm: &ResMan, live: &Live<'_>) {
+        if let Some(texture) = self.wind_leaves.as_mut().and_then(|leaves| leaves.staging.take()) {
+            let uploaded = self.upload(live, &texture);
+            if let Some(leaves) = self.wind_leaves.as_mut() {
+                leaves.uploaded = uploaded;
+            }
+        }
         for (mut batch, texture) in std::mem::take(&mut self.area_mesh_pending) {
             batch.texture = self.upload(live, &texture);
             self.area_meshes.push(batch);
@@ -2004,7 +2046,8 @@ impl VfxPlay {
             );
             emitter.size_scale = particle_size_scale(source.transform);
             emitter.scroll_speed = speed;
-            prewarm_area_emitter(&mut emitter);
+            emitter.wind_response = source.wind_response;
+            prewarm_area_emitter(&mut emitter, self.wind, self.elapsed);
             // Placed burst events are not read; retain the existing per-second approximation.
             emitter.params.burst = false;
             self.sims.push(Sim {
@@ -3026,13 +3069,13 @@ mod tests {
             )
         };
         let mut candle = make(source.clone());
-        super::prewarm_area_emitter(&mut candle);
+        super::prewarm_area_emitter(&mut candle, None, 0.0);
         assert!(!candle.is_empty());
         let mut burst = make(render::model_dragonage::Emitter {
             burst: true,
             ..source
         });
-        super::prewarm_area_emitter(&mut burst);
+        super::prewarm_area_emitter(&mut burst, None, 0.0);
         assert!(burst.is_empty());
     }
 

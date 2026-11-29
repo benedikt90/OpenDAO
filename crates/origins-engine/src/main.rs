@@ -945,7 +945,7 @@ fn rooms_only(
     for room in &env.rooms {
         builder.room(&room.file)?;
     }
-    builder.build()
+    area_scene::build_environment(builder, rm, &env, None)
 }
 
 /// The game state and what it draws. Each frame ticks the world, so delayed events fire, and

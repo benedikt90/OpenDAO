@@ -108,6 +108,7 @@ pub(crate) struct PlacedTree {
     pub tree: u32,
     pub transform: Mat4,
     pub draw_distance: u32,
+    pub wind_exposed: bool,
 }
 
 /// The game's world-space distances (metres) before squaring for comparison.
@@ -180,14 +181,14 @@ pub(crate) fn tree_draws(
     let mut real_cache: HashMap<String, Option<RealTree>> = HashMap::new();
     let mut textures = RealTextures::default();
     let mut real_instances: BTreeMap<u32, Vec<PlacedTree>> = BTreeMap::new();
-    let mut card_instances: Vec<(u32, Mat4)> = Vec::new();
+    let mut card_instances: Vec<(u32, Mat4, bool)> = Vec::new();
     let mut budget = REAL_VERTEX_BUDGET;
     for &instance in instances {
         let PlacedTree {
             tree, transform, ..
         } = instance;
         let Some(name) = names.get(tree as usize) else {
-            card_instances.push((tree, transform));
+            card_instances.push((tree, transform, instance.wind_exposed));
             continue;
         };
         let real = real_cache
@@ -198,7 +199,7 @@ pub(crate) fn tree_draws(
                 budget -= real.vertices;
                 real_instances.entry(tree).or_default().push(instance);
             }
-            _ => card_instances.push((tree, transform)),
+            _ => card_instances.push((tree, transform, instance.wind_exposed)),
         }
     }
     let mut draws = Vec::new();
@@ -213,7 +214,7 @@ pub(crate) fn tree_draws(
             let chunk_size = INSTANCES_PER_DRAW.min((MAX_DRAW_VERTICES / real.vertices).max(1));
             // Billboards are added after their atlas has been found below.
             for chunk in instances.chunks(chunk_size) {
-                let transforms: Vec<_> = chunk.iter().map(|tree| tree.transform).collect();
+                let transforms: Vec<_> = chunk.iter().map(|tree| (tree.transform, tree.wind_exposed)).collect();
                 let lods: Arc<[_]> = chunk.iter().map(|tree| real.instance_lod(tree)).collect();
                 for (texture, cutout, mesh) in real.parts() {
                     let draw = mesh_draw(name, texture, cutout, mesh, &transforms);
@@ -300,7 +301,7 @@ pub(crate) fn tree_draws(
         card.height = (real.bounds.max.z - real.bounds.min.z).max(f32::EPSILON);
         card.width = card.height * aspect;
         for chunk in instances.chunks(INSTANCES_PER_DRAW) {
-            let transforms: Vec<_> = chunk.iter().map(|tree| tree.transform).collect();
+            let transforms: Vec<_> = chunk.iter().map(|tree| (tree.transform, tree.wind_exposed)).collect();
             let lods = chunk.iter().map(|tree| real.instance_lod(tree)).collect();
             let mut draw = card_draw(name, card, &transforms);
             // The existing static shadow pass keeps the tree geometry as its caster.
@@ -315,9 +316,39 @@ pub(crate) fn tree_draws(
             ));
         }
     }
-    let (card_draws, unknown) = tree_draws_with(instances, names, &mut card_of);
+    let (card_draws, unknown) = tree_draws_with_exposure(instances.iter().copied(), names, &mut card_of);
     draws.extend(card_draws.into_iter().map(|draw| (draw, None)));
     (draws, unknown)
+}
+
+/// Use an exposed broadleaf stand as a source of loose leaves. One source per 12 m
+/// cell keeps nearby trees from producing overlapping streams.
+pub(crate) fn wind_leaf_sources(
+    rm: &ResMan,
+    instances: &[PlacedTree],
+    names: &[String],
+) -> Vec<Vec3> {
+    let mut broadleaf = HashMap::new();
+    let mut cells = std::collections::HashSet::new();
+    let mut sources = Vec::new();
+    for tree in instances.iter().filter(|t| t.wind_exposed) {
+        let Some(name) = names.get(tree.tree as usize) else { continue };
+        let deciduous = *broadleaf.entry(tree.tree).or_insert_with(|| {
+            Kind::of(name) == Kind::Tree
+                && rm.get(name, SPT_TYPE_ID).ok()
+                    .and_then(|data| SptFile::parse(&data).ok())
+                    .is_some_and(|spt| spt.leaves && !spt.conifer())
+        });
+        if !deciduous {
+            continue;
+        }
+        let p = tree.transform.w_axis.truncate();
+        let cell = ((p.x / 12.0).floor() as i32, (p.y / 12.0).floor() as i32);
+        if cells.insert(cell) {
+            sources.push(p + Vec3::Z * (2.8 * tree.transform.z_axis.truncate().length()).clamp(1.4, 4.5));
+        }
+    }
+    sources
 }
 
 /// Vertices of real tree geometry in one area, before the remaining instances are drawn as cards instead. GUESSED:
@@ -459,11 +490,15 @@ fn sway(transform: &Mat4, z: f32, height: f32) -> [f32; 2] {
     [SWAY * height * scale * t * t, phase]
 }
 
+fn exposed_sway(exposed: bool, transform: &Mat4, z: f32, height: f32) -> [f32; 2] {
+    if exposed { sway(transform, z, height) } else { [0.0; 2] }
+}
+
 /// The peak sway of a tree's tip, as a fraction of its height.
 const SWAY: f32 = 0.012;
 
 /// One draw of a mesh at each transform of `transforms`.
-fn mesh_draw(name: &str, texture: usize, cutout: bool, mesh: &Mesh, transforms: &[Mat4]) -> Draw {
+fn mesh_draw(name: &str, texture: usize, cutout: bool, mesh: &Mesh, transforms: &[(Mat4, bool)]) -> Draw {
     let mut vertices = Vec::with_capacity(mesh.vertices.len() * transforms.len());
     let mut indices: Vec<u16> = Vec::with_capacity(mesh.indices.len() * transforms.len());
     let top = mesh
@@ -471,7 +506,7 @@ fn mesh_draw(name: &str, texture: usize, cutout: bool, mesh: &Mesh, transforms: 
         .iter()
         .map(|v| v.position[2])
         .fold(f32::MIN_POSITIVE, f32::max);
-    for transform in transforms {
+    for (transform, exposed) in transforms {
         let start = vertices.len() as u16;
         vertices.extend(mesh.vertices.iter().map(|v| {
             Vertex {
@@ -482,7 +517,7 @@ fn mesh_draw(name: &str, texture: usize, cutout: bool, mesh: &Mesh, transforms: 
                     .transform_vector3(Vec3::from(v.normal))
                     .normalize_or_zero()
                     .to_array(),
-                uv1: sway(transform, v.position[2], top),
+                uv1: exposed_sway(*exposed, transform, v.position[2], top),
                 ..*v
             }
         }));
@@ -498,11 +533,23 @@ pub fn tree_draws_with(
     names: &[String],
     card_of: &mut dyn FnMut(&str, Kind) -> Card,
 ) -> (Vec<Draw>, usize) {
-    let mut by_tree: BTreeMap<u32, Vec<Mat4>> = BTreeMap::new();
+    tree_draws_with_exposure(
+        instances.iter().map(|&(tree, transform)| (tree, transform, true)),
+        names,
+        card_of,
+    )
+}
+
+fn tree_draws_with_exposure(
+    instances: impl IntoIterator<Item = (u32, Mat4, bool)>,
+    names: &[String],
+    card_of: &mut dyn FnMut(&str, Kind) -> Card,
+) -> (Vec<Draw>, usize) {
+    let mut by_tree: BTreeMap<u32, Vec<(Mat4, bool)>> = BTreeMap::new();
     let mut unknown = 0;
-    for &(tree, transform) in instances {
+    for (tree, transform, exposed) in instances {
         if (tree as usize) < names.len() {
-            by_tree.entry(tree).or_default().push(transform);
+            by_tree.entry(tree).or_default().push((transform, exposed));
         } else {
             unknown += 1;
         }
@@ -697,7 +744,7 @@ fn hash(name: &str) -> u32 {
 }
 
 /// One draw of crossed cards at each transform in `transforms`.
-fn card_draw(name: &str, card: Card, transforms: &[Mat4]) -> Draw {
+fn card_draw(name: &str, card: Card, transforms: &[(Mat4, bool)]) -> Draw {
     let half = card.width / 2.0;
     let height = card.height;
     // Two vertical quads in the model's local space, at right angles: the first lies in XZ, the
@@ -727,7 +774,7 @@ fn card_draw(name: &str, card: Card, transforms: &[Mat4]) -> Draw {
 
     let mut vertices = Vec::with_capacity(transforms.len() * 8);
     let mut indices: Vec<u16> = Vec::with_capacity(transforms.len() * 24);
-    for transform in transforms {
+    for (transform, exposed) in transforms {
         for (corners, normal) in &quads {
             let start = vertices.len() as u16;
             let normal = transform
@@ -739,7 +786,7 @@ fn card_draw(name: &str, card: Card, transforms: &[Mat4]) -> Draw {
                     position: transform.transform_point3(Vec3::from(*corner)).to_array(),
                     normal,
                     uv0: uv,
-                    uv1: sway(transform, corner[2], height),
+                    uv1: exposed_sway(*exposed, transform, corner[2], height),
                     tangent: [0.0; 4],
                 });
             }
@@ -1145,7 +1192,7 @@ mod tests {
             indices: vec![0, 1, 2],
         };
         let at = |x: f32| Mat4::from_translation(Vec3::new(x, 5.0, 0.0));
-        let draw = mesh_draw("t", 3, false, &mesh, &[at(10.0), at(20.0)]);
+        let draw = mesh_draw("t", 3, false, &mesh, &[(at(10.0), true), (at(20.0), true)]);
         assert_eq!(draw.vertices.len(), 6);
         assert_eq!(draw.indices, [0, 1, 2, 3, 4, 5]);
         assert_eq!(draw.vertices[4].position, [21.0, 5.0, 0.0]);

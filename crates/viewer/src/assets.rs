@@ -132,7 +132,7 @@ pub fn load_model_with_skeleton(rm: &ResMan, resref: &str) -> Result<(Scene, Opt
 
     let mut draws = Vec::new();
     let skin = bones.map(|bones| Skin { bones, base: 0 });
-    loader.add_model(&model, Mat4::IDENTITY, &Lightmaps::new(), skin, &mut draws);
+    loader.add_model(&model, Mat4::IDENTITY, &Lightmaps::new(), skin, false, &mut draws);
     if draws.is_empty() {
         bail!("model {resref} has no drawable meshes");
     }
@@ -2046,6 +2046,7 @@ impl<'a> Loader<'a> {
         base: Mat4,
         lightmaps: &Lightmaps,
         skin: Option<Skin>,
+        ambient: bool,
         draws: &mut Vec<Draw>,
     ) {
         for (index, placed) in placed_meshes(&model.roots, base) {
@@ -2061,7 +2062,7 @@ impl<'a> Loader<'a> {
                 append_vial_draw(draw, &self.textures, draws);
             }
         }
-        self.add_sources(model, base);
+        self.add_sources(model, base, ambient);
     }
 
     /// Keep the refraction triangles separately from colour draws. This uses the bind pose;
@@ -2133,7 +2134,7 @@ impl<'a> Loader<'a> {
     }
 
     /// Record the point lights and particle emitters of `model` placed at `base`.
-    fn add_sources(&mut self, model: &ModelData, base: Mat4) {
+    fn add_sources(&mut self, model: &ModelData, base: Mat4, ambient: bool) {
         for (world, node) in placed_nodes(&model.roots, base) {
             if let Some(probe) = &node.probe {
                 let position = world.transform_point3(Vec3::ZERO);
@@ -2291,8 +2292,17 @@ impl<'a> Loader<'a> {
                         .unwrap_or(WHITE_TEXTURE)
                 };
                 configure_emitter_uv(self.rm, &mut emitter);
+                let wind_response = if ambient && crate::wind::enabled()
+                    && matches!(blend, crate::particles::ParticleBlend::Alpha | crate::particles::ParticleBlend::Additive)
+                {
+                    crate::wind::response(&emitter, &model.name, &node.name,
+                        material.diffuse.as_deref().unwrap_or_default())
+                } else {
+                    0.0
+                };
                 self.emitters.push(EmitterSource {
                     transform: world,
+                    wind_response,
                     emitter,
                     texture,
                     blend,
@@ -2658,7 +2668,7 @@ impl<'a> Loader<'a> {
             let base = room
                 * node_local(model.position, model.orientation)
                 * Mat4::from_scale(Vec3::splat(scale));
-            self.add_model(&data, base, &model.lightmaps, None, draws);
+            self.add_model(&data, base, &model.lightmaps, None, true, draws);
         }
     }
 }
@@ -3238,6 +3248,7 @@ struct Placement {
     clip: Option<Arc<AnimData>>,
     /// Background models (a skydome) are drawn but do not count towards the bounds.
     background: bool,
+    ambient: bool,
 }
 
 /// Where a placed model landed in a built scene.
@@ -3331,8 +3342,16 @@ impl<'a> SceneBuilder<'a> {
             lightmaps: Lightmaps::new(),
             clip,
             background: false,
+            ambient: false,
         });
         self.placements.len() - 1
+    }
+
+    /// Place a decorative or architectural instance from the area file.
+    pub fn ambient_model(&mut self, resref: &str, transform: Mat4, clip: Option<Arc<AnimData>>) -> usize {
+        let index = self.model(resref, transform, clip);
+        self.placements[index].ambient = true;
+        index
     }
 
     /// Place a background model, such as a skydome. It is drawn, but not counted in the bounds.
@@ -3344,6 +3363,7 @@ impl<'a> SceneBuilder<'a> {
             lightmaps: Lightmaps::new(),
             clip: None,
             background: true,
+            ambient: false,
         });
     }
 
@@ -3396,6 +3416,7 @@ impl<'a> SceneBuilder<'a> {
                     tree: tree.tree,
                     transform,
                     draw_distance: tree.draw_distance,
+                    wind_exposed: true,
                 });
             }
             for (model, low_model) in rml
@@ -3425,6 +3446,7 @@ impl<'a> SceneBuilder<'a> {
                     lightmaps: model.lightmaps,
                     clip: None,
                     background: false,
+                    ambient: true,
                 });
                 if different {
                     let low_index = self.placements.len();
@@ -3435,6 +3457,7 @@ impl<'a> SceneBuilder<'a> {
                         lightmaps: low_model.lightmaps,
                         clip: None,
                         background: false,
+                        ambient: true,
                     });
                     self.terrain_pairs.push((near_index, low_index));
                 }
@@ -3453,13 +3476,23 @@ impl<'a> SceneBuilder<'a> {
 
     /// Load everything placed so far. Models that fail to load are left out and reported.
     pub fn build(self) -> Result<BuiltScene> {
+        self.build_with_wind(None, &mut |_| false)
+    }
+
+    /// Prepare the same area with optional wind. Shelter is tested once at the source of
+    /// each ambient emitter and tree, before its vertices are grouped into draws.
+    pub fn build_with_wind(
+        self,
+        wind: Option<crate::wind::Wind>,
+        sheltered: &mut dyn FnMut(Vec3) -> bool,
+    ) -> Result<BuiltScene> {
         let SceneBuilder {
             rm,
             placements,
             terrain_pairs,
             room_placements,
             markers,
-            trees,
+            mut trees,
             tree_names,
             lighting,
         } = self;
@@ -3570,13 +3603,14 @@ impl<'a> SceneBuilder<'a> {
                     );
                     // Rigid animation changes how meshes are submitted, not whether the model's
                     // other nodes exist. Keep its lights and emitters in the scene as well.
-                    loader.add_sources(&model, placement.transform);
+                    loader.add_sources(&model, placement.transform, placement.ambient);
                 }
                 _ => loader.add_model(
                     &model,
                     placement.transform,
                     &placement.lightmaps,
                     skin,
+                    placement.ambient,
                     &mut draws,
                 ),
             }
@@ -3620,6 +3654,38 @@ impl<'a> SceneBuilder<'a> {
             }
         }
 
+        let mut wind_leaves = None;
+        if let Some(wind) = wind {
+            let mut exposed = |position| wind != crate::wind::Wind::CALM && !sheltered(position);
+            for tree in &mut trees {
+                tree.wind_exposed = exposed(tree.transform.w_axis.truncate());
+            }
+            for source in &mut loader.emitters {
+                if source.wind_response != 0.0 && !exposed(source.transform.w_axis.truncate()) {
+                    source.wind_response = 0.0;
+                }
+            }
+            let sources = trees::wind_leaf_sources(rm, &trees, &tree_names);
+            if std::env::var_os("ORIGINS_WIND_LOG").is_some() {
+                let sources_in_air = loader.emitters.iter().filter(|s| s.wind_response > 0.0);
+                eprintln!(
+                    "wind: {}/{} trees exposed, {} leaf sources, {} ambient emitters",
+                    trees.iter().filter(|tree| tree.wind_exposed).count(), trees.len(),
+                    sources.len(), sources_in_air.clone().count()
+                );
+                for source in sources_in_air {
+                    eprintln!("wind emitter: {} at {:?} response {:.2}",
+                        source.emitter.material, source.transform.w_axis.truncate(), source.wind_response);
+                }
+            }
+            if !sources.is_empty() {
+                wind_leaves = Some(crate::wind::Leaves {
+                    texture: loader.add_texture(crate::wind::leaf_texture()),
+                    sources,
+                });
+            }
+        }
+
         // Tree draw ranges follow the camera after upload.
         let mut tree_lod = HashMap::new();
         if !trees.is_empty() {
@@ -3659,6 +3725,8 @@ impl<'a> SceneBuilder<'a> {
         );
         let mut scene = loader.finish(draws);
         scene.tree_lod = tree_lod;
+        scene.wind = wind;
+        scene.wind_leaves = wind_leaves;
         scene.terrain_lod = terrain_pairs
             .into_iter()
             .filter_map(|(high, low)| {

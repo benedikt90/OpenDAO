@@ -60,6 +60,10 @@ project indoor cube maps from their capture positions, and render reflections in
 The setting is optional and defaults to off. Mirrors use up to two cropped, reduced-resolution views
 per frame.
 
+Set `VideoOptions.AmbientWind = 1` for shared outdoor gusts in foliage, loose leaves, placed
+smoke and ground mist. Exposed vegetation and ambient emitters follow the same gusts. The engine
+uses the area's sky and static roof geometry to determine shelter. The setting defaults to off.
+
 ## Performance
 
 Soft local-light shadows were the largest measured enhancement cost in the two scenes above. On an Apple M1 Max at 2560 × 1440 with the showcase effects enabled, optimizing the shadow filter reduced frame time from **25.82 to 24.91 ms** in Eamon’s dialogue and from **17.59 to 17.24 ms** in the tavern. Each figure averages four run medians. Both builds used the same shadow samples and quality setting, and the sampled high-quality image states matched.

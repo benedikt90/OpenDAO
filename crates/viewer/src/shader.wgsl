@@ -97,6 +97,7 @@ struct Camera {
     // XY projection per metre of height, floor Z, and the exact picking ID.
     actor_shadow_projection: array<vec4<f32>, 16>,
     probe_rooms: array<array<vec4<f32>, 3>, 24>,
+    wind: vec4<f32>,
 }
 
 // The point lights' light on a directional-lit surface is scaled by this (a guess: the game's
@@ -264,12 +265,23 @@ fn static_vertex(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     var world = object.model * vec4<f32>(v.position, 1.0);
     // Wind sway of a tree's foliage and cards (`flags.z` 2 and 3, see `trees.rs`): uv1 is the peak distance in metres and
-    // the tree's phase. A slow gust along the wind plus a faster flutter across it. GUESSED shape and wind direction.
+    // the tree's phase. Ambient wind shares the particles' air velocity and uses local flutter.
+    // The original fallback keeps its independent gust and flutter.
     if (object.flags.z > 1.5) {
-        let t = camera.fog_params.y;
-        let gust = 0.7 * sin(t * 1.3 + v.uv1.y) + 0.3 * sin(t * 0.47 + v.uv1.y * 0.6) + 0.3;
-        let flutter = 0.25 * sin(t * 4.1 + v.uv1.y * 3.0 + world.x + world.y);
-        world = vec4<f32>(world.xy + v.uv1.x * (gust * vec2<f32>(0.9, 0.44) + flutter * vec2<f32>(-0.44, 0.9)), world.z, 1.0);
+        var sway: vec2<f32>;
+        if (camera.wind.z != 0.0) {
+            let phase = v.uv1.y;
+            let flow = camera.wind.xy;
+            let bend = 0.68 + 0.22 * sin(2.0 * camera.wind.w + phase);
+            let flutter = 0.12 * sin(4.1 * camera.wind.w + phase * 3.0 + world.x + world.y);
+            sway = flow * bend + vec2<f32>(-flow.y, flow.x) * flutter;
+        } else {
+            let t = camera.fog_params.y;
+            let gust = 0.7 * sin(t * 1.3 + v.uv1.y) + 0.3 * sin(t * 0.47 + v.uv1.y * 0.6) + 0.3;
+            let flutter = 0.25 * sin(t * 4.1 + v.uv1.y * 3.0 + world.x + world.y);
+            sway = gust * vec2<f32>(0.9, 0.44) + flutter * vec2<f32>(-0.44, 0.9);
+        }
+        world = vec4<f32>(world.xy + v.uv1.x * sway, world.z, 1.0);
     }
     out.clip = camera.view_proj * world;
     out.normal = (object.normal_matrix * vec4<f32>(v.normal, 0.0)).xyz;

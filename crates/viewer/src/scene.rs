@@ -711,6 +711,8 @@ pub struct EmitterSource {
     /// Emitter-to-world transform. Its origin is where particles are born.
     pub transform: Mat4,
     pub emitter: Emitter,
+    /// Fraction of the outdoor air velocity carried by this placed emitter.
+    pub wind_response: f32,
     /// Index into `Scene::textures` of the particles' diffuse (the white texture if the material has
     /// none).
     pub texture: usize,
@@ -743,6 +745,9 @@ pub struct Scene {
     pub probes: Vec<LightProbeSource>,
     /// The particle emitters of the placed models (see [`EmitterSource`]).
     pub emitters: Vec<EmitterSource>,
+    /// The optional shared area wind and its exposed broadleaf source points.
+    pub wind: Option<crate::wind::Wind>,
+    pub wind_leaves: Option<crate::wind::Leaves>,
     /// Bind-pose triangles of placed refraction meshes. Their texture indices address `textures`.
     pub distortion_meshes: Vec<crate::particles::ParticleBatch>,
     /// Skin palette: one matrix per bone of every skinned model, `world_anim(bone) *
@@ -790,6 +795,8 @@ impl Clone for Scene {
             point_flicker: self.point_flicker.clone(),
             probes: self.probes.clone(),
             emitters: self.emitters.clone(),
+            wind: self.wind,
+            wind_leaves: self.wind_leaves.clone(),
             distortion_meshes: self.distortion_meshes.clone(),
             palette: self.palette.clone(),
             poses: self.poses.clone(),
@@ -837,6 +844,8 @@ impl Scene {
             point_flicker: Vec::new(),
             probes: Vec::new(),
             emitters: Vec::new(),
+            wind: None,
+            wind_leaves: None,
             distortion_meshes: Vec::new(),
             palette: Vec::new(),
             poses: Vec::new(),
