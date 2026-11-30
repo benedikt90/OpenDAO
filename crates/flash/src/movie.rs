@@ -539,6 +539,11 @@ impl Player {
         self.device_scale.set(scale);
     }
 
+    /// The first occurrence of each glyph's advance, shared with the stage's text measurement.
+    pub fn glyph_advances(&self, font_id: u16) -> Option<Rc<HashMap<u16, Option<f32>>>> {
+        self.stage.borrow().glyph_advances(font_id)
+    }
+
     /// The triangles of a draw item, in the item's content units (see [`DrawItem::pixels_per_unit`]).
     /// A shape gives one mesh. Text gives one mesh per character that has a glyph, in text order,
     /// without pen layout. Meshes are cached per character and tolerance, and the tolerance is
@@ -2878,29 +2883,25 @@ impl Stage {
         units * f64::from(state.size) / GLYPH_EM
     }
 
-    /// The number of lines of a field's text: the paragraphs broken at spaces to the field's width, as the renderer
-    /// breaks them. None if the field has no font to measure with.
-    fn wrapped_lines(&self, state: &TextState) -> Option<usize> {
-        let font_id = state.font?;
+    fn glyph_advances(&self, font_id: u16) -> Option<Rc<GlyphAdvances>> {
         let Some(Character::Font(font)) = self.movie.characters.get(&font_id) else {
             return None;
         };
-        // Built once per font: a HUD's text fields measured their lines on every frame, each time hashing
-        // all the font's glyphs into a new map (pass 802, `sample` of the Denerim market)
-        let glyphs = Rc::clone(
-            self.glyph_advances
-                .borrow_mut()
-                .entry(font_id)
-                .or_insert_with(|| {
-                    let mut glyphs: HashMap<u16, Option<f32>> = HashMap::new();
-                    for glyph in &font.glyphs {
-                        glyphs
-                            .entry(glyph.code)
-                            .or_insert(glyph.advance.map(f32::from));
-                    }
-                    Rc::new(glyphs)
-                }),
-        );
+        Some(Rc::clone(
+            self.glyph_advances.borrow_mut().entry(font_id).or_insert_with(|| {
+                let mut advances = HashMap::with_capacity(font.glyphs.len());
+                for glyph in &font.glyphs {
+                    advances.entry(glyph.code).or_insert(glyph.advance.map(f32::from));
+                }
+                Rc::new(advances)
+            }),
+        ))
+    }
+
+    /// The number of lines of a field's text: the paragraphs broken at spaces to the field's width, as the renderer
+    /// breaks them. None if the field has no font to measure with.
+    fn wrapped_lines(&self, state: &TextState) -> Option<usize> {
+        let glyphs = self.glyph_advances(state.font?)?;
         let units = f64::from(state.size) / GLYPH_EM;
         let room = (state.bounds[2] - state.bounds[0]) / TWIPS - 2.0 * TEXT_GUTTER;
         Some(

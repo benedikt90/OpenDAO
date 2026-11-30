@@ -74,7 +74,9 @@ impl VoicePlayback {
 
 /// A source of interleaved 16-bit PCM read sequentially, for long tracks decoded on the fly.
 pub trait PcmStream: Send {
+    /// Fixed sample rate over the lifetime of the stream.
     fn sample_rate(&self) -> u32;
+    /// Fixed channel count over the lifetime of the stream.
     fn channels(&self) -> u16;
     /// Fill the start of `out` with interleaved samples. Returns the number of samples
     /// written, which is 0 at the end of the stream.
@@ -408,12 +410,15 @@ impl BusState {
 enum Reader {
     Buffer {
         data: Arc<PcmBuffer>,
+        channels: usize,
+        /// Interleaved sample indices, bounded by the last complete frame.
         pos: usize,
-        looping: bool,
-        loop_region: Option<(usize, usize)>,
+        end: usize,
+        loop_start: Option<usize>,
     },
     Stream {
         stream: Box<dyn PcmStream>,
+        channels: usize,
         looping: bool,
         buf: Vec<i16>,
         pos: usize,
@@ -427,11 +432,18 @@ impl Reader {
             Source::Buffer(data) => {
                 let rate = data.sample_rate;
                 let ch = data.channels as usize;
+                let frames = data.samples.len().checked_div(ch).unwrap_or(0);
+                let (start, end) = match (params.looping, params.loop_region) {
+                    (true, Some((start, end))) => (start, end.min(frames)),
+                    _ => (0, frames),
+                };
+                let loop_start = (params.looping && start < end).then(|| start * ch);
                 let reader = Reader::Buffer {
                     data,
+                    channels: ch,
                     pos: 0,
-                    looping: params.looping,
-                    loop_region: params.loop_region,
+                    end: end * ch,
+                    loop_start,
                 };
                 (reader, rate, ch)
             }
@@ -440,6 +452,7 @@ impl Reader {
                 let ch = stream.channels() as usize;
                 let reader = Reader::Stream {
                     stream,
+                    channels: ch,
                     looping: params.looping,
                     buf: vec![0; STREAM_CHUNK_FRAMES * ch.max(1)],
                     pos: 0,
@@ -455,40 +468,27 @@ impl Reader {
         match self {
             Reader::Buffer {
                 data,
+                channels,
                 pos,
-                looping,
-                loop_region,
+                end,
+                loop_start,
             } => {
-                let ch = data.channels as usize;
-                if ch == 0 {
-                    return None;
+                if *pos >= *end {
+                    *pos = (*loop_start)?;
                 }
-                let total = data.samples.len() / ch;
-                let (start, end) = match (*looping, loop_region) {
-                    (true, Some((s, e))) => (*s, (*e).min(total)),
-                    _ => (0, total),
-                };
-                if *pos >= end {
-                    if !*looping {
-                        return None;
-                    }
-                    *pos = start.min(end);
-                    if *pos >= end {
-                        return None;
-                    }
-                }
-                let base = *pos * ch;
-                *pos += 1;
-                Some(stereo(&data.samples[base..base + ch]))
+                let base = *pos;
+                *pos += *channels;
+                Some(stereo(&data.samples[base..*pos]))
             }
             Reader::Stream {
                 stream,
+                channels,
                 looping,
                 buf,
                 pos,
                 len,
             } => {
-                let ch = stream.channels() as usize;
+                let ch = *channels;
                 if ch == 0 {
                     return None;
                 }
@@ -627,6 +627,8 @@ pub struct Mixer {
     listener: Listener,
     clipped: u64,
     reverb: Reverb,
+    /// Reused across callbacks. Only the active block is cleared and mixed.
+    reverb_send: Vec<[f32; 2]>,
 }
 
 impl Mixer {
@@ -643,6 +645,7 @@ impl Mixer {
             listener: Listener::default(),
             clipped: 0,
             reverb: Reverb::new(sample_rate.max(1)),
+            reverb_send: Vec::new(),
         }
     }
 
@@ -805,11 +808,11 @@ impl Mixer {
 
         let device_rate = self.sample_rate as f64;
         // The send of the reverb: what the effect and voice buses play (not the music and the movies)
-        let mut send = if self.reverb_audible() && self.reverb.active() {
-            vec![[0.0f32; 2]; frames]
-        } else {
-            Vec::new()
-        };
+        let mut send = std::mem::take(&mut self.reverb_send);
+        send.clear();
+        if self.reverb_audible() && self.reverb.active() {
+            send.resize(frames, [0.0; 2]);
+        }
         let mut voices = std::mem::take(&mut self.voices);
         for v in voices.iter_mut() {
             if v.paused || v.finished {
@@ -832,6 +835,7 @@ impl Mixer {
             };
             v.applied = Some(end);
             let step = v.source_rate as f64 / device_rate * v.pitch as f64;
+            let send_reverb = !send.is_empty() && matches!(v.bus, Bus::Sfx | Bus::Voice);
 
             for i in 0..mix_frames {
                 if v.finished {
@@ -842,7 +846,7 @@ impl Mixer {
                 let gr = start[1] + (end[1] - start[1]) * t;
                 let [l, r] = v.current();
                 let (l, r) = (l * gl, r * gr);
-                if !send.is_empty() && matches!(v.bus, Bus::Sfx | Bus::Voice) {
+                if send_reverb {
                     send[i][0] += l * v.reverb_send;
                     send[i][1] += r * v.reverb_send;
                 }
@@ -874,6 +878,7 @@ impl Mixer {
                 }
             }
         }
+        self.reverb_send = send;
 
         for s in out.iter_mut() {
             if s.abs() > 1.0 {

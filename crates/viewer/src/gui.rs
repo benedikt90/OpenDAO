@@ -957,13 +957,9 @@ impl GuiRenderer {
             self.warn(format!("font character {font_id} is missing"));
             return;
         };
-        // The first glyph of each code, and its advance (in glyph units)
-        let mut glyphs: HashMap<u16, Option<f32>> = HashMap::new();
-        for glyph in &font.glyphs {
-            glyphs
-                .entry(glyph.code)
-                .or_insert(glyph.advance.map(f32::from));
-        }
+        let Some(mut glyphs) = ctx.player.glyph_advances(font_id) else {
+            return;
+        };
         let meshes = ctx.player.tessellate(item);
         let mut meshes = meshes.into_iter();
 
@@ -987,7 +983,7 @@ impl GuiRenderer {
             })
             .collect();
         if let Some((_, width, _, _)) = images.iter().flatten().next() {
-            glyphs.insert(IMAGE_PLACEHOLDER as u16, Some(width / units));
+            Rc::make_mut(&mut glyphs).insert(IMAGE_PLACEHOLDER as u16, Some(width / units));
         }
         let color = rgba(text.color);
         let shadow_color = rgba(text.shadow_color);
@@ -1464,15 +1460,23 @@ impl GuiRenderer {
             return 0;
         }
         self.ensure_uniforms(gpu, draws.len());
-        let mut bytes = vec![0u8; draws.len().max(1) * SLOT];
-        for (i, draw) in draws.iter().enumerate() {
-            bytes[i * SLOT..i * SLOT + PARAMS_SIZE as usize]
-                .copy_from_slice(bytemuck::bytes_of(&draw.params));
+        if let Some(size) = NonZeroU64::new((draws.len() * SLOT) as u64) {
+            let mut staging = gpu.queue.write_buffer_with(&self.uniforms, 0, size)
+                .expect("GUI uniform staging buffer");
+            for (slot, draw) in staging.chunks_exact_mut(SLOT).zip(draws) {
+                let (data, pad) = slot.split_at_mut(PARAMS_SIZE as usize);
+                data.copy_from_slice(bytemuck::bytes_of(&draw.params));
+                pad.fill(0);
+            }
         }
-        gpu.queue.write_buffer(&self.uniforms, 0, &bytes);
 
+        let mut prepared = None;
         for draw in draws {
-            self.ensure_pipeline(gpu, draw.blend, draw.stencil);
+            let key = (draw.blend, draw.stencil);
+            if prepared != Some(key) {
+                self.ensure_pipeline(gpu, draw.blend, draw.stencil);
+                prepared = Some(key);
+            }
         }
         self.ensure_stencil(gpu, size);
         let stencil = &self.stencil.as_ref().expect("the stencil buffer exists").1;
@@ -1507,14 +1511,31 @@ impl GuiRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            let mut active_pipeline = None;
+            let mut active_texture: Option<&Rc<GpuTexture>> = None;
+            let mut active_mesh: Option<&Rc<GpuMesh>> = None;
+            let mut active_stencil = None;
+            // Preserve the display list's ordering while keeping unchanged bindings in place.
             for (i, draw) in draws.iter().enumerate() {
-                let pipeline = &self.pipelines[&(draw.blend, draw.stencil)];
-                pass.set_pipeline(pipeline);
+                let key = (draw.blend, draw.stencil);
+                if active_pipeline != Some(key) {
+                    pass.set_pipeline(&self.pipelines[&key]);
+                    active_pipeline = Some(key);
+                }
                 pass.set_bind_group(0, &self.uniform_bind, &[(i * SLOT) as u32]);
-                pass.set_bind_group(1, &draw.texture.bind, &[]);
-                pass.set_stencil_reference(draw.stencil_ref);
-                pass.set_vertex_buffer(0, draw.mesh.vertices.slice(..));
-                pass.set_index_buffer(draw.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                if !active_texture.is_some_and(|texture| Rc::ptr_eq(texture, &draw.texture)) {
+                    pass.set_bind_group(1, &draw.texture.bind, &[]);
+                    active_texture = Some(&draw.texture);
+                }
+                if active_stencil != Some(draw.stencil_ref) {
+                    pass.set_stencil_reference(draw.stencil_ref);
+                    active_stencil = Some(draw.stencil_ref);
+                }
+                if !active_mesh.is_some_and(|mesh| Rc::ptr_eq(mesh, &draw.mesh)) {
+                    pass.set_vertex_buffer(0, draw.mesh.vertices.slice(..));
+                    pass.set_index_buffer(draw.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    active_mesh = Some(&draw.mesh);
+                }
                 pass.draw_indexed(0..draw.mesh.count, 0, 0..1);
             }
         }

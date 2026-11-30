@@ -1202,15 +1202,12 @@ pub struct Renderer {
     pub(crate) palette_layout: wgpu::BindGroupLayout,
     pub(crate) camera_buffer: wgpu::Buffer,
     pub(crate) camera_group: wgpu::BindGroup,
-    /// The camera uniform alone, for the shadow pass: a shadow map cannot be bound while it is
-    /// rendered to, so the shadow passes do not bind `camera_group`, which holds the maps.
-    camera_plain_group: wgpu::BindGroup,
     /// The sun's depth maps and their pipelines (see `shadow.rs`).
     pub(crate) shadows: shadow::Shadows,
     indoor_shadow_enabled: bool,
     indoor_shadow_focus: Cell<Option<usize>>,
     indoor_shadow_light: Cell<Option<usize>>,
-    local_shadow: Cell<[Option<(PointLightSource, [Mat4; 6])>; 2]>,
+    local_shadow: Cell<[Option<shadow::LocalShadow>; shadow::LOCAL_LIGHTS]>,
     actor_contacts: RefCell<Vec<(u32, [f32; 4])>>,
     pub(crate) sampler: wgpu::Sampler,
     /// The sampler of the probes' cube maps: linear, between levels too, clamped at the edges.
@@ -1801,19 +1798,18 @@ impl Renderer {
         material_reflections: bool,
     ) -> Self {
         let device = &gpu.device;
+        let shader_source = if material_reflections {
+            std::borrow::Cow::Owned(SHADER.replacen(
+                "MATERIAL_REFLECTIONS = false",
+                "MATERIAL_REFLECTIONS = true",
+                1,
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(SHADER)
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewer shader"),
-            source: wgpu::ShaderSource::Wgsl(if material_reflections {
-                SHADER
-                    .replacen(
-                        "MATERIAL_REFLECTIONS = false",
-                        "MATERIAL_REFLECTIONS = true",
-                        1,
-                    )
-                    .into()
-            } else {
-                SHADER.into()
-            }),
+            source: wgpu::ShaderSource::Wgsl(shader_source.as_ref().into()),
         });
 
         let uniform = wgpu::BindingType::Buffer {
@@ -1821,15 +1817,27 @@ impl Renderer {
             has_dynamic_offset: false,
             min_binding_size: None,
         };
-        let camera_plain_layout =
+        let shadow_camera_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("camera plain"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: uniform,
-                    count: None,
-                }],
+                label: Some("shadow camera"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: uniform,
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: wgpu::BufferSize::new(64),
+                        },
+                        count: None,
+                    },
+                ],
             });
         // The main camera group: the uniform, then the sun's depth maps and their comparison sampler.
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2018,23 +2026,43 @@ impl Renderer {
             ],
             push_constant_ranges: &[],
         });
-        // The sun's depth passes: the same vertex stages, with the camera group without the maps.
+        // The depth passes bind a light projection and leave the main camera uniform intact.
         let shadow_static_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewer shadow"),
-            bind_group_layouts: &[&camera_plain_layout, &object_layout],
+            bind_group_layouts: &[&shadow_camera_layout, &object_layout],
             push_constant_ranges: &[],
         });
         let shadow_skinned_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("viewer shadow skinned"),
-                bind_group_layouts: &[&camera_plain_layout, &object_layout, &palette_layout],
+                bind_group_layouts: &[&shadow_camera_layout, &object_layout, &palette_layout],
                 push_constant_ranges: &[],
             });
+        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("camera"),
+            size: std::mem::size_of::<CameraUniform>() as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Preserve the color and picking shaders' vertex code. Changing their position math
+        // can change which surface wins a depth test against a coplanar overlay.
+        let shadow_source = shader_source.replace("camera.view_proj *", "shadow_view_proj *");
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("viewer shadow shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!(
+                    "@group(0) @binding(4) var<uniform> shadow_view_proj: mat4x4<f32>;\n{shadow_source}"
+                )
+                .into(),
+            ),
+        });
         let shadows = shadow::Shadows::new(
             device,
-            &shader,
+            &shadow_shader,
             &shadow_static_layout,
             &shadow_skinned_layout,
+            &shadow_camera_layout,
+            &camera_buffer,
         );
 
         // The scene's pipelines at one sample count (see `PipelineSet`).
@@ -2277,21 +2305,7 @@ impl Renderer {
         let single = build(1);
         let multi = (samples > 1).then(|| (samples, build(samples)));
 
-        let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("camera"),
-            size: std::mem::size_of::<CameraUniform>() as wgpu::BufferAddress,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let camera_group = camera_bind_group(device, &camera_layout, &camera_buffer, &shadows);
-        let camera_plain_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("camera plain"),
-            layout: &camera_plain_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera_buffer.as_entire_binding(),
-            }],
-        });
 
         let (anisotropy, mip_filter) = texture_filtering();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2332,12 +2346,11 @@ impl Renderer {
             palette_layout,
             camera_buffer,
             camera_group,
-            camera_plain_group,
             shadows,
             indoor_shadow_enabled: std::env::var("ORIGINS_INTERIOR_SHADOWS").as_deref() == Ok("1"),
             indoor_shadow_focus: Cell::new(None),
             indoor_shadow_light: Cell::new(None),
-            local_shadow: Cell::new([None; 2]),
+            local_shadow: Cell::new([None; shadow::LOCAL_LIGHTS]),
             actor_contacts: RefCell::new(Vec::new()),
             sampler,
             cube_sampler,
@@ -4152,50 +4165,46 @@ impl Renderer {
             };
             let posed_ref = scene.posed.borrow();
             let posed = posed_ref.as_slice();
-            if let Some(fit) = fit {
-                profile::time("shadow pass", || {
-                    self.shadows.render(
-                        gpu,
-                        scene,
-                        &self.camera_buffer,
-                        &self.camera_plain_group,
-                        &fit,
-                        self.timing.as_ref(),
-                    );
-                });
-                // The shadow passes replaced the camera's view-projection with the sun's.
-                gpu.queue.write_buffer(
-                    &self.camera_buffer,
-                    0,
-                    bytemuck::bytes_of(&view_proj.to_cols_array_2d()),
-                );
-            }
-
             let locals = self.local_shadow.get();
             let count = locals.iter().flatten().count();
-            for (slot, entry) in locals.iter().enumerate() {
-                if let Some((light, matrices)) = entry {
-                    profile::time("local shadow pass", || {
-                        self.shadows.render_local(
-                            gpu,
+            if fit.is_some() || count != 0 {
+                self.shadows.write_views(&gpu.queue, fit.as_ref(), &locals);
+                let mut shadow_encoder = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("shadow maps"),
+                    });
+                if let Some(fit) = &fit {
+                    profile::time("shadow pass", || {
+                        self.shadows.record_sun(
+                            &mut shadow_encoder,
                             scene,
-                            &self.camera_buffer,
-                            &self.camera_plain_group,
-                            *light,
-                            matrices,
-                            slot,
-                            count,
+                            fit,
                             self.timing.as_ref(),
-                        )
+                        );
                     });
                 }
-            }
-            if count > 0 {
-                gpu.queue.write_buffer(
-                    &self.camera_buffer,
-                    0,
-                    bytemuck::bytes_of(&view_proj.to_cols_array_2d()),
-                );
+                for (slot, entry) in locals.iter().enumerate() {
+                    if let Some((light, matrices)) = entry {
+                        profile::time("local shadow pass", || {
+                            self.shadows.record_local(
+                                &mut shadow_encoder,
+                                scene,
+                                *light,
+                                matrices,
+                                slot,
+                                count,
+                                self.timing.as_ref(),
+                            );
+                        });
+                    }
+                }
+                profile::time("shadow submit", || {
+                    gpu.queue.submit(Some(shadow_encoder.finish()));
+                });
+                if let Some(fit) = &fit {
+                    self.shadows.dump_if_requested(gpu, fit);
+                }
             }
 
             let lists = visible_draws(scene, &frustum, &view_proj, posed, None);

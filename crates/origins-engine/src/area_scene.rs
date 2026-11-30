@@ -95,9 +95,16 @@ fn load_gda(rm: &ResMan, name: &str) -> Option<Table> {
 
 /// The `Appearance` of a placeable's blueprint (UTP). The instance may override it, as in C++.
 pub fn blueprint_placeable_appearance(rm: &ResMan, resref: &str) -> Option<u32> {
+    placeable_appearance(&load_placeable_blueprint(rm, resref)?)
+}
+
+fn load_placeable_blueprint(rm: &ResMan, resref: &str) -> Option<Gff3> {
     let utp = filetype::from_extension("utp")?;
     let data = rm.get(resref, utp).ok()?;
-    let gff = Gff3::parse_expecting(&data, UTP_TYPE).ok()?;
+    Gff3::parse_expecting(&data, UTP_TYPE).ok()
+}
+
+fn placeable_appearance(gff: &Gff3) -> Option<u32> {
     Placeable::from_gff3(&gff.top(), None).ok()?.appearance
 }
 
@@ -105,20 +112,41 @@ pub fn blueprint_placeable_appearance(rm: &ResMan, resref: &str) -> Option<u32> 
 /// an open door. 0 (the closed state) if the blueprint does not parse or has no such field, as
 /// `GetPlaceableState` reads it.
 pub fn blueprint_placeable_state(rm: &ResMan, resref: &str) -> i32 {
-    let Some(utp) = filetype::from_extension("utp") else {
-        return 0;
-    };
-    let Some(gff) = rm
-        .get(resref, utp)
-        .ok()
-        .and_then(|data| Gff3::parse_expecting(&data, UTP_TYPE).ok())
-    else {
-        return 0;
-    };
+    load_placeable_blueprint(rm, resref)
+        .as_ref()
+        .map_or(0, placeable_state)
+}
+
+fn placeable_state(gff: &Gff3) -> i32 {
     let top = gff.top();
     match top.get_sint("AnimationState") {
         Ok(Some(v)) => v as i32,
         _ => top.get_uint("AnimationState").ok().flatten().unwrap_or(0) as i32,
+    }
+}
+
+/// A blueprint may supply just the idle state when an instance already has an appearance.
+struct PlaceableBlueprint {
+    file: Option<Gff3>,
+    appearance: Option<Option<u32>>,
+}
+
+impl PlaceableBlueprint {
+    fn load(rm: &ResMan, resref: &str) -> Self {
+        Self {
+            file: load_placeable_blueprint(rm, resref),
+            appearance: None,
+        }
+    }
+
+    fn appearance(&mut self) -> Option<u32> {
+        *self
+            .appearance
+            .get_or_insert_with(|| self.file.as_ref().and_then(placeable_appearance))
+    }
+
+    fn state(&self) -> i32 {
+        self.file.as_ref().map_or(0, placeable_state)
     }
 }
 
@@ -310,11 +338,16 @@ pub(crate) fn build_instances_with_props<'a>(
 
     let mut clips = Clips::default();
     let placeable_sets = crate::anim_events::PlaceableSets::default();
+    let mut placeable_blueprints = HashMap::default();
     for (index, placeable) in area.placeables.iter().enumerate() {
         let transform = node_local(placeable.position, placeable.orientation);
-        let appearance = placeable
-            .appearance
-            .or_else(|| blueprint_placeable_appearance(rm, &placeable.template_resref));
+        let resref = placeable.template_resref.as_str();
+        let appearance = placeable.appearance.or_else(|| {
+            placeable_blueprints
+                .entry(resref)
+                .or_insert_with(|| PlaceableBlueprint::load(rm, resref))
+                .appearance()
+        });
         match appearance.and_then(|id| placeable_sets.model(rm, id)) {
             Some(model) => {
                 // A placeable with states (a door) is posed by the idle of its state, so its
@@ -322,7 +355,11 @@ pub(crate) fn build_instances_with_props<'a>(
                 let idle = appearance
                     .and_then(|a| placeable_sets.get(rm, a))
                     .and_then(|set| {
-                        set.idle_ani(blueprint_placeable_state(rm, &placeable.template_resref))
+                        let state = placeable_blueprints
+                            .entry(resref)
+                            .or_insert_with(|| PlaceableBlueprint::load(rm, resref))
+                            .state();
+                        set.idle_ani(state)
                     })
                     .and_then(|ani| clips.get(rm, &ani, &mut warnings));
                 let handle = builder.ambient_model(model, transform, idle);
@@ -339,13 +376,15 @@ pub(crate) fn build_instances_with_props<'a>(
             None => warnings.push(format!("placeable {}: no model", placeable.tag)),
         }
     }
+    drop(placeable_blueprints);
 
     let mut tinted = Tinted::default();
     let mut weapons = Vec::new();
+    let mut creature_blueprints = HashMap::default();
     let default_ammunition = world.map(default_ammunition_by_creature).unwrap_or_default();
     for (index, creature) in area.creatures.iter().enumerate() {
         let mut creature = with_appearance(
-            resolved_creature(rm, creature),
+            resolved_creature(rm, creature, &mut creature_blueprints),
             appearances.creatures.get(&index).copied(),
         );
         if let Some((weapon, ammunition)) = default_ammunition.get(&index) {
@@ -364,24 +403,25 @@ pub(crate) fn build_instances_with_props<'a>(
             pending.push(added.pending(InstanceKind::Creature(index)));
         }
     }
-    let at_origin = |c: &Creature| Creature {
+    let at_origin = |c: Creature| Creature {
         position: [0.0; 3],
         orientation: [0.0, 0.0, 0.0, 1.0],
-        ..c.clone()
+        ..c
     };
     let party = hero
         .map(|h| {
             (
                 InstanceKind::Hero,
-                with_appearance(at_origin(h), appearances.hero),
+                with_appearance(at_origin(h.clone()), appearances.hero),
             )
         })
         .into_iter()
         .chain(followers.iter().enumerate().map(|(i, c)| {
             let row = appearances.followers.get(i).copied().flatten();
+            let creature = resolved_creature(rm, c, &mut creature_blueprints);
             (
                 InstanceKind::Follower(i),
-                with_appearance(at_origin(&resolved_creature(rm, c)), row),
+                with_appearance(at_origin(creature), row),
             )
         }));
     for (kind, member) in party {
@@ -398,6 +438,7 @@ pub(crate) fn build_instances_with_props<'a>(
             pending.push(added.pending(kind));
         }
     }
+    drop(creature_blueprints);
 
     for waypoint in &area.waypoints {
         builder.marker(Vec3::from(waypoint.position), WAYPOINT_HALF_SIZE);
@@ -581,20 +622,28 @@ impl Added {
 /// The creature with its blueprint's appearance, equipment and head morph, where the instance has
 /// none. The instance's values override the blueprint's, field by field in C++; here a whole
 /// appearance, equip list or head morph is taken from whichever has one.
-fn resolved_creature(rm: &ResMan, creature: &Creature) -> Creature {
+fn resolved_creature<'a>(
+    rm: &ResMan,
+    creature: &'a Creature,
+    blueprints: &mut HashMap<&'a str, Option<Creature>>,
+) -> Creature {
+    let blueprint = blueprints
+        .entry(creature.template_resref.as_str())
+        .or_insert_with_key(|resref| blueprint_creature(rm, resref))
+        .as_ref();
     let mut creature = creature.clone();
-    if let Some(blueprint) = blueprint_creature(rm, &creature.template_resref) {
+    if let Some(blueprint) = blueprint {
         creature.appearance = creature.appearance.or(blueprint.appearance);
         if creature.equipped.is_empty() {
-            creature.equipped = blueprint.equipped;
+            creature.equipped.clone_from(&blueprint.equipped);
         }
         if creature.appearance_data.is_none() {
-            creature.appearance_data = blueprint.appearance_data;
+            creature.appearance_data.clone_from(&blueprint.appearance_data);
         } else if let (Some(data), Some(blueprint_data)) =
-            (creature.appearance_data.as_mut(), blueprint.appearance_data)
+            (creature.appearance_data.as_mut(), blueprint.appearance_data.as_ref())
         {
             if data.head_morph.is_empty() {
-                data.head_morph = blueprint_data.head_morph;
+                data.head_morph.clone_from(&blueprint_data.head_morph);
             }
         }
     }
@@ -670,7 +719,7 @@ fn area_archers_draw_the_quiver_of_their_generated_ammunition() {
     let defaults = default_ammunition_by_creature(&world);
     let (bow, arrows) = &defaults[&index];
     assert_eq!(arrows, "gen_im_arrow");
-    let mut creature = resolved_creature(&rm, &area.creatures[index]);
+    let mut creature = resolved_creature(&rm, &area.creatures[index], &mut HashMap::default());
     assert!(!creature.equipped.iter().any(|item| item.slot == RANGED_AMMO));
     apply_default_ammunition(&mut creature, "not_the_rendered_bow", arrows);
     assert!(!creature.equipped.iter().any(|item| item.slot == RANGED_AMMO));

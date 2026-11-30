@@ -10,7 +10,8 @@
 
 use dragonage::det::HashMap;
 use dragonage::physics::STEP_UP;
-use std::sync::{Arc, OnceLock};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use dragonage::actions::Body;
 use dragonage::facefx::{Actor, BoneDelta};
@@ -421,36 +422,93 @@ pub(super) fn posed_eyes(
     result
 }
 
-/// The palettes of `jobs`, in order, on worker threads: the layered, ambient and plain poses share them. Each
-/// palette is a pure function of its job, so the jobs are split over the threads and give the palettes that one
-/// after another would, bit for bit. Fewer than a few jobs per thread run on the frame's thread.
-fn pose_palettes(jobs: &[PoseJob]) -> Vec<Vec<Bone>> {
-    const MIN_PER_THREAD: usize = 16;
-    let threads = pose_threads().min(jobs.len() / MIN_PER_THREAD).max(1);
-    if threads == 1 {
-        return palettes_in_order(jobs);
-    }
-    let chunk = jobs.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = jobs
-            .chunks(chunk)
-            .map(|part| scope.spawn(move || palettes_in_order(part)))
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| {
-                worker
-                    .join()
-                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
-            })
-            .collect()
-    })
+type PoseReply = (usize, std::thread::Result<Vec<Vec<Bone>>>);
+
+struct PoseRequest {
+    jobs: Arc<Vec<PoseJob>>,
+    start: usize,
+    end: usize,
+    index: usize,
+    reply: mpsc::Sender<PoseReply>,
 }
 
-/// The palettes of `jobs` on this thread, in order, with one scratch space for the plain poses.
-fn palettes_in_order(jobs: &[PoseJob]) -> Vec<Vec<Bone>> {
-    let mut world = Vec::new();
-    jobs.iter().map(|job| job.palette(&mut world)).collect()
+/// Keep the threads between frames, with one reusable matrix scratch buffer per worker.
+fn start_pose_worker(index: usize) -> mpsc::Sender<PoseRequest> {
+    let (send, requests) = mpsc::channel::<PoseRequest>();
+    std::thread::Builder::new()
+        .name(format!("pose-{index}"))
+        .spawn(move || {
+            let mut world = Vec::new();
+            while let Ok(PoseRequest {
+                jobs, start, end, index, reply,
+            }) = requests.recv()
+            {
+                let palettes = catch_unwind(AssertUnwindSafe(|| {
+                    palettes_in_order(&jobs[start..end], &mut world)
+                }));
+                // The caller needs its jobs back to apply the final dialogue gaze.
+                drop(jobs);
+                let _ = reply.send((index, palettes));
+            }
+        })
+        .expect("start pose worker");
+    send
+}
+
+/// Each palette is a pure function of its job. Join a frame's batch in input order so its
+/// results match serial sampling bit for bit. Small batches stay on the frame's thread.
+fn pose_palettes(jobs: &mut Vec<PoseJob>) -> Vec<Vec<Bone>> {
+    const MIN_PER_THREAD: usize = 16;
+    let threads = pose_threads().min(jobs.len() / MIN_PER_THREAD).max(1);
+    pose_palettes_with_threads(jobs, threads)
+}
+
+fn pose_palettes_with_threads(jobs: &mut Vec<PoseJob>, threads: usize) -> Vec<Vec<Bone>> {
+    if threads == 1 {
+        return palettes_in_order(jobs, &mut Vec::new());
+    }
+
+    static WORKERS: Mutex<Vec<mpsc::Sender<PoseRequest>>> = Mutex::new(Vec::new());
+    let len = jobs.len();
+    let chunk = len.div_ceil(threads);
+    let count = len.div_ceil(chunk);
+    let shared = Arc::new(std::mem::take(jobs));
+    let (reply, results) = mpsc::channel();
+
+    {
+        let mut workers = WORKERS.lock().expect("pose worker pool");
+        while workers.len() < count {
+            let worker = start_pose_worker(workers.len());
+            workers.push(worker);
+        }
+        for (index, worker) in workers[..count].iter().enumerate() {
+            let start = index * chunk;
+            worker
+                .send(PoseRequest {
+                    jobs: Arc::clone(&shared),
+                    start,
+                    end: (start + chunk).min(len),
+                    index,
+                    reply: reply.clone(),
+                })
+                .expect("send pose job");
+        }
+    }
+    // Results may arrive in any order. Wait for the whole batch before returning the jobs
+    // or propagating a panic from a worker.
+    drop(reply);
+    let mut replies: Vec<_> = results.into_iter().collect();
+    assert_eq!(replies.len(), count, "receive pose results");
+    replies.sort_unstable_by_key(|(index, _)| *index);
+    *jobs = Arc::into_inner(shared).expect("pose workers released their jobs");
+    replies
+        .into_iter()
+        .flat_map(|(_, result)| result.unwrap_or_else(|error| resume_unwind(error)))
+        .collect()
+}
+
+fn palettes_in_order(jobs: &[PoseJob], world: &mut Vec<Bone>) -> Vec<Vec<Bone>> {
+    jobs.iter().map(|job| job.palette(world)).collect()
 }
 
 /// The bloom the scripts set over the area's (or the effect file's defaults); a disabled `da_bloom` adds no glow.
@@ -1483,7 +1541,7 @@ impl Play {
                 }
             }
         }
-        let palettes = profile::time("pose palettes", || pose_palettes(&jobs));
+        let palettes = profile::time("pose palettes", || pose_palettes(&mut jobs));
         // Measure the composed, gaze-free pose first; this avoids feeding last frame's
         // correction back into the next solve. Only dialogue participants are inspected.
         if self.dialogue_look.engaged() {
@@ -2623,9 +2681,14 @@ mod tests {
             .iter()
             .map(|job| job.palette(&mut Vec::new()))
             .collect();
-        let threaded = pose_palettes(&jobs);
+        let threaded = pose_palettes_with_threads(&mut jobs, 4);
         assert_eq!(threaded.len(), jobs.len());
-        assert!(threaded == in_order);
+        assert_eq!(threaded, in_order);
+
+        jobs.reverse();
+        assert!(pose_palettes_with_threads(&mut jobs, 4)
+            .into_iter()
+            .eq(in_order.into_iter().rev()));
     }
 
     #[test]

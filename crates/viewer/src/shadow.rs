@@ -14,7 +14,7 @@
 //! hidden-surface removal; an alpha-tested one has `fs_shadow`, which discards its clear texels.
 //! The depth maps are a single `Depth32Float` array of two layers, sampled with a comparison sampler.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -41,6 +41,10 @@ pub(crate) static STATIC_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Number of shadow partitions: near and far. The engine's shaders sample two shadow maps.
 pub const PARTITIONS: usize = 2;
+pub(crate) const LOCAL_LIGHTS: usize = 2;
+const LOCAL_FACES: usize = 6;
+const PROJECTION_SIZE: usize = std::mem::size_of::<[[f32; 4]; 4]>();
+pub(crate) type LocalShadow = (PointLightSource, [Mat4; LOCAL_FACES]);
 
 /// The default side of each depth map in texels, `ORIGINS_SHADOW_MAP` overrides it.
 pub const DEFAULT_SIZE: u32 = 2048;
@@ -108,10 +112,91 @@ pub fn lightmap_shadow_k() -> f32 {
 const BIAS_CONSTANT: i32 = 2;
 const BIAS_SLOPE: f32 = 2.0;
 
+/// All light views share the main camera's read-only frame state. The separate matrix
+/// slots let the encoder change projections without changing any queued buffer writes.
+struct ViewUniforms {
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
+    stride: usize,
+    upload: RefCell<Vec<u8>>,
+}
+
+impl ViewUniforms {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        camera: &wgpu::Buffer,
+    ) -> Self {
+        let align = device.limits().min_uniform_buffer_offset_alignment as usize;
+        let stride = PROJECTION_SIZE.div_ceil(align) * align;
+        let size = stride * (PARTITIONS + LOCAL_LIGHTS * LOCAL_FACES);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow view projections"),
+            size: size as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow camera"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(PROJECTION_SIZE as u64),
+                    }),
+                },
+            ],
+        });
+        Self { buffer, group, stride, upload: RefCell::new(vec![0; size]) }
+    }
+
+    fn local_offset(light: usize) -> usize {
+        PARTITIONS + light * LOCAL_FACES
+    }
+
+    fn write(&self, queue: &wgpu::Queue, sun: Option<&Fit>, local: &[Option<LocalShadow>; LOCAL_LIGHTS]) {
+        let mut bytes = self.upload.borrow_mut();
+        let mut end = 0;
+        let mut write = |slot: usize, vp: &Mat4| {
+            let start = slot * self.stride;
+            let matrix_end = start + PROJECTION_SIZE;
+            bytes[start..matrix_end].copy_from_slice(bytemuck::bytes_of(&vp.to_cols_array_2d()));
+            end = end.max(matrix_end);
+        };
+        if let Some(fit) = sun {
+            for (i, vp) in fit.vp.iter().enumerate() {
+                write(i, vp);
+            }
+        }
+        for (light, local) in local.iter().enumerate() {
+            if let Some((_, matrices)) = local {
+                for (face, vp) in matrices.iter().enumerate() {
+                    write(Self::local_offset(light) + face, vp);
+                }
+            }
+        }
+        if end != 0 {
+            queue.write_buffer(&self.buffer, 0, &bytes[..end]);
+        }
+    }
+
+    fn bind(&self, pass: &mut wgpu::RenderPass<'_>, slot: usize) {
+        pass.set_bind_group(0, &self.group, &[(slot * self.stride) as u32]);
+    }
+}
+
 /// The depth maps of the sun and the pipelines that fill them.
 pub struct Shadows {
     /// Whether the shadow pass runs at all (`ORIGINS_SHADOWS=0` turns it off).
     pub enabled: bool,
+    views: ViewUniforms,
     pub(crate) blend_half_width: f32,
     /// The maps the main pass samples: each frame's static casters (copied from `cache_texture`)
     /// and then its skinned casters.
@@ -170,14 +255,15 @@ impl Fit {
 }
 
 impl Shadows {
-    /// The maps and pipelines. `static_layout` and `skinned_layout` take the camera group without
-    /// the maps (only its uniform), which the shadow pass binds: a map cannot be bound and rendered
-    /// to in one pass. See `gpu::Renderer::new`.
+    /// The maps and pipelines. The shadow camera group excludes the maps so a pass never
+    /// binds the depth texture it is writing to.
     pub(crate) fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         static_layout: &wgpu::PipelineLayout,
         skinned_layout: &wgpu::PipelineLayout,
+        camera_layout: &wgpu::BindGroupLayout,
+        camera: &wgpu::Buffer,
     ) -> Shadows {
         let enabled = OPTION_ENABLED.load(Ordering::Relaxed)
             && std::env::var("ORIGINS_SHADOWS").map_or(true, |v| v != "0");
@@ -325,18 +411,21 @@ impl Shadows {
         let local_size = if local_enabled { 512 } else { 1 };
         let local_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("local point shadow maps"),
-            size: wgpu::Extent3d { width: local_size, height: local_size, depth_or_array_layers: 12 },
+            size: wgpu::Extent3d { width: local_size, height: local_size, depth_or_array_layers: (LOCAL_LIGHTS * LOCAL_FACES) as u32 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let local_layers = (0..12).map(|i| layer_of(&local_texture, i)).collect();
+        let local_layers = (0..(LOCAL_LIGHTS * LOCAL_FACES) as u32)
+            .map(|i| layer_of(&local_texture, i))
+            .collect();
         let local_view = local_texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
         Shadows {
+            views: ViewUniforms::new(device, camera_layout, camera),
             local_layers, local_view, local_enabled,
             enabled,
             blend_half_width: if std::env::var("ORIGINS_SHADOW_BLEND").as_deref() == Ok("1") {
@@ -362,15 +451,21 @@ impl Shadows {
         }
     }
 
-    /// Render the casters of `draws` into the two partitions, from the sun. `camera_buffer` is the
-    /// camera uniform: its view-projection is set to each partition's, and the caller writes the
-    /// main view-projection back afterwards. `camera_plain` is a camera group without the maps.
-    pub(crate) fn render(
+    /// Queue one upload of the light view matrices before encoding their passes.
+    pub(crate) fn write_views(
         &self,
-        gpu: &Gpu,
+        queue: &wgpu::Queue,
+        sun: Option<&Fit>,
+        local: &[Option<LocalShadow>; LOCAL_LIGHTS],
+    ) {
+        self.views.write(queue, sun, local);
+    }
+
+    /// Record static depth when its cache changed, then copy and add skinned casters.
+    pub(crate) fn record_sun(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
         scene: &GpuScene,
-        camera_buffer: &wgpu::Buffer,
-        camera_plain: &wgpu::BindGroup,
         fit: &Fit,
         timing: Option<&GpuTiming>,
     ) {
@@ -386,16 +481,11 @@ impl Shadows {
             && (!cache_on || self.cached.get() != Some((fit.vp, epoch, false)))
         {
             profile::count("shadow static refresh", 1);
-            self.render_static(gpu, scene, camera_buffer, camera_plain, fit);
+            self.record_static(encoder, scene, fit);
             self.cached
                 .set(Some((fit.vp, epoch, fit.interior_light.is_some())));
         }
         if fit.interior_light.is_none() {
-            let mut encoder = gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("sun shadow copy"),
-                });
             for layer in 0..PARTITIONS as u32 {
                 let origin = wgpu::Origin3d {
                     x: 0,
@@ -422,21 +512,11 @@ impl Shadows {
                     },
                 );
             }
-            gpu.queue.submit(Some(encoder.finish()));
         }
 
         let partitions = fit.partition_count();
         for (layer, vp) in fit.vp.iter().take(partitions).enumerate() {
             let light = Frustum::new(*vp);
-            // The camera's view-projection is the light's for this layer. The writes of one submit
-            // are applied before its commands, so each layer is its own submit.
-            gpu.queue
-                .write_buffer(camera_buffer, 0, bytemuck::bytes_of(&vp.to_cols_array_2d()));
-            let mut encoder = gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("sun shadow skinned"),
-                });
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("sun shadow skinned"),
@@ -458,7 +538,7 @@ impl Shadows {
                         .and_then(|t| t.shadow(layer == 0, layer + 1 == partitions)),
                     occlusion_query_set: None,
                 });
-                pass.set_bind_group(0, camera_plain, &[]);
+                self.views.bind(&mut pass, layer);
                 pass.set_bind_group(2, &scene.palette_group, &[]);
                 let mut bound = Bound::default();
                 let mut casters = 0;
@@ -495,8 +575,11 @@ impl Shadows {
                 }
                 profile::count("shadow casters (skinned)", casters);
             }
-            gpu.queue.submit(Some(encoder.finish()));
         }
+    }
+
+    /// The dump reads the depth maps only after the caller has submitted the recorded passes.
+    pub(crate) fn dump_if_requested(&self, gpu: &Gpu, fit: &Fit) {
         if let Some(prefix) = dump_prefix() {
             self.dump(gpu, &prefix, fit);
         }
@@ -633,23 +716,14 @@ impl Shadows {
     /// Render the static casters of each partition into the cache: the opaque draws that are not
     /// skinned, in each partition's view, whether hidden or not (a hidden caster's shadow still falls
     /// on what is in view).
-    fn render_static(
+    fn record_static(
         &self,
-        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
         scene: &GpuScene,
-        camera_buffer: &wgpu::Buffer,
-        camera_plain: &wgpu::BindGroup,
         fit: &Fit,
     ) {
         for (layer, vp) in fit.vp.iter().enumerate() {
             let light = Frustum::new(*vp);
-            gpu.queue
-                .write_buffer(camera_buffer, 0, bytemuck::bytes_of(&vp.to_cols_array_2d()));
-            let mut encoder = gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("sun shadow static"),
-                });
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("sun shadow static"),
@@ -665,7 +739,7 @@ impl Shadows {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                pass.set_bind_group(0, camera_plain, &[]);
+                self.views.bind(&mut pass, layer);
                 pass.set_bind_group(2, &scene.palette_group, &[]);
                 let mut bound = Bound::default();
                 let mut casters = 0;
@@ -682,37 +756,27 @@ impl Shadows {
                 }
                 profile::count("shadow casters (static)", casters);
             }
-            gpu.queue.submit(Some(encoder.finish()));
         }
     }
 
-    pub(crate) fn render_local(
+    pub(crate) fn record_local(
         &self,
-        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
         scene: &GpuScene,
-        camera_buffer: &wgpu::Buffer,
-        camera_plain: &wgpu::BindGroup,
         light: PointLightSource,
-        matrices: &[Mat4; 6],
+        matrices: &[Mat4; LOCAL_FACES],
         slot: usize,
         count: usize,
         timing: Option<&GpuTiming>,
     ) {
         for (layer, vp) in matrices.iter().enumerate() {
             let frustum = Frustum::new(*vp);
-            gpu.queue
-                .write_buffer(camera_buffer, 0, bytemuck::bytes_of(&vp.to_cols_array_2d()));
-            let mut encoder = gpu
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("local point shadow"),
-                });
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("local point shadow"),
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.local_layers[slot * 6 + layer],
+                        view: &self.local_layers[slot * LOCAL_FACES + layer],
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -720,11 +784,11 @@ impl Shadows {
                         stencil_ops: None,
                     }),
                     timestamp_writes: timing.and_then(|t| {
-                        t.local_shadow(slot == 0 && layer == 0, slot + 1 == count && layer == 5)
+                        t.local_shadow(slot == 0 && layer == 0, slot + 1 == count && layer + 1 == LOCAL_FACES)
                     }),
                     occlusion_query_set: None,
                 });
-                pass.set_bind_group(0, camera_plain, &[]);
+                self.views.bind(&mut pass, ViewUniforms::local_offset(slot) + layer);
                 pass.set_bind_group(2, &scene.palette_group, &[]);
                 let mut bound = Bound::default();
                 let posed = scene.posed.borrow();
@@ -757,7 +821,6 @@ impl Shadows {
                     draw_caster(&mut pass, &mut bound, draw, self, false);
                 }
             }
-            gpu.queue.submit(Some(encoder.finish()));
         }
     }
 
