@@ -139,6 +139,14 @@ pub(crate) struct TreeDrawLod {
 }
 
 impl TreeDrawLod {
+    pub(crate) fn canopy_positions(&self) -> impl Iterator<Item = Vec3> + '_ {
+        // Distant billboards have one entry per tree, regardless of the near mesh's parts.
+        self.instances
+            .iter()
+            .filter(|_| self.billboard)
+            .map(|tree| tree.position)
+    }
+
     pub(crate) fn runs(&self, camera: Vec3) -> impl Iterator<Item = Range<u32>> + '_ {
         let mut instances = self.instances.iter().enumerate().peekable();
         let visible = move |lod: &TreeLod| {

@@ -25,12 +25,14 @@ pub fn enabled() -> bool {
 pub struct Wind {
     direction: Vec2,
     phase: f32,
+    traveling: bool,
 }
 
 impl Wind {
     pub const CALM: Self = Self {
         direction: Vec2::ZERO,
         phase: 0.0,
+        traveling: false,
     };
 
     pub fn for_area(environment: &str) -> Self {
@@ -41,7 +43,35 @@ impl Wind {
         Self {
             direction: Vec2::from_angle(angle),
             phase: std::f32::consts::TAU * ((seed & 255) as f32 / 256.0),
+            traveling: false,
         }
+    }
+
+    pub fn with_traveling_gusts(mut self) -> Self {
+        self.traveling = self.direction != Vec2::ZERO;
+        self
+    }
+
+    pub(crate) fn traveling(self) -> bool {
+        self.traveling
+    }
+
+    pub(crate) fn spatial_params(self) -> [f32; 4] {
+        [self.direction.x, self.direction.y, self.phase, f32::from(self.traveling)]
+    }
+
+    fn gust_at(self, position: Vec2, time: f32) -> f32 {
+        if !self.traveling {
+            return 1.0;
+        }
+        let phase = position.dot(self.direction * 0.24 + self.direction.perp() * 0.072)
+            - time * 0.9 + self.phase;
+        let wave = 0.5 + 0.5 * phase.cos();
+        0.52 + 1.65 * wave.powi(4)
+    }
+
+    pub fn velocity_at(self, position: Vec3, time: f64) -> Vec2 {
+        self.velocity(time) * self.gust_at(position.truncate(), time as f32)
     }
 
     /// Velocity in metres per second. The sine terms also have a closed-form integral for
@@ -114,12 +144,22 @@ pub(crate) fn response(emitter: &Emitter, model: &str, node: &str, diffuse: &str
 pub struct Leaves {
     pub texture: usize,
     pub sources: Vec<Vec3>,
+    /// Insects share the small particle atlas and the wind clock.
+    pub insects: Vec<InsectHabitat>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InsectHabitat {
+    pub position: Vec3,
+    pub waterside: bool,
+}
+
+
 /// A small original leaf silhouette. The particle shader supplies opacity and autumnal tint.
-pub(crate) fn leaf_texture() -> Texture {
+pub(crate) fn leaf_texture(insects: bool) -> Texture {
     const SIZE: u32 = 24;
-    let mut rgba = Vec::with_capacity((4 * SIZE * SIZE) as usize);
+    let width = if insects { SIZE * 2 } else { SIZE };
+    let mut rgba = Vec::with_capacity((4 * width * SIZE) as usize);
     for row in 0..SIZE {
         for col in 0..SIZE {
             let x = (2.0 * col as f32 + 1.0) / SIZE as f32 - 1.0;
@@ -130,10 +170,21 @@ pub(crate) fn leaf_texture() -> Texture {
             let vein = y.abs() < 0.06;
             rgba.extend_from_slice(&[if vein { 230 } else { 185 }, 162, 94, (255.0 * alpha) as u8]);
         }
+        if insects {
+            for col in 0..SIZE {
+                let x = (2.0 * col as f32 + 1.0) / SIZE as f32 - 1.0;
+                let y = (2.0 * row as f32 + 1.0) / SIZE as f32 - 1.0;
+                let wing = x.abs();
+                let top = ((wing - 0.39) * 1.81).powi(2) + ((y + 0.17 + wing * 0.38) * 2.36).powi(2);
+                let bottom = ((wing - 0.30) * 2.9).powi(2) + ((y - 0.23) * 2.5).powi(2);
+                let alpha = ((1.0 - top.min(bottom)) * 3.5).clamp(0.0, 1.0);
+                rgba.extend_from_slice(&[243, if wing > 0.57 { 193 } else { 219 }, 155, (255.0 * alpha) as u8]);
+            }
+        }
     }
     Texture {
         name: "<wind leaf>".into(),
-        width: SIZE,
+        width,
         height: SIZE,
         rgba,
         compressed: None,
@@ -145,6 +196,8 @@ impl Leaves {
         let (right, up) = billboard_basis(camera.forward());
         let mut vertices = Vec::new();
         let t = time as f32;
+        let leaves_uv = if self.insects.is_empty() { 1.0 } else { 0.5 };
+        let atlas_inset = if leaves_uv == 0.5 { 1.0 / 96.0 } else { 0.0 };
         for &source in &self.sources {
             let distance = source.distance_squared(camera.eye);
             if distance >= 32.0 * 32.0 {
@@ -158,14 +211,17 @@ impl Leaves {
                 if !(0.0..5.2).contains(&age) {
                     continue;
                 }
-                let opacity = age.min(1.0) * ((5.2 - age) * 1.3).min(1.0) * fade * 0.66;
+                let gust = wind.gust_at(source.truncate(), t - age * 0.5);
+                let shed = if wind.traveling() { (0.42 + 0.54 * gust).min(1.0) } else { 1.0 };
+                let opacity = age.min(1.0) * ((5.2 - age) * 1.3).min(1.0) * fade * 0.66 * shed;
                 let sway = Vec2::from_angle(phase) * (0.85 + 0.28 * (3.1 * age + phase).sin());
-                let pos = source + (sway + wind.displacement(t, age)).extend(-0.27 * age);
+                let pos = source + (sway + wind.displacement(t, age) * gust).extend(-0.27 * age);
                 let (s, c) = (2.4 * age + phase).sin_cos();
                 let x = (right * c + up * s) * 0.074;
                 let y = (up * c - right * s) * (0.008 + 0.035 * (age * 4.2 + phase).cos().abs());
                 let corners = [pos - x - y, pos + x - y, pos + x + y, pos - x + y];
-                let uv = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+                let uv = [[atlas_inset, 1.0], [leaves_uv - atlas_inset, 1.0],
+                    [leaves_uv - atlas_inset, 0.0], [atlas_inset, 0.0]];
                 let color = [0.92, 0.70 + 0.16 * c, 0.47, opacity];
                 vertices.extend([0, 1, 2, 0, 2, 3].map(|j| ParticleVertex {
                     position: corners[j].to_array(),
@@ -173,6 +229,36 @@ impl Leaves {
                     color,
                 }));
             }
+        }
+        for habitat in self.insects.iter().filter(|h| {
+            h.position.distance_squared(camera.eye) < 19.0 * 19.0
+        }).take(24) {
+            let centre = habitat.position;
+            let seed = centre.x * 0.78 - centre.y * 0.42;
+            let clock = t + seed * 13.9;
+            let air = wind.velocity_at(centre, time);
+            let calm = (1.0 - (air.length() - 1.05) * 0.8).clamp(0.0, 1.0);
+            let flight = (0.5 + 0.5 * (clock * 0.31).sin()).powi(2);
+            let opacity = calm * flight * (1.0 - (centre.distance(camera.eye) - 10.0) / 9.0).min(1.0);
+            if opacity < 0.08 {
+                continue;
+            }
+            let (radius, speed, size, tint) = if habitat.waterside {
+                (0.58, 1.24, 0.035, [0.92, 0.84, 0.64, opacity])
+            } else {
+                (1.28, 0.62, 0.061, [0.98, 0.91, 0.73, opacity])
+            };
+            let phase = clock * speed;
+            let drift = (Vec2::new(phase.cos(), (phase * 0.81).sin()) * radius + air * 0.17)
+                .extend((phase * 1.53).sin() * 0.26);
+            let p = centre + drift;
+            let wing = size * (0.23 + 0.77 * (clock * 27.0).sin().abs());
+            let [x, y] = [right * wing + up * size * 0.08, up * size * 0.73];
+            let corners = [p - x - y, p + x - y, p + x + y, p - x + y];
+            let uv = [[0.51, 1.0], [0.99, 1.0], [0.99, 0.0], [0.51, 0.0]];
+            vertices.extend([0, 1, 2, 0, 2, 3].map(|i| ParticleVertex {
+                position: corners[i].to_array(), uv: uv[i], color: tint,
+            }));
         }
         ParticleBatch {
             texture,
@@ -185,6 +271,15 @@ impl Leaves {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gust_bands_move_through_world_space() {
+        let wind = Wind::for_area("woods").with_traveling_gusts();
+        let shifted = wind.direction * (0.9 / 0.24);
+        assert!((wind.gust_at(Vec2::ZERO, 0.0) - wind.gust_at(shifted, 1.0)).abs() < 0.001);
+        assert!((wind.gust_at(Vec2::ZERO, 0.0) - wind.gust_at(shifted * 3.0, 0.0)).abs() > 0.05);
+        assert_eq!(Wind::CALM.with_traveling_gusts().velocity_at(Vec3::ONE, 10.0), Vec2::ZERO);
+    }
 
     #[test]
     fn leaf_drift_matches_the_shared_air_velocity() {

@@ -74,6 +74,7 @@ pub(crate) struct View {
 
 pub(crate) const MAX_SIDE: u32 = 384;
 pub(crate) const MAX_VIEWS: usize = 2;
+pub(crate) const WATER_MAX_SIDE: u32 = 768;
 
 impl View {
     pub(crate) fn new(
@@ -85,41 +86,31 @@ impl View {
         size: (u32, u32),
     ) -> Option<Self> {
         let plane = transform.inverse().transpose() * local_plane;
+        let rect = projected_box(vp * transform, bounds)?;
+        Self::cropped(vp, eye, plane, rect, size, MAX_SIDE)
+    }
+
+    pub(crate) fn water(vp: Mat4, eye: Vec3, bounds: Aabb, size: (u32, u32)) -> Option<Self> {
+        let plane = Vec3::Z.extend(-bounds.center().z);
+        let rect = projected_water(vp, bounds)?;
+        Self::cropped(vp, eye, plane, rect, size, WATER_MAX_SIDE)
+    }
+
+    fn cropped(
+        vp: Mat4,
+        eye: Vec3,
+        plane: Vec4,
+        rect: (Vec2, Vec2),
+        size: (u32, u32),
+        max_side: u32,
+    ) -> Option<Self> {
         let plane = plane / plane.truncate().length();
         let distance = plane.dot(eye.extend(1.0));
         if !distance.is_finite() || distance <= 0.03 {
             return None;
         }
 
-        // Crop around the projected panel. Test all AABB corners and conservatively keep the
-        // full viewport if the panel crosses the eye plane.
-        let to_clip = vp * transform;
-        let mut lo = Vec2::ONE;
-        let mut hi = -Vec2::ONE;
-        let mut in_front = false;
-        let mut behind = false;
-        for x in [bounds.min.x, bounds.max.x] {
-            for y in [bounds.min.y, bounds.max.y] {
-                for z in [bounds.min.z, bounds.max.z] {
-                    let clip = to_clip * Vec4::new(x, y, z, 1.0);
-                    if clip.w <= 0.001 {
-                        behind = true;
-                        continue;
-                    }
-                    in_front = true;
-                    let xy = Vec2::new(clip.x, clip.y) / clip.w;
-                    lo = lo.min(xy);
-                    hi = hi.max(xy);
-                }
-            }
-        }
-        if !in_front {
-            return None;
-        }
-        if behind {
-            lo = -Vec2::ONE;
-            hi = Vec2::ONE;
-        }
+        let (lo, hi) = rect;
         let resolution = Vec2::new(size.0 as f32, size.1 as f32);
         let span = (hi.min(Vec2::ONE) - lo.max(-Vec2::ONE)) * resolution * 0.5;
         if span.min_element() < 8.0 {
@@ -130,7 +121,7 @@ impl View {
         let extent = hi - lo;
         let centre = (hi + lo) * 0.5;
         let pixels = extent * resolution * 0.5;
-        let target = pixels * 0.5_f32.min(MAX_SIDE as f32 / pixels.max_element());
+        let target = pixels * 0.5_f32.min(max_side as f32 / pixels.max_element());
 
         // Reflect the eye and the basis through the plane. Reverse clip X to preserve face
         // winding, and crop the frustum before rendering to its smaller target.
@@ -153,6 +144,80 @@ impl View {
             opacity: fade * ((distance - 0.03) / 0.20).clamp(0.0, 1.0),
         })
     }
+}
+
+fn projected_box(to_clip: Mat4, bounds: Aabb) -> Option<(Vec2, Vec2)> {
+    let mut lo = Vec2::ONE;
+    let mut hi = -Vec2::ONE;
+    let mut in_front = false;
+    let mut behind = false;
+    for x in [bounds.min.x, bounds.max.x] {
+        for y in [bounds.min.y, bounds.max.y] {
+            for z in [bounds.min.z, bounds.max.z] {
+                let clip = to_clip * Vec4::new(x, y, z, 1.0);
+                if clip.w <= 0.001 {
+                    behind = true;
+                    continue;
+                }
+                in_front = true;
+                let xy = clip.truncate().truncate() / clip.w;
+                lo = lo.min(xy);
+                hi = hi.max(xy);
+            }
+        }
+    }
+    in_front.then_some(if behind {
+        (-Vec2::ONE, Vec2::ONE)
+    } else {
+        (lo, hi)
+    })
+}
+
+/// A large lake often extends behind the eye. Clip its horizontal extent in homogeneous
+/// coordinates to keep the capture below the horizon without dropping foreground water.
+fn projected_water(vp: Mat4, bounds: Aabb) -> Option<(Vec2, Vec2)> {
+    let z = bounds.center().z;
+    let mut polygon = [
+        (bounds.min.x, bounds.min.y),
+        (bounds.max.x, bounds.min.y),
+        (bounds.max.x, bounds.max.y),
+        (bounds.min.x, bounds.max.y),
+    ]
+    .map(|(x, y)| vp * Vec4::new(x, y, z, 1.0))
+    .to_vec();
+    let mut clipped = Vec::with_capacity(10);
+    for plane in [
+        Vec4::Z,
+        Vec4::W - Vec4::Z,
+        Vec4::W + Vec4::X,
+        Vec4::W - Vec4::X,
+        Vec4::W + Vec4::Y,
+        Vec4::W - Vec4::Y,
+    ] {
+        let mut from = *polygon.last()?;
+        let mut a = plane.dot(from);
+        for &to in &polygon {
+            let b = plane.dot(to);
+            if (a >= 0.0) != (b >= 0.0) {
+                clipped.push(from.lerp(to, a / (a - b)));
+            }
+            if b >= 0.0 {
+                clipped.push(to);
+            }
+            from = to;
+            a = b;
+        }
+        std::mem::swap(&mut polygon, &mut clipped);
+        clipped.clear();
+    }
+    let mut lo = Vec2::ONE;
+    let mut hi = -Vec2::ONE;
+    for p in polygon.into_iter().filter(|p| p.w > 0.001) {
+        let ndc = p.truncate().truncate() / p.w;
+        lo = lo.min(ndc);
+        hi = hi.max(ndc);
+    }
+    (lo.cmplt(hi).all()).then_some((lo, hi))
 }
 
 /// Replace the near plane, preserving the far corner in the positive half-space. The wgpu

@@ -17,6 +17,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{anyhow, bail, Context, Result};
 use aurora::filetype;
@@ -1333,7 +1334,7 @@ struct Material {
     static_architecture: bool,
     /// Prop materials may participate only when their mesh proves a large repeating surface.
     relief_prop: bool,
-    /// The relief map of a `LOD1Relief` material (`mml_tReliefMap`) and `mml_fReliefAspect`.
+    /// An authored height map (`mml_tReliefMap`) and its `mml_fReliefAspect`.
     relief: Option<(String, f32)>,
     /// The emissive mask of a character or prop (`mml_tEmissiveMask`).
     emissive: Option<String>,
@@ -1368,10 +1369,19 @@ fn is_terrain_relief(name: &str) -> bool {
     name.starts_with("ter_") && name.ends_with("_h")
 }
 
+static MATERIAL_RELIEF: AtomicBool = AtomicBool::new(false);
+
+/// Enhance the regular materials' authored height maps for newly loaded scenes.
+pub fn set_material_relief_enabled(enabled: bool) {
+    MATERIAL_RELIEF.store(enabled, Ordering::Relaxed);
+}
+
 /// The names and constants of a terrain piece's palette blend, from its MAO.
 #[derive(Debug, Clone)]
 struct TerrainSlots {
     palette_normal: Option<String>,
+    palette_height: Option<String>,
+    relief_scales: [[f32; 4]; 2],
     mask_v: String,
     mask_a: String,
     mask_a2: String,
@@ -1393,8 +1403,16 @@ fn terrain_slots(data: &MaterialData) -> Option<TerrainSlots> {
             *dst = *row;
         }
     }
+    let mut relief_scales = [[0.0; 4]; 2];
+    if let Some(rows) = data.vector_arrays.get("mml_mReliefScale") {
+        for (dst, row) in relief_scales.iter_mut().zip(rows) {
+            *dst = row.map(|scale| if scale.is_finite() { scale.clamp(0.0, 0.025) } else { 0.0 });
+        }
+    }
     Some(TerrainSlots {
         palette_normal: tex("normal"),
+        palette_height: tex("mml_tReliefMapPalette"),
+        relief_scales,
         mask_v: tex("MaskV")?,
         mask_a: tex("MaskA")?,
         mask_a2: tex("MaskA2")?,
@@ -1547,6 +1565,8 @@ struct Loader<'a> {
     distortion_meshes: Vec<crate::particles::ParticleBatch>,
     /// Decoded palette atlases of terrain, by name: RGBA texels and size. None: it did not load.
     palettes: HashMap<String, Option<(Vec<u8>, u32, u32)>>,
+    terrain_relief_levels: HashMap<usize, [[f32; 4]; 4]>,
+    material_relief_levels: HashMap<usize, Option<[f32; 2]>>,
 }
 
 impl<'a> Loader<'a> {
@@ -1584,6 +1604,8 @@ impl<'a> Loader<'a> {
             emitters: Vec::new(),
             distortion_meshes: Vec::new(),
             palettes: HashMap::new(),
+            terrain_relief_levels: HashMap::new(),
+            material_relief_levels: HashMap::new(),
         }
     }
 
@@ -2284,7 +2306,7 @@ impl<'a> Loader<'a> {
                         .unwrap_or(WHITE_TEXTURE)
                 };
                 configure_emitter_uv(self.rm, &mut emitter);
-                let wind_response = if ambient && crate::wind::enabled()
+                let wind_response = if ambient && (crate::wind::enabled() || crate::outdoors::detail_enabled())
                     && matches!(blend, crate::particles::ParticleBlend::Alpha | crate::particles::ParticleBlend::Additive)
                 {
                     crate::wind::response(&emitter, &model.name, &node.name,
@@ -2512,7 +2534,14 @@ impl<'a> Loader<'a> {
         };
         // Static room shaders read the same named mask as the lit branch. Terrain has its
         // own palette specular colours; water uses this slot for its flowing-water mask.
-        let specular = if let Some((_, mask)) = material.flowing.as_ref() {
+        let terrain_relief = material.terrain_blend.as_ref().filter(|slots| {
+            terrain_blend.is_some() && crate::terrain::relief_enabled()
+                && slots.relief_scales.iter().flatten().any(|&scale| scale > 0.0)
+        });
+        let specular = if let Some(terrain) = terrain_relief {
+            // terrain.mat uses palette constants for specular, freeing this texture binding.
+            terrain.palette_height.as_deref().and_then(|name| self.texture(name))
+        } else if let Some((_, mask)) = material.flowing.as_ref() {
             // and its water mask in the specular slot (`smpWaterMask`).
             self.texture(mask)
         } else if matches!(material.surface, Surface::Hair | Surface::HairLod)
@@ -2551,11 +2580,27 @@ impl<'a> Loader<'a> {
                 indices.len() / 3
             );
         }
-        let authored_relief = material
+        let mut authored_relief = material
             .relief
             .as_ref()
             .filter(|_| !material.water && !material.terrain && knob("ORIGINS_RELIEF", 1.0) > 0.5)
             .and_then(|(name, aspect)| Some((self.texture(name)?, *aspect)));
+        let enhanced_relief = MATERIAL_RELIEF.load(Ordering::Relaxed);
+        let material_levels = if enhanced_relief
+            && !matches!(material.surface, Surface::Hair | Surface::HairLod)
+        {
+            authored_relief.and_then(|(id, _)| {
+                let levels = *self.material_relief_levels
+                    .entry(id)
+                    .or_insert_with(|| crate::terrain::material_relief_levels(&self.textures[id]));
+                if levels.is_none() {
+                    authored_relief = None;
+                }
+                levels
+            })
+        } else {
+            None
+        };
         let derived_relief = if material.relief.is_none()
             && authored_relief.is_none()
             && knob("ORIGINS_DERIVED_RELIEF", 0.0) > 0.5
@@ -2575,10 +2620,21 @@ impl<'a> Loader<'a> {
                 mesh.material_name, material.normal_map
             );
         }
-        // Non-water, non-hair generated relief borrows this unused uniform row for
-        // the draw's UV rectangle. Fade at its edges to avoid sampling another atlas island.
+        // Regular materials carry the height range and the relief mode in unused water rows.
         let mut water_params = material.water_params;
-        if derived_relief.is_some() {
+        if let (Some(terrain), Some(height)) = (terrain_relief, specular) {
+            let levels = self.terrain_relief_levels.entry(height)
+                .or_insert_with(|| crate::terrain::relief_levels(&self.textures[height]));
+            water_params[0..2].copy_from_slice(&terrain.relief_scales);
+            water_params[2..6].copy_from_slice(levels);
+            water_params[7][0] = 1.0;
+            water_params[7][1] = if enhanced_relief { 1.0 } else { 0.0 };
+        }
+        if let Some([low, inverse]) = material_levels {
+            water_params[6] = [low, inverse, -1.0, 0.0];
+        }
+        if derived_relief.is_some() || material_levels.is_some() {
+            // Keep the ray inside the draw's UV rectangle.
             let (mut lo, mut hi) = (glam::Vec2::splat(f32::MAX), glam::Vec2::splat(f32::MIN));
             for v in &vertices {
                 let uv = glam::Vec2::from(v.uv0);
@@ -3672,8 +3728,9 @@ impl<'a> SceneBuilder<'a> {
             }
             if !sources.is_empty() {
                 wind_leaves = Some(crate::wind::Leaves {
-                    texture: loader.add_texture(crate::wind::leaf_texture()),
+                    texture: loader.add_texture(crate::wind::leaf_texture(false)),
                     sources,
+                    insects: Vec::new(),
                 });
             }
         }
@@ -5019,6 +5076,8 @@ mod tests {
 <MaterialObject Name="t_10_0">
 <Texture Name="palette" ResName="t__pal.dds"></Texture>
 <Texture Name="normal" ResName="t__nrm.dds"></Texture>
+<Texture Name="mml_tReliefMapPalette" ResName="t__hgt.dds"></Texture>
+<Matrix4x4f Name="mml_mReliefScale" value="0.005 0.006 0 0 0 0 0 0 0 0 0 0 0 0 0 0"></Matrix4x4f>
 <Matrix4x4f Name="mml_mUVScaleValues" value="48 24 24 24 24 48 48 48 0 0 0 0 0 0 0 0"></Matrix4x4f>
 <Vector4fArray Name="mml_vSpecularColor" value="0 0 0 0.01 0.25 0.25 0.25 0.05 0 0 0 0.01 0 0 0 0.01 0.25 0.25 0.25 0.05 0.25 0.25 0.25 0.05 0 0 0 0.01 0 0 0 0.01 " Size="8"></Vector4fArray>
 <Texture Name="MaskV" ResName="t_10_0_v.dds"></Texture>
@@ -5031,6 +5090,8 @@ mod tests {
         assert_eq!(slots.mask_v, "t_10_0_v.dds");
         assert_eq!(slots.mask_a2, "t_10_0_a2.dds");
         assert_eq!(slots.palette_normal.as_deref(), Some("t__nrm.dds"));
+        assert_eq!(slots.palette_height.as_deref(), Some("t__hgt.dds"));
+        assert_eq!(slots.relief_scales[0], [0.005, 0.006, 0.0, 0.0]);
         assert_eq!(slots.params[0], [48.0, 24.0, 24.0, 24.0]);
         assert_eq!(slots.params[1], [24.0, 48.0, 48.0, 48.0]);
         assert_eq!(slots.params[3], [0.25, 0.25, 0.25, 0.05]);

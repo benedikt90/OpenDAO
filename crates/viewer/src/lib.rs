@@ -32,3 +32,4 @@ pub mod tree_mesh;
 pub mod trees;
 pub mod window;
 pub mod wind;
+pub mod outdoors;

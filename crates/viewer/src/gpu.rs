@@ -63,6 +63,13 @@ pub(crate) fn material_reflections() -> bool {
     MATERIAL_REFLECTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static LIVE_WATER_REFLECTIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_live_water_reflections(enabled: bool) {
+    LIVE_WATER_REFLECTIONS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The sampler's anisotropy clamp and mip filter for the options set with [`set_texture_filtering`].
 fn texture_filtering() -> (u16, wgpu::FilterMode) {
     let level = ANISOTROPY_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
@@ -634,7 +641,7 @@ pub(crate) struct GpuTiming {
 }
 
 impl GpuTiming {
-    const COUNT: u32 = 8;
+    const COUNT: u32 = 10;
 
     pub(crate) fn new(gpu: &Gpu) -> Option<GpuTiming> {
         if !gpu
@@ -673,6 +680,14 @@ impl GpuTiming {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(0),
             end_of_pass_write_index: Some(1),
+        }
+    }
+
+    fn water_reflection(&self) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: Some(8),
+            end_of_pass_write_index: Some(9),
         }
     }
 
@@ -716,9 +731,13 @@ impl GpuTiming {
         })
     }
 
-    /// Read the last frame's main, sun-shadow, refraction and local-shadow GPU times in ms.
-    /// Waits for the GPU; callers ignore timestamps for passes that did not run.
     pub(crate) fn read(&self, gpu: &Gpu, shadows: bool) -> Option<(f64, f64, f64, f64)> {
+        self.read_all(gpu, shadows).map(|[main, sun, refraction, local, _]| (main, sun, refraction, local))
+    }
+
+    /// Read the last frame's main, sun-shadow, refraction, local-shadow and water reflection times in ms.
+    /// Waits for the GPU; callers ignore timestamps for passes that did not run.
+    fn read_all(&self, gpu: &Gpu, shadows: bool) -> Option<[f64; 5]> {
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -749,7 +768,7 @@ impl GpuTiming {
         let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * f64::from(self.period_ns) / 1e6;
         let main = ms(ticks[0], ticks[1]);
         let shadow = if shadows { ms(ticks[2], ticks[3]) } else { 0.0 };
-        Some((main, shadow, ms(ticks[4], ticks[5]), ms(ticks[6], ticks[7])))
+        Some([main, shadow, ms(ticks[4], ticks[5]), ms(ticks[6], ticks[7]), ms(ticks[8], ticks[9])])
     }
 }
 
@@ -920,6 +939,13 @@ struct CameraUniform {
     probe_rooms: [[[f32; 4]; 3]; MAX_PROBES],
     /// xy: shared air velocity, z: whether the area uses it, w: its frame clock.
     wind: [f32; 4],
+    /// xy: prevailing direction, z: spatial phase, w: traveling gusts enabled.
+    wind_space: [f32; 4],
+    /// xy: the water's air velocity, w: its frame clock.
+    water_wind: [f32; 4],
+    water_reflection_vp: [[f32; 4]; 4],
+    /// x: water plane height, y: coverage fade, zw: fraction of the reflection target in use.
+    water_reflection: [f32; 4],
 }
 
 /// `ORIGINS_NO_TERRAIN_LIGHT=1`: terrain takes no point lights (the state before pass 296), for comparing.
@@ -1117,6 +1143,10 @@ impl CameraUniform {
             actor_shadow_projection: [[0.0; 4]; 16],
             probe_rooms: [[[0.0; 4]; 3]; MAX_PROBES],
             wind: [0.0; 4],
+            wind_space: [0.0; 4],
+            water_wind: [0.0; 4],
+            water_reflection_vp: Mat4::IDENTITY.to_cols_array_2d(),
+            water_reflection: [0.0; 4],
         }
     }
 }
@@ -1188,6 +1218,9 @@ pub struct Renderer {
     material_reflections: bool,
     mirror_targets: RefCell<Vec<MirrorTarget>>,
     mirror_layout: Option<wgpu::BindGroupLayout>,
+    live_water_reflections: bool,
+    water_target: RefCell<Option<WaterTarget>>,
+    empty_reflection: wgpu::TextureView,
     /// The pipelines of the main view when it is multisampled, and its sample count.
     multi: Option<(u32, PipelineSet)>,
     /// Builds the main view's pipelines at a sample count (see [`Renderer::set_samples`]).
@@ -1319,7 +1352,10 @@ pub struct GpuScene {
     flicker: RefCell<(Option<f32>, Vec<crate::scene::LightFlicker>)>,
     /// Where each of the scene's light probes is, and its irradiance matrices (written with the camera).
     mirrors: Vec<MirrorPanel>,
+    water_planes: Vec<usize>,
+    water_occlusion: RefCell<Option<WaterOcclusion>>,
     wind: Option<crate::wind::Wind>,
+    water_wind: Option<crate::wind::Wind>,
     probe_positions: Vec<Vec3>,
     probe_rooms: [[[f32; 4]; 3]; MAX_PROBES],
     probe_sh: Vec<[Mat4; 3]>,
@@ -1361,18 +1397,16 @@ struct MirrorUniform {
     viewport: [f32; 4],
 }
 
-struct MirrorTarget {
+struct PlanarTarget {
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
     camera: wgpu::Buffer,
     camera_group: wgpu::BindGroup,
-    uniform: wgpu::Buffer,
-    overlay_group: wgpu::BindGroup,
 }
 
-impl MirrorTarget {
-    fn new(renderer: &Renderer, gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> Self {
-        let size = (mirror::MAX_SIDE, mirror::MAX_SIDE);
+impl PlanarTarget {
+    fn new(renderer: &Renderer, gpu: &Gpu, side: u32) -> Self {
+        let size = (side, side);
         let color = target_view(
             gpu,
             size,
@@ -1387,25 +1421,115 @@ impl MirrorTarget {
             1,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
-        let buffer = |label, size| {
-            gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let camera = buffer("mirror camera", std::mem::size_of::<CameraUniform>() as u64);
-        let uniform = buffer(
-            "mirror viewport",
-            std::mem::size_of::<MirrorUniform>() as u64,
-        );
+        let camera = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("planar reflection camera"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let camera_group = camera_bind_group(
             &gpu.device,
             &renderer.camera_layout,
             &camera,
             &renderer.shadows,
+            &renderer.empty_reflection,
         );
+        Self { color, depth, camera, camera_group }
+    }
+}
+
+struct WaterTarget {
+    capture: PlanarTarget,
+    main_group: wgpu::BindGroup,
+}
+
+/// Reuse the main pass's real water draw and depth test. A readback can finish
+/// a frame later, so the render thread never waits on visibility.
+struct WaterOcclusion {
+    queries: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    pending: Option<(Vec<usize>, mpsc::Receiver<bool>)>,
+    visible: Vec<(usize, bool)>,
+}
+
+impl WaterOcclusion {
+    const MAX_PLANES: usize = 32;
+
+    fn new(gpu: &Gpu, planes: usize) -> Self {
+        let count = planes.min(Self::MAX_PLANES) as u32;
+        let buffer = |label, usage| gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label), size: u64::from(count) * 8, usage, mapped_at_creation: false,
+        });
+        Self {
+            queries: gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("water occlusion"), ty: wgpu::QueryType::Occlusion, count,
+            }),
+            resolve: buffer("water occlusion resolve", wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            readback: buffer("water occlusion readback", wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
+            pending: None,
+            visible: Vec::new(),
+        }
+    }
+
+    fn poll(&mut self, gpu: &Gpu) {
+        let Some((_, receive)) = &self.pending else { return };
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        let Ok(success) = receive.try_recv() else { return };
+        let (planes, _) = self.pending.take().unwrap();
+        self.visible.clear();
+        if success {
+            let slice = self.readback.slice(..planes.len() as u64 * 8);
+            let mapped = slice.get_mapped_range();
+            self.visible.extend(planes.into_iter().zip(mapped.as_chunks::<8>().0.iter().map(|bytes| u64::from_le_bytes(*bytes) > 0)));
+            drop(mapped);
+            self.readback.unmap();
+        }
+    }
+
+    fn resolve(&self, encoder: &mut wgpu::CommandEncoder, planes: usize) {
+        encoder.resolve_query_set(&self.queries, 0..planes as u32, &self.resolve, 0);
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.readback, 0, planes as u64 * 8);
+    }
+
+    fn request(&mut self, planes: Vec<usize>) {
+        let (send, receive) = mpsc::channel();
+        self.readback.slice(..planes.len() as u64 * 8).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = send.send(result.is_ok());
+        });
+        self.pending = Some((planes, receive));
+    }
+}
+
+impl WaterTarget {
+    fn new(renderer: &Renderer, gpu: &Gpu) -> Self {
+        let capture = PlanarTarget::new(renderer, gpu, mirror::WATER_MAX_SIDE);
+        let main_group = camera_bind_group(
+            &gpu.device,
+            &renderer.camera_layout,
+            &renderer.camera_buffer,
+            &renderer.shadows,
+            &capture.color,
+        );
+        Self { capture, main_group }
+    }
+}
+
+struct MirrorTarget {
+    capture: PlanarTarget,
+    uniform: wgpu::Buffer,
+    overlay_group: wgpu::BindGroup,
+}
+
+impl MirrorTarget {
+    fn new(renderer: &Renderer, gpu: &Gpu, layout: &wgpu::BindGroupLayout) -> Self {
+        let capture = PlanarTarget::new(renderer, gpu, mirror::MAX_SIDE);
+        let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mirror viewport"),
+            size: std::mem::size_of::<MirrorUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -1421,7 +1545,7 @@ impl MirrorTarget {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&color),
+                    resource: wgpu::BindingResource::TextureView(&capture.color),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1430,10 +1554,7 @@ impl MirrorTarget {
             ],
         });
         Self {
-            color,
-            depth,
-            camera,
-            camera_group,
+            capture,
             uniform,
             overlay_group,
         }
@@ -1445,6 +1566,7 @@ fn camera_bind_group(
     layout: &wgpu::BindGroupLayout,
     camera: &wgpu::Buffer,
     shadows: &shadow::Shadows,
+    water_reflection: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("camera"),
@@ -1465,6 +1587,10 @@ fn camera_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(&shadows.local_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(water_reflection),
             },
         ],
     })
@@ -1886,6 +2012,16 @@ impl Renderer {
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
                         view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
                     count: None,
@@ -2320,7 +2456,8 @@ impl Renderer {
         let single = build(1);
         let multi = (samples > 1).then(|| (samples, build(samples)));
 
-        let camera_group = camera_bind_group(device, &camera_layout, &camera_buffer, &shadows);
+        let empty_reflection = target_view(gpu, (1, 1), OFFSCREEN_FORMAT, 1, wgpu::TextureUsages::TEXTURE_BINDING);
+        let camera_group = camera_bind_group(device, &camera_layout, &camera_buffer, &shadows, &empty_reflection);
 
         let (anisotropy, mip_filter) = texture_filtering();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2351,6 +2488,9 @@ impl Renderer {
             material_reflections,
             mirror_targets: RefCell::new(Vec::new()),
             mirror_layout,
+            live_water_reflections: LIVE_WATER_REFLECTIONS.load(std::sync::atomic::Ordering::Relaxed),
+            water_target: RefCell::new(None),
+            empty_reflection,
             multi,
             build_pipelines: build,
             msaa: RefCell::new(None),
@@ -2737,6 +2877,7 @@ impl Renderer {
         let mut groups: HashMap<BindKey, Rc<wgpu::BindGroup>> = HashMap::new();
         let mut draws = Vec::with_capacity(scene.draws.len());
         let mut mirrors = Vec::new();
+        let mut water_planes = Vec::new();
         let mut terrain_for_draw = vec![None; scene.draws.len()];
         let terrain_lod: Vec<_> = scene
             .terrain_lod
@@ -2780,6 +2921,9 @@ impl Renderer {
         // The bind-pose box of each joint over every skinned draw that takes weight from it
         let mut joint_bind: HashMap<usize, Aabb> = HashMap::new();
         for (index, draw) in scene.draws.iter().enumerate() {
+            if self.live_water_reflections && draw.surface == Surface::Water && draw.influences.is_none() {
+                water_planes.push(index);
+            }
             mem_uniforms += std::mem::size_of::<ObjectUniform>() as u64;
             let vertices = shared_vertices.get(
                 device,
@@ -2819,6 +2963,7 @@ impl Renderer {
 
             // z: 1 alpha-tested, 2 camera-faded, 3 swaying vegetation, 4 generated tree foliage.
             let alpha_test = match (draw.cutout, draw.fade, draw.keep_near) {
+                (true, true, true) if draw.material == crate::outdoors::COVER_MATERIAL => 5.0,
                 (true, true, false) => 2.0,
                 (true, true, true)
                     if draw.material.strip_prefix("tree ").is_some_and(|name| {
@@ -2837,6 +2982,13 @@ impl Renderer {
                 alpha_test,
                 0.0,
             ];
+            let depth_map = scene.water_depth.get(&index).copied();
+            // Water uses the relief map slot and its presence flag, which water never reads as relief.
+            let relief = if draw.surface == Surface::Water {
+                f32::from(depth_map.is_some())
+            } else {
+                draw.relief.map_or(0.0, |(_, aspect)| aspect.max(1e-3))
+            };
             let uniform = object_uniform(
                 draw.transform,
                 flags,
@@ -2859,7 +3011,7 @@ impl Renderer {
                     probe_blended_sh: [[[0.0; 4]; 4]; 3],
                     reflection: draw.reflection,
                     no_receive_shadow: !draw.receive_shadow,
-                    relief: draw.relief.map_or(0.0, |(_, aspect)| aspect.max(1e-3)),
+                    relief,
                 },
             );
             let uniform_offset = index * stride;
@@ -2881,7 +3033,7 @@ impl Renderer {
             let masks = draw.terrain_blend.as_ref().map_or(
                 // A draw that is not terrain keeps its relief map in the first mask slot, its emissive mask in the second.
                 [
-                    draw.relief.map_or(WHITE_TEXTURE, |(map, _)| map),
+                    depth_map.or(draw.relief.map(|(map, _)| map)).unwrap_or(WHITE_TEXTURE),
                     draw.emissive.unwrap_or(WHITE_TEXTURE),
                     WHITE_TEXTURE,
                 ],
@@ -2991,7 +3143,7 @@ impl Renderer {
                 normal_map: draw.normal.is_some(),
                 specular_map: draw.specular.is_some(),
                 emissive_map: draw.emissive.is_some(),
-                relief: draw.relief.map_or(0.0, |(_, aspect)| aspect.max(1e-3)),
+                relief,
                 eye: draw.eye,
                 falloff: draw.falloff,
                 reflection: draw.reflection,
@@ -3082,7 +3234,12 @@ impl Renderer {
                     .collect(),
             )),
             mirrors,
+            water_occlusion: RefCell::new(
+                (!water_planes.is_empty()).then(|| WaterOcclusion::new(gpu, water_planes.len())),
+            ),
+            water_planes,
             wind: scene.wind,
+            water_wind: scene.water_wind,
             probe_positions: scene
                 .probes
                 .iter()
@@ -3271,7 +3428,7 @@ impl Renderer {
 
     /// Upload the camera and light state used by the picking pass.
     pub(crate) fn write_camera(&self, gpu: &Gpu, scene: &GpuScene, view_proj: Mat4) {
-        self.prepare_camera(gpu, scene, view_proj, None);
+        self.prepare_camera(gpu, scene, view_proj, None, None);
     }
 
     /// Prepare camera, light and shadow state for the main pass and any mirror captures.
@@ -3280,6 +3437,7 @@ impl Renderer {
         gpu: &Gpu,
         scene: &GpuScene,
         view_proj: Mat4,
+        water: Option<(f32, &mirror::View)>,
         capture: Option<&mut Option<CameraUniform>>,
     ) -> Option<shadow::Fit> {
         let layers = self.layers.borrow();
@@ -3676,6 +3834,13 @@ impl Renderer {
         }) {
             camera.wind = [air.x, air.y, 1.0, elapsed];
         }
+        if let Some(wind) = scene.water_wind {
+            let (air, elapsed) = layers.wind.unwrap_or_else(|| (wind.velocity(f64::from(time)), time));
+            camera.water_wind = [air.x, air.y, f32::from(wind != crate::wind::Wind::CALM), elapsed];
+        }
+        if let Some(wind) = scene.wind.or(scene.water_wind) {
+            camera.wind_space = wind.spatial_params();
+        }
         camera.sky_up[3] = f32::from(self.foliage_backlight.get());
         camera.fog_params[3] = f32::from(self.cinematic_lighting.get());
         let exposure = if self.interior_exposure {
@@ -3700,6 +3865,15 @@ impl Renderer {
         } else {
             f32::from(u8::from(self.skin_scatter.get()))
         };
+        if let Some((height, view)) = water {
+            camera.water_reflection_vp = view.view_proj.to_cols_array_2d();
+            camera.water_reflection = [
+                height,
+                view.opacity,
+                view.size.0 as f32 / mirror::WATER_MAX_SIDE as f32,
+                view.size.1 as f32 / mirror::WATER_MAX_SIDE as f32,
+            ];
+        }
         gpu.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
         if let Some(capture) = capture {
@@ -4014,20 +4188,19 @@ impl Renderer {
         });
     }
 
-    /// The scene drawn into `color` with `set`'s pipelines. When `resolve` is given, `color` is a
-    /// multisampled target that is resolved into it.
+    /// A single-sampled reflection reuses this frame's lighting and shadow maps.
     #[allow(clippy::too_many_arguments)]
-    fn draw_mirror_capture(
+    fn draw_planar_capture(
         &self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         scene: &GpuScene,
-        panel: &MirrorPanel,
         view: &mirror::View,
-        target: &MirrorTarget,
+        target: &PlanarTarget,
         mut camera: CameraUniform,
         decals: &[wgpu::BindGroup],
         clear: Option<wgpu::Color>,
+        kind: ViewKind,
     ) {
         let vp = view.view_proj;
         let eye = eye_of(&vp);
@@ -4037,26 +4210,17 @@ impl Renderer {
             .normalize_or_zero()
             .extend(0.0)
             .to_array();
+        // Mark captures so they never sample themselves or run near-view terrain relief.
+        let water = matches!(kind, ViewKind::Water);
+        camera.water_reflection = [0.0, if water { -1.0 } else { -2.0 }, 0.0, 0.0];
         gpu.queue
             .write_buffer(&target.camera, 0, bytemuck::bytes_of(&camera));
         let width = view.size.0 as f32;
         let height = view.size.1 as f32;
-        let uniform = MirrorUniform {
-            view_proj: camera.view_proj,
-            viewport: [
-                width / mirror::MAX_SIDE as f32,
-                height / mirror::MAX_SIDE as f32,
-                view.opacity,
-                0.0,
-            ],
-        };
-        gpu.queue
-            .write_buffer(&target.uniform, 0, bytemuck::bytes_of(&uniform));
-
         let posed = scene.posed.borrow();
-        let lists = visible_draws(scene, &Frustum::new(vp), &vp, &posed, Some(panel.draw));
+        let lists = visible_draws(scene, &Frustum::new(vp), &vp, &posed, kind);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("mirror capture"),
+            label: Some(if water { "water reflection" } else { "mirror capture" }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target.color,
                 depth_slice: None,
@@ -4074,7 +4238,7 @@ impl Renderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes: self.timing.as_ref().filter(|_| water).map(GpuTiming::water_reflection),
             occlusion_query_set: None,
         });
         pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
@@ -4088,6 +4252,7 @@ impl Renderer {
             eye,
             decals,
             &self.default_decal,
+            &[],
             |_| false,
         );
     }
@@ -4114,9 +4279,9 @@ impl Renderer {
                 final_target.texture().height(),
             );
             let posed = scene.posed.borrow();
+            let eye = eye_of(&view_proj);
             let mut reflected = Vec::new();
             if clear.is_some() && self.mirror_layout.is_some() && !scene.mirrors.is_empty() {
-                let eye = eye_of(&view_proj);
                 for panel in &scene.mirrors {
                     let draw = &scene.draws[panel.draw];
                     let visible = if draw.local_bounds.is_some() {
@@ -4141,13 +4306,44 @@ impl Renderer {
                 reflected.sort_unstable_by(|a, b| b.1.coverage.total_cmp(&a.1.coverage));
                 reflected.truncate(mirror::MAX_VIEWS);
             }
+            let water_candidates: Vec<_> = if clear.is_some_and(|color| color.a >= 1.0)
+                && view_proj.row(3).truncate().length_squared() > 1e-8
+            {
+                scene.water_planes.iter().filter_map(|&index| {
+                    let draw = &scene.draws[index];
+                    let bounds = draw.world.get();
+                    let extent = bounds.max - bounds.min;
+                    if extent.z > 0.09 || extent.x.min(extent.y) < 0.4
+                        || !draw.drawn(&frustum, &posed)
+                    {
+                        return None;
+                    }
+                    let view = mirror::View::water(view_proj, eye, bounds, size)?;
+                    Some((index, bounds.center().z, view))
+                }).collect()
+            } else {
+                Vec::new()
+            };
+            let mut water_occlusion = scene.water_occlusion.borrow_mut();
+            if let Some(occlusion) = water_occlusion.as_mut() {
+                occlusion.poll(gpu);
+            }
+            let water_view = water_candidates.iter().filter(|(index, _, _)| {
+                water_occlusion.as_ref().is_none_or(|o| !o.visible.contains(&(*index, false)))
+            }).max_by(|a, b| a.2.coverage.total_cmp(&b.2.coverage)).map(|(_, height, view)| (*height, view));
+            let query_planes: Vec<_> = if water_occlusion.as_ref().is_some_and(|o| o.pending.is_none()) {
+                water_candidates.iter().take(WaterOcclusion::MAX_PLANES).map(|&(index, _, _)| index).collect()
+            } else {
+                Vec::new()
+            };
             let mut capture = None;
             let fit = profile::time("write camera", || {
                 self.prepare_camera(
                     gpu,
                     scene,
                     view_proj,
-                    (!reflected.is_empty()).then_some(&mut capture),
+                    water_view,
+                    (water_view.is_some() || !reflected.is_empty()).then_some(&mut capture),
                 )
             });
             let refraction_view = (self.refraction_enabled
@@ -4228,7 +4424,7 @@ impl Renderer {
                 }
             }
 
-            let lists = visible_draws(scene, &frustum, &view_proj, &posed, None);
+            let lists = visible_draws(scene, &frustum, &view_proj, &posed, ViewKind::Main);
             let decals = self.effect_textures.groups.borrow();
             let mut targets = self.mirror_targets.borrow_mut();
             if let Some(layout) = &self.mirror_layout {
@@ -4243,19 +4439,51 @@ impl Renderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("viewer"),
                 });
+            let mut water_target = self.water_target.borrow_mut();
+            let main_camera_group = if let (Some((_, view)), Some(camera)) = (water_view, capture) {
+                let target = water_target.get_or_insert_with(|| WaterTarget::new(self, gpu));
+                profile::time("water reflection encode", || {
+                    self.draw_planar_capture(
+                        gpu, &mut encoder, scene, view, &target.capture, camera, &decals,
+                        clear, ViewKind::Water,
+                    );
+                });
+                // Metal may return command-buffer timestamps for multiple passes. Keep the
+                // capture and the main pass separate when measuring.
+                if gpu_timing_wanted() && self.timing.is_some() {
+                    gpu.queue.submit(Some(encoder.finish()));
+                    encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("viewer after timed water reflection"),
+                    });
+                }
+                &target.main_group
+            } else {
+                &self.camera_group
+            };
+            profile::count("water reflection captures", u32::from(water_view.is_some()));
             if let Some(camera) = capture {
                 profile::time("mirror captures", || {
                     for ((panel, view), target) in reflected.iter().zip(targets.iter()) {
-                        self.draw_mirror_capture(
+                        let uniform = MirrorUniform {
+                            view_proj: view.view_proj.to_cols_array_2d(),
+                            viewport: [
+                                view.size.0 as f32 / mirror::MAX_SIDE as f32,
+                                view.size.1 as f32 / mirror::MAX_SIDE as f32,
+                                view.opacity,
+                                0.0,
+                            ],
+                        };
+                        gpu.queue.write_buffer(&target.uniform, 0, bytemuck::bytes_of(&uniform));
+                        self.draw_planar_capture(
                             gpu,
                             &mut encoder,
                             scene,
-                            panel,
                             view,
-                            target,
+                            &target.capture,
                             camera,
                             &decals,
                             clear,
+                            ViewKind::Mirror(panel.draw),
                         );
                     }
                 });
@@ -4287,18 +4515,19 @@ impl Renderer {
                         stencil_ops: None,
                     }),
                     timestamp_writes: self.timing.as_ref().map(GpuTiming::main),
-                    occlusion_query_set: None,
+                    occlusion_query_set: water_occlusion.as_ref().filter(|_| !query_planes.is_empty()).map(|o| &o.queries),
                 });
-                pass.set_bind_group(0, &self.camera_group, &[]);
+                pass.set_bind_group(0, main_camera_group, &[]);
                 pass.set_bind_group(2, &scene.palette_group, &[]);
                 let stats = draw_world(
                     &mut pass,
                     scene,
                     set,
                     &lists,
-                    eye_of(&view_proj),
+                    eye,
                     &decals,
                     &self.default_decal,
+                    &query_planes,
                     |pass| {
                         if let Some(pipeline) =
                             set.mirror.as_ref().filter(|_| !reflected.is_empty())
@@ -4339,6 +4568,9 @@ impl Renderer {
                     pass.draw(0..batch.count, 0..1);
                 }
             }
+            if let Some(occlusion) = water_occlusion.as_ref().filter(|_| !query_planes.is_empty()) {
+                occlusion.resolve(&mut encoder, query_planes.len());
+            }
             let mut refraction_start = None;
             if let Some(r) = frame {
                 if gpu_timing_wanted() && self.timing.is_some() {
@@ -4366,14 +4598,17 @@ impl Renderer {
             profile::time("main pass submit", || {
                 gpu.queue.submit(Some(encoder.finish()));
             });
+            if let Some(occlusion) = water_occlusion.as_mut().filter(|_| !query_planes.is_empty()) {
+                occlusion.request(query_planes);
+            }
             if let Some(start) = refraction_start {
                 let _ = gpu.device.poll(wgpu::PollType::wait());
                 profile::add("refraction synchronized", start.elapsed());
             }
             // The GPU times, when profiling: reading them waits for the GPU (see `GpuTiming::read`)
             if let (true, Some(timing)) = (gpu_timing_wanted(), self.timing.as_ref()) {
-                if let Some((main, shadow, refraction_ms, local_ms)) =
-                    timing.read(gpu, fit.is_some())
+                if let Some([main, shadow, refraction_ms, local_ms, water_ms]) =
+                    timing.read_all(gpu, fit.is_some())
                 {
                     profile::set_gpu(
                         main,
@@ -4390,6 +4625,9 @@ impl Renderer {
                         "gpu main",
                         std::time::Duration::from_secs_f64(main / 1000.0),
                     );
+                    if water_view.is_some() {
+                        profile::add("gpu water reflection", std::time::Duration::from_secs_f64(water_ms / 1000.0));
+                    }
                     if frame.is_some() {
                         profile::add(
                             "gpu refraction",
@@ -4619,16 +4857,39 @@ struct VisibleDraws {
     translucent: Vec<(f32, usize)>,
 }
 
+#[derive(Clone, Copy)]
+enum ViewKind {
+    Main,
+    Mirror(usize),
+    Water,
+}
+
 fn visible_draws(
     scene: &GpuScene,
     frustum: &Frustum,
     view_proj: &Mat4,
     posed: &PoseBounds,
-    skip: Option<usize>,
+    kind: ViewKind,
 ) -> VisibleDraws {
     let mut lists = VisibleDraws::default();
+    let cover_eye = scene.wind.filter(|wind| wind.traveling()).map(|_| eye_of(view_proj));
     for (index, draw) in scene.draws.iter().enumerate() {
-        if Some(index) == skip || !draw.drawn(frustum, posed) {
+        match kind {
+            ViewKind::Mirror(panel) if index == panel => continue,
+            // Water stays out of its own capture. Small effects and grass cards would
+            // mostly disappear in the ripple filter, so leave them out of this pass.
+            ViewKind::Water if draw.surface == Surface::Water || draw.surface.is_additive()
+                || draw.flags[2] == 5.0 => continue,
+            _ => {}
+        }
+        if let Some(eye) = cover_eye.filter(|_| draw.flags[2] == 5.0) {
+            let bounds = draw.world.get();
+            let closest = eye.clamp(bounds.min, bounds.max);
+            if closest.distance_squared(eye) >= crate::outdoors::COVER_DISTANCE.powi(2) {
+                continue;
+            }
+        }
+        if !draw.drawn(frustum, posed) {
             continue;
         }
         let centre = draw.state.get().transform.transform_point3(draw.centre);
@@ -4672,6 +4933,7 @@ fn draw_world(
     eye: Vec3,
     decals: &[wgpu::BindGroup],
     default_decal: &wgpu::BindGroup,
+    query_planes: &[usize],
     overlays: impl FnOnce(&mut wgpu::RenderPass<'_>) -> bool,
 ) -> DrawStats {
     let bind_decal = |pass: &mut wgpu::RenderPass<'_>, last: &mut Option<usize>, draw: &GpuDraw| {
@@ -4722,7 +4984,14 @@ fn draw_world(
                         stats.draws += 1;
                     }
                 } else {
+                    let query = query_planes.iter().position(|&index| index == i);
+                    if let Some(slot) = query {
+                        pass.begin_occlusion_query(slot as u32);
+                    }
                     bound.draw(pass, pipeline, draw);
+                    if query.is_some() {
+                        pass.end_occlusion_query();
+                    }
                     stats.draws += 1;
                 }
             }
@@ -5543,6 +5812,58 @@ mod tests {
     }
 
     #[test]
+    fn authored_material_relief_renders_without_mesh_tangents() {
+        let Ok(gpu) = headless() else { return };
+        let mut scene = triangle_scene(true);
+        let draw = &mut scene.draws[0];
+        for (vertex, uv) in draw
+            .vertices
+            .iter_mut()
+            .zip([[0.0, 1.0], [1.0, 1.0], [0.5, 0.0]])
+        {
+            vertex.uv0 = uv;
+            vertex.normal = [-1.0, 0.0, 0.0];
+        }
+        let map = scene.textures.len();
+        scene.textures.push(Texture {
+            name: "steps".into(),
+            width: 8,
+            height: 8,
+            rgba: [0, 0, 0, 255]
+                .repeat(4)
+                .into_iter()
+                .chain([255, 255, 255, 255].repeat(4))
+                .collect::<Vec<_>>()
+                .repeat(8),
+            compressed: None,
+        });
+        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let camera = Camera::orbit(Vec3::ZERO, 20.0, 0.0, 3.0, 1.0);
+        let capture = |scene: &Scene| {
+            let uploaded = renderer.upload(&gpu, scene);
+            renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 96, 96)
+                .unwrap()
+        };
+        let baseline = capture(&scene);
+        let draw = &mut scene.draws[0];
+        draw.relief = Some((map, 1.0));
+        draw.water[6] = [0.0, 0.0, 1.0, 1.0]; // The inactive row from the asset loader.
+        assert_eq!(baseline, capture(&scene));
+        let draw = &mut scene.draws[0];
+        draw.water[6] = [0.0, 1.0, -1.0, 0.0];
+        draw.water[7] = [0.0, 0.0, 1.0, 1.0];
+        let relieved = capture(&scene);
+        assert_eq!(baseline.get_pixel(0, 0), relieved.get_pixel(0, 0));
+        let darker = baseline
+            .pixels()
+            .zip(relieved.pixels())
+            .filter(|(a, b)| a[0].saturating_sub(b[0]) > 4)
+            .count();
+        assert!(darker > 100, "only {darker} pixels with recess shading");
+    }
+
+    #[test]
     fn contact_occlusion_uses_visible_geometry_with_and_without_msaa() {
         let Ok(gpu) = headless() else { return };
         let mut scene = triangle_scene(true);
@@ -5991,6 +6312,168 @@ mod tests {
         scene.draws[0].specular = Some(2);
         let Some(image) = render(&scene) else { return };
         assert_ne!(image.get_pixel(32, 32).0[..3], BACKGROUND[..3]);
+    }
+
+    #[test]
+    fn enhanced_water_lets_the_shallow_bed_show_through() {
+        let Ok(gpu) = headless() else { return };
+        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 65.0, 3.0, 1.0);
+        let mut scene = triangle_scene(true);
+        for vertex in &mut scene.draws[0].vertices {
+            let [_, y, z] = vertex.position;
+            vertex.position = [z, y, -0.01];
+        }
+        let mut water = scene.draws[0].clone();
+        water.surface = Surface::Water;
+        water.water[4] = [5.0, 1.0, 50.0, 1.0];
+        for vertex in &mut water.vertices {
+            vertex.position[2] = 0.0;
+            vertex.tangent = [1.0; 4];
+        }
+        scene.draws.push(water);
+        scene.lighting.sun_to = Vec3::Z;
+        scene.lighting.sun_color = Vec3::ONE;
+        let render_depth = |depth: f32| {
+            let mut scene = scene.clone();
+            crate::outdoors::prepare_water(
+                &mut scene, crate::wind::Wind::CALM, None, &mut |p| Some(p.z - depth), &mut |_| false,
+            );
+            assert_eq!(scene.water_depth.len(), 1);
+            assert!(scene.wind.is_none(), "enhanced water leaves ambient wind alone");
+            let uploaded = renderer.upload(&gpu, &scene);
+            let image = renderer.render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 64, 64).unwrap();
+            image.get_pixel(32, 32).0
+        };
+        let shallow = render_depth(0.09);
+        let deep = render_depth(3.2);
+        assert!(shallow[0] > deep[0] + 70, "shallow {shallow:?}, deep {deep:?}");
+    }
+
+    #[test]
+    fn shared_wind_bends_exposed_cover_and_leaves_sheltered_cover_still() {
+        let Ok(gpu) = headless() else { return };
+        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
+        let mut scene = triangle_scene(true);
+        scene.wind = Some(crate::wind::Wind::for_area("test_outdoor").with_traveling_gusts());
+        scene.lighting.ambient = Vec3::ONE;
+        let draw = &mut scene.draws[0];
+        draw.material = crate::outdoors::COVER_MATERIAL.into();
+        draw.cutout = true;
+        draw.fade = true;
+        draw.keep_near = true;
+        draw.lit = true;
+        draw.cast_shadow = false;
+        draw.vertices[2].uv1[0] = 0.60;
+        let changed_pixels = |scene: &Scene| {
+            let uploaded = renderer.upload(&gpu, scene);
+            let capture = |time| {
+                renderer.set_animation_time(Some(time));
+                renderer
+                    .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 96, 96)
+                    .unwrap()
+            };
+            capture(0.0)
+                .pixels()
+                .zip(capture(2.0).pixels())
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        assert!(changed_pixels(&scene) > 30);
+        scene.draws[0].vertices[2].uv1[0] = 0.0;
+        assert_eq!(changed_pixels(&scene), 0);
+    }
+
+    #[test]
+    fn live_water_reflects_the_scene_and_clips_underwater_geometry() {
+        let Ok(gpu) = headless() else { return };
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 18.0, 5.0, 1.0);
+        let mut scene = triangle_scene(true);
+        let object = scene.draws[0].clone();
+        let water = &mut scene.draws[0];
+        water.surface = Surface::Water;
+        water.cast_shadow = false;
+        water.water[4] = [1.0, 1.0, 50.0, 1.0];
+        for v in &mut water.vertices {
+            let [_, y, z] = v.position;
+            v.position = [z * 4.0, y * 4.0, 0.0];
+            v.tangent = [0.0, 0.0, 0.0, 1.0];
+        }
+        scene.lighting.sun_to = Vec3::Z;
+        for (height, color) in [(1.2, [255, 0, 0, 255]), (-1.3, [0, 255, 0, 255])] {
+            let mut draw = object.clone();
+            draw.transform = Mat4::from_translation(Vec3::Z * height);
+            draw.diffuse = scene.textures.len();
+            scene.textures.push(Texture {
+                name: format!("reflection test {height}"),
+                width: 1,
+                height: 1,
+                rgba: color.to_vec(),
+                compressed: None,
+            });
+            scene.draws.push(draw);
+        }
+        let render = |renderer: &Renderer| {
+            let uploaded = renderer.upload(&gpu, &scene);
+            renderer.render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 128, 128).unwrap()
+        };
+        renderer.live_water_reflections = false;
+        let baked = render(&renderer);
+        renderer.live_water_reflections = true;
+        let live = render(&renderer);
+        assert!(renderer.water_target.borrow().is_some(), "the water received a live capture");
+        let mut reflected = 0;
+        for (_, y, pixel) in live.enumerate_pixels() {
+            if y < 70 {
+                continue;
+            }
+            reflected += usize::from(pixel[0] > 45 && u16::from(pixel[0]) > 2 * u16::from(pixel[1]));
+            assert!(pixel[1].saturating_sub(pixel[0]) < 100, "submerged geometry leaked");
+        }
+        assert!(reflected > 40, "only {reflected} pixels reflect the red prop");
+        assert!(baked.enumerate_pixels().all(|(_, y, p)| y < 70 || p[0] <= 45));
+    }
+
+    #[test]
+    fn water_reflections_ignore_room_projection_boxes() {
+        let Ok(gpu) = headless() else { return };
+        let renderer = Renderer::create_with_material_reflections(&gpu, OFFSCREEN_FORMAT, 1, true);
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 20.0, 3.0, 1.0);
+        let mut scene = probe_scene(&[(Vec3::Y * 2.0, [0, 0, 0, 255])], [255; 4]);
+        scene.lighting.sun_to = Vec3::Z;
+        let water = &mut scene.draws[0];
+        water.surface = Surface::Water;
+        water.water[4] = [1.0, 1.0, 50.0, 1.0];
+        for vertex in &mut water.vertices {
+            let [_, y, z] = vertex.position;
+            vertex.position = [z, y, 0.0];
+            vertex.tangent = [0.0, 0.0, 0.0, 1.0];
+        }
+        let faces = &mut scene.probes[0].cube.as_mut().unwrap().faces;
+        for (face, channel) in [(0, 0), (3, 1)] {
+            for mip in &mut faces[face] {
+                for texel in mip.chunks_exact_mut(4) {
+                    texel[channel] = 255;
+                }
+            }
+        }
+        let pixel = |scene: &Scene| {
+            let uploaded = renderer.upload(&gpu, scene);
+            renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 64, 64)
+                .unwrap()
+                .get_pixel(32, 32)
+                .0
+        };
+        let angular = pixel(&scene);
+        scene.probes[0].room = Some(Aabb {
+            min: Vec3::new(-2.0, -0.5, -1.0),
+            max: Vec3::new(0.6, 3.0, 2.0),
+        });
+        assert!(angular[0] > 30 && angular[1] < 5, "{angular:?}");
+        assert_eq!(pixel(&scene), angular);
     }
 
     #[test]

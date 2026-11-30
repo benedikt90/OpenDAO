@@ -573,24 +573,71 @@ pub(crate) fn build_environment(
     area: &Area,
     world: Option<&World>,
 ) -> Result<BuiltScene> {
+    use viewer::outdoors;
     use viewer::wind::{self, Wind};
-    if !wind::enabled() {
+
+    let detail = outdoors::detail_enabled();
+    let water = outdoors::water_enabled();
+    if !wind::enabled() && !detail && !water {
         return builder.build();
     }
-    if area.skydome.is_empty() {
+    let outside = !area.skydome.is_empty();
+    if !outside && !water {
         return builder.build_with_wind(Some(Wind::CALM), &mut |_| true);
     }
     let existing = world.and_then(World::loaded_area_collision);
     let fallback = if existing.is_none() {
-        dragonage::physics::Collision::for_area(rm, area).ok()
+        use dragonage::physics::{Collision, NavGrid};
+        Collision::for_area(rm, area).ok().map(|mut collision| {
+            if water {
+                if let Some(grid) = aurora::filetype::from_extension("arl")
+                    .and_then(|ty| rm.get(&area.environment, ty).ok())
+                    .and_then(|raw| NavGrid::from_arl(&raw).ok().flatten())
+                {
+                    collision.set_terrain(&grid);
+                }
+            }
+            collision
+        })
     } else {
         None
     };
     let collision = existing.or(fallback.as_ref());
-    builder.build_with_wind(
-        Some(Wind::for_area(&area.environment)),
-        &mut |p| collision.is_some_and(|c| c.shelters_from_wind(p.to_array())),
-    )
+    let outdoor_wind = if outside { Wind::for_area(&area.environment) } else { Wind::CALM };
+    let air = if detail { outdoor_wind.with_traveling_gusts() } else { outdoor_wind };
+    let mut sheltered = |p: Vec3| !outside || collision.is_some_and(|c| c.shelters_from_wind(p.to_array()));
+    let foliage_wind = (wind::enabled() || detail).then_some(air);
+    let mut built = builder.build_with_wind(foliage_wind, &mut sheltered)?;
+    let mut exposed = |p| !sheltered(p);
+    let mut bed_at = |p: Vec3| {
+        collision?.floor_height(p.x, p.y, p.z + 0.04)
+    };
+    let extent = area.minimap.map(|(min, max)| ([min[0], min[1]], [max[0], max[1]]))
+        .filter(|(min, max)| min.iter().zip(max).all(|(a, b)| a.is_finite() && b.is_finite() && *a < *b));
+    if water {
+        let mut water_exposure = HashMap::default();
+        viewer::profile::time("water depth bake", || {
+            outdoors::prepare_water(&mut built.scene, air, extent, &mut bed_at, &mut |p| {
+                // Cache the roof test in world space. Water depth is sampled more finely.
+                let key = (p / 2.0).floor().as_ivec3();
+                *water_exposure.entry(key).or_insert_with(|| exposed(p))
+            });
+        });
+    }
+    if outside && detail {
+        let mut clear_floor = |p: Vec3| {
+            // A raised stone or building surface can cover the underlying terrain geometry.
+            collision.and_then(|c| {
+                let origin = (p + Vec3::Z * 0.32).to_array();
+                c.acoustic_surface(origin, [0.0, 0.0, -1.0], 0.50)
+            }).is_none_or(|(distance, _)| distance > 0.18)
+        };
+        viewer::profile::time("ambient detail bake", || {
+            let habitats = outdoors::prepare_cover(&mut built.scene, extent, &mut exposed, &mut clear_floor);
+            outdoors::prepare_insects(&mut built.scene, habitats, &mut bed_at, &mut exposed);
+        });
+    }
+    Ok(built)
 }
 
 /// An instance whose models are placed, until the scene is built.

@@ -18,6 +18,85 @@ use render::dds::PixelFormat;
 use render::dds_encode::encode_blocks;
 
 use crate::scene::{Compressed, Texture};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static RELIEF: AtomicBool = AtomicBool::new(false);
+
+pub fn set_relief_enabled(enabled: bool) {
+    RELIEF.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn relief_enabled() -> bool {
+    RELIEF.load(Ordering::Relaxed)
+}
+
+fn height_pixels(map: &Texture) -> (u32, u32, std::borrow::Cow<'_, [u8]>) {
+    if let Some((width, height, data, format)) = map.compressed.as_ref().and_then(|compressed| {
+        let level = (map.width.min(map.height) / 128).max(1).ilog2() as usize;
+        let data = compressed.mips.get(level)?;
+        let width = (map.width >> level).max(1);
+        let height = (map.height >> level).max(1);
+        Some((width, height, data, compressed.format))
+    }) {
+        let pixels = render::dds::decode_block_mip(format, width, height, data);
+        (width, height, std::borrow::Cow::Owned(pixels))
+    } else {
+        (map.width, map.height, map.pixels())
+    }
+}
+
+fn height_range(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    origin: [f32; 2],
+    span: [f32; 2],
+) -> Option<[f32; 2]> {
+    if width == 0 || height == 0 || pixels.len() != width as usize * height as usize * 4 {
+        return None;
+    }
+    let mut samples = [0u8; 256];
+    for (i, sample) in samples.iter_mut().enumerate() {
+        let u = origin[0] + ((i % 16) as f32 + 0.5) * span[0] / 16.0;
+        let v = origin[1] + ((i / 16) as f32 + 0.5) * span[1] / 16.0;
+        let at = (v * height as f32) as usize * width as usize + (u * width as f32) as usize;
+        *sample = pixels[at * 4];
+    }
+    samples.sort_unstable();
+    let range = samples[243] - samples[12];
+    (range >= 8).then(|| [f32::from(samples[12]) / 255.0, 255.0 / f32::from(range)])
+}
+
+/// The 5th percentile and inverse range to the 95th, or no signal for a flat placeholder.
+pub(crate) fn material_relief_levels(map: &Texture) -> Option<[f32; 2]> {
+    let (width, height, pixels) = height_pixels(map);
+    height_range(width, height, &pixels, [0.0; 2], [1.0; 2]).or_else(|| {
+        // Thin raised details can occupy less than 5% of a texture and disappear in its mips.
+        let base = map.pixels();
+        let (lo, hi) = base.chunks_exact(4).fold((255, 0), |(lo, hi), pixel| {
+            (lo.min(pixel[0]), hi.max(pixel[0]))
+        });
+        (hi > lo).then(|| [f32::from(lo) / 255.0, 255.0 / f32::from(hi - lo)])
+    })
+}
+
+/// Height palettes pack each material into its own range. Normalise each tile using
+/// its 5th and 95th percentiles, leaving flat entries out of the relief shader.
+pub(crate) fn relief_levels(map: &Texture) -> [[f32; 4]; 4] {
+    let (width, height, pixels) = height_pixels(map);
+    let mut levels = [[0.0; 4]; 4];
+    for tile in 0..8 {
+        let origin = [
+            (tile / 4) as f32 * 0.5 + 0.0625,
+            (tile % 4) as f32 * 0.25 + 0.03125,
+        ];
+        if let Some([low, inverse]) = height_range(width, height, &pixels, origin, [0.375, 0.1875]) {
+            levels[tile / 4][tile % 4] = low;
+            levels[2 + tile / 4][tile % 4] = inverse;
+        }
+    }
+    levels
+}
 
 /// The side of the baked texture.
 pub const BAKE_SIZE: u32 = 1024;
@@ -174,6 +253,20 @@ pub fn bake(
 mod tests {
     use super::*;
 
+    #[test]
+    fn material_relief_keeps_sparse_authored_height_and_ignores_flat_maps() {
+        let mut map = Texture {
+            name: "height".into(),
+            width: 16,
+            height: 16,
+            rgba: [64, 0, 255, 255].repeat(256),
+            compressed: None,
+        };
+        assert_eq!(material_relief_levels(&map), None);
+        map.rgba[0] = 192;
+        assert_eq!(material_relief_levels(&map), Some([64.0 / 255.0, 255.0 / 128.0]));
+    }
+
     /// A one-tile atlas with a checker, over a flat low map: the bake has the low map's mean and
     /// the checker's detail.
     #[test]
@@ -210,14 +303,16 @@ mod tests {
         assert!((mean - 128.0).abs() < 10.0, "mean {mean}");
         assert!(hi > 160 && lo < 100, "detail {lo}..{hi}");
         // No tile in the atlas: no bake.
-        assert!(bake(
-            "t",
-            &low,
-            (4, 4),
-            &[255u8, 255, 0, 255].repeat((w * h) as usize),
-            (w, h),
-            4.0
-        )
-        .is_none());
+        assert!(
+            bake(
+                "t",
+                &low,
+                (4, 4),
+                &[255u8, 255, 0, 255].repeat((w * h) as usize),
+                (w, h),
+                4.0
+            )
+            .is_none()
+        );
     }
 }

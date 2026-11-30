@@ -98,6 +98,10 @@ struct Camera {
     actor_shadow_projection: array<vec4<f32>, 16>,
     probe_rooms: array<array<vec4<f32>, 3>, 24>,
     wind: vec4<f32>,
+    wind_space: vec4<f32>,
+    water_wind: vec4<f32>,
+    water_reflection_vp: mat4x4<f32>,
+    water_reflection: vec4<f32>,
 }
 
 // The point lights' light on a directional-lit surface is scaled by this (a guess: the game's
@@ -189,6 +193,7 @@ const CARD_FADE_FAR: f32 = 14.0;
 @group(0) @binding(1) var shadow_maps: texture_depth_2d_array;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var local_shadow_maps: texture_depth_2d_array;
+@group(0) @binding(4) var water_reflection_tex: texture_2d<f32>;
 
 @group(1) @binding(0) var<uniform> object: Object;
 @group(1) @binding(1) var diffuse_tex: texture_2d<f32>;
@@ -261,6 +266,20 @@ fn room_vertex_falloff(world: vec3<f32>, normal: vec3<f32>) -> f32 {
     return object.falloff.w * x * x * (3.0 - 2.0 * x);
 }
 
+// Keep the world-space gust bands matched to Wind::gust_at for outdoor particles.
+fn gust_at(position: vec2<f32>) -> f32 {
+    if (camera.wind_space.w < 0.5) {
+        return 1.0;
+    }
+    let direction = camera.wind_space.xy;
+    let across = vec2<f32>(-direction.y, direction.x);
+    let phase = dot(position, direction * 0.24 + across * 0.072)
+        - camera.wind.w * 0.9 + camera.wind_space.z;
+    let wave = 0.5 + 0.5 * cos(phase);
+    let squared = wave * wave;
+    return 0.52 + 1.65 * squared * squared;
+}
+
 fn static_vertex(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     var world = object.model * vec4<f32>(v.position, 1.0);
@@ -271,7 +290,7 @@ fn static_vertex(v: VertexIn) -> VertexOut {
         var sway: vec2<f32>;
         if (camera.wind.z != 0.0) {
             let phase = v.uv1.y;
-            let flow = camera.wind.xy;
+            let flow = camera.wind.xy * gust_at(world.xy);
             let bend = 0.68 + 0.22 * sin(2.0 * camera.wind.w + phase);
             let flutter = 0.12 * sin(4.1 * camera.wind.w + phase * 3.0 + world.x + world.y);
             sway = flow * bend + vec2<f32>(-flow.y, flow.x) * flutter;
@@ -480,14 +499,41 @@ fn water(f: VertexOut) -> vec4<f32> {
     let layer1 = base * object.water[1].z + t * object.water[1].xy;
     let layer2 = base * object.water[2].z + t * object.water[2].xy;
     let weights = object.water[3].xyz;
-    let tilt = normal_offset(textureSample(diffuse_tex, tex_sampler, layer0)) * weights.x
+    var tilt = normal_offset(textureSample(diffuse_tex, tex_sampler, layer0)) * weights.x
         + normal_offset(textureSample(diffuse_tex, tex_sampler, layer1)) * weights.y
         + normal_offset(textureSample(diffuse_tex, tex_sampler, layer2)) * weights.z;
+    var bed = vec3<f32>(1.0, 0.0, 0.0);
+    var bed_weight = 0.0;
+    let enhanced = object.tflags.w > 0.0;
+    if (enhanced) {
+        let size = vec2<f32>(textureDimensions(mask_v_tex));
+        let inset = 0.5 / size;
+        let sample = textureSampleLevel(mask_v_tex, tex_sampler, clamp(f.uv1, inset, 1.0 - inset), 0.0);
+        bed = sample.rgb;
+        let edge = min(f.uv1, 1.0 - f.uv1) * size;
+        let coverage = smoothstep(0.0, 1.5, min(edge.x, edge.y));
+        bed_weight = coverage * smoothstep(0.15, 0.90, bed.b);
+        let speed = length(camera.water_wind.xy);
+        let direction = camera.water_wind.xy / max(1e-4, speed);
+        let across = vec2<f32>(-direction.y, direction.x);
+        // Offset two crossing wave trains with a slower wave, so ripples form patches
+        // rather than equally spaced lines. Keep the authored flow on rivers.
+        let t_wind = camera.water_wind.w;
+        let broad = sin(dot(f.world.xy, across * 0.84 + direction * 0.29) - t_wind * 0.56);
+        let wave1 = (direction + across * 0.38) * 0.935;
+        let wave2 = (direction - across * 0.66) * 0.835;
+        let phase1 = dot(f.world.xy, wave1 * 13.4) - t_wind * 4.2 + broad * 1.7;
+        let phase2 = dot(f.world.xy, wave2 * 9.1) - t_wind * 3.1 - broad * 1.1;
+        let aa = 1.0 - smoothstep(vec2<f32>(0.75), vec2<f32>(3.14159), fwidth(vec2<f32>(phase1, phase2)));
+        let exposure = mix(camera.water_wind.z, bed.g, coverage * sample.a);
+        let breeze = exposure * speed * gust_at(f.world.xy);
+        tilt += vec3<f32>(breeze * (wave1 * sin(phase1) * 0.078 * aa.x + wave2 * sin(phase2) * 0.052 * aa.y), 0.0);
+    }
     // The game's sum is the up vector, counted three times, plus the tilt, normalised. It scales the
     // tilt by the square root of the validated vertex alpha (one when unavailable).
     let n = normalize(vec3<f32>(0.0, 0.0, 3.0) + tilt * sqrt(f.water_color.a));
 
-    let view = normalize(camera.view_dir.xyz);
+    let view = normalize(select(camera.view_dir.xyz, camera.eye.xyz - f.world, enhanced));
     let sun = normalize(camera.sun_to.xyz);
     let ndv = dot(n, view);
     let wp = object.water[4];
@@ -506,10 +552,30 @@ fn water(f: VertexOut) -> vec4<f32> {
     }
     // The reflected cube map of the nearest probe (`water0.psh`: `texld smpCubemap0` along the
     // reflection), else the sky gradient that stands in for it.
-    var sky = reflected_sky(reflected);
-    let probe_index = u32(object.probe.x + 0.5);
-    if (probe_index > 0u) {
-        sky = sample_probe(f.world, reflected, probe_index - 1u, 0.0);
+    var sky = vec3<f32>(0.0);
+    var live_weight = 0.0;
+    if (camera.water_reflection.y > 0.0 && abs(f.world.z - camera.water_reflection.x) < 0.07) {
+        let p = camera.water_reflection_vp * vec4<f32>(f.world, 1.0);
+        let projected = (p.xy / max(p.w, 1e-4)) * vec2<f32>(0.5, -0.5) + 0.5;
+        let uv = projected + n.xy * vec2<f32>(0.075, -0.075);
+        let edge = min(uv, 1.0 - uv);
+        live_weight = smoothstep(0.0, 0.035, min(edge.x, edge.y)) * camera.water_reflection.y;
+        if (live_weight > 0.0) {
+            let viewport = camera.water_reflection.zw;
+            let half_texel = 0.5 / vec2<f32>(textureDimensions(water_reflection_tex));
+            let lookup = clamp(uv * viewport, half_texel, viewport - half_texel);
+            sky = decode(textureSampleLevel(water_reflection_tex, probe_sampler, lookup, 0.0).rgb);
+        }
+    }
+    if (live_weight < 1.0) {
+        var baked = reflected_sky(reflected);
+        let probe_index = u32(object.probe.x + 0.5);
+        if (probe_index > 0u) {
+            // Water spans multiple layouts, so read the probe in angular coordinates.
+            let lod = select(0.0, 0.75, enhanced);
+            baked = decode(textureSampleLevel(probe_cubes, probe_sampler, reflected, probe_index - 1u, lod).rgb);
+        }
+        sky = mix(baked, sky, live_weight);
     }
     let reflection = min(
         wp.y * (sky + camera.sun_color.rgb * spec),
@@ -519,7 +585,17 @@ fn water(f: VertexOut) -> vec4<f32> {
     let lit = vec3<f32>(0.75) + camera.sun_color.rgb * (0.6 * max(ndl, 0.0));
     let body = WATER_BODY * lit * f.water_color.rgb;
     let color = mix(body, reflection, fresnel);
-    var alpha = clamp(mix(pow(f.water_color.a, wp.w), 1.0, fresnel), 0.0, 1.0);
+    let alpha = clamp(mix(pow(f.water_color.a, wp.w), 1.0, fresnel), 0.0, 1.0);
+    var authored = vec4<f32>(color * alpha, alpha);
+    var filtered = authored;
+    if (bed_weight > 0.0) {
+        // Keep the background contribution to the blend: near the bank most light comes
+        // from the bed. A longer path through the water increases absorption.
+        let optical_depth = 4.0 * bed.r / max(0.33, abs(ndv));
+        let absorption = 1.0 - exp(-optical_depth * 1.42);
+        let water_body = (1.0 - fresnel) * absorption;
+        filtered = vec4<f32>(body * water_body + reflection * fresnel, water_body + fresnel);
+    }
     if (flowing) {
         // `waterflowing0.psh`: two scrolled foam layers (`mml_tDecal`, kept in the normal slot) are
         // added where both are opaque, the sum is weighted by the water mask's alpha
@@ -531,10 +607,17 @@ fn water(f: VertexOut) -> vec4<f32> {
         let mask = textureSample(specular_tex, tex_sampler, base * object.water[7].zw + t * object.water[7].xy).a;
         let lit_color = color + (foam_a.rgb + foam_b.rgb) * foam_alpha;
         let weight = clamp(0.5 * (1.0 + max(1.0, foam_alpha)) * mask, 0.0, 1.0);
-        alpha = max(object.water[3].w, weight);
-        return finish(lit_color * weight, SURFACE_WATER, distance(f.world, camera.eye.xyz), alpha);
+        let river_alpha = max(object.water[3].w, weight);
+        authored = vec4<f32>(lit_color * weight * river_alpha, river_alpha);
+        if (bed_weight > 0.0) {
+            let foam = clamp(foam_alpha * weight, 0.0, 1.0);
+            let clarity = river_alpha * (1.0 - foam);
+            filtered = vec4<f32>(filtered.rgb * clarity + (foam_a.rgb + foam_b.rgb) * 0.5 * foam,
+                                 filtered.a * clarity + foam);
+        }
     }
-    return finish(color, SURFACE_WATER, distance(f.world, camera.eye.xyz), alpha);
+    let result = mix(authored, filtered, bed_weight);
+    return finish(result.rgb / max(result.a, 1e-4), SURFACE_WATER, distance(f.world, camera.eye.xyz), result.a);
 }
 
 // Whether a fading card is dithered out at this fragment. The card is kept where the threshold of
@@ -867,6 +950,7 @@ struct TerrainTexel {
     normal_xy: vec2<f32>,
     // rgb: the specular colour of the tiles weighted by the masks, a: the glossiness.
     spec: vec4<f32>,
+    cavity: f32,
 }
 
 // The weight of tile `k` in the masks A (tiles 0 to 3) and A2 (4 to 7).
@@ -877,6 +961,45 @@ fn terrain_weight(k: u32, a: vec4<f32>, a2: vec4<f32>) -> f32 {
     return a2[k - 4u];
 }
 
+struct HeightField {
+    base: vec2<f32>,
+    scale: vec2<f32>,
+    dx: vec2<f32>,
+    dy: vec2<f32>,
+    levels: vec2<f32>,
+    tiled: bool,
+}
+
+fn relief_height(map: texture_2d<f32>, uv: vec2<f32>, field: HeightField) -> f32 {
+    let coord = select(uv, fract(uv), field.tiled) * field.scale + field.base;
+    let height = textureSampleGrad(map, tex_sampler, coord, field.dx, field.dy).r;
+    return clamp((height - field.levels.x) * field.levels.y, 0.0, 1.0);
+}
+
+// Intersect the view ray with the authored height channel, interpolating the crossing.
+fn trace_relief(
+    map: texture_2d<f32>, uv: vec2<f32>, ray: vec2<f32>, field: HeightField,
+) -> vec3<f32> {
+    var surface = 1.0;
+    var height = relief_height(map, uv + ray * 0.5, field);
+    if (height >= 1.0 || dot(ray, ray) < 1e-10) {
+        return vec3<f32>(uv + ray * (height - 0.5), height);
+    }
+    for (var i = 0; i < 4; i++) {
+        let next_surface = surface - 0.25;
+        let next_height = relief_height(map, uv + ray * (next_surface - 0.5), field);
+        if (next_surface <= next_height) {
+            let before = surface - height;
+            let after = next_height - next_surface;
+            let hit = mix(surface, next_surface, before / max(before + after, 1e-5));
+            return vec3<f32>(uv + ray * (hit - 0.5), hit);
+        }
+        surface = next_surface;
+        height = next_height;
+    }
+    return vec3<f32>(uv - ray * 0.5, height);
+}
+
 // The terrain's palette blend, as `terrain1.psh` forms it (decoded from the bytecode, see NOTES).
 // The mask V holds three tile codes per texel, one per channel, a code being `2k / 15` for the tile
 // `k` of the atlas (a 4-bit value `2k`; the shader takes it within 1/16 of that). The masks A and A2
@@ -885,7 +1008,8 @@ fn terrain_weight(k: u32, a: vec4<f32>, a2: vec4<f32>) -> f32 {
 // piece, from the piece's first texture coordinates. The albedo, the normal map's x and y (DXT5nm)
 // and the specular are blended with those weights. The code mask is read unfiltered: a filtered
 // code is not a tile.
-fn terrain_blend(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, detail: bool) -> TerrainTexel {
+fn terrain_blend(f: VertexOut, dx: vec2<f32>, dy: vec2<f32>, detail: bool) -> TerrainTexel {
+    let uv = f.uv0;
     let size = vec2<f32>(textureDimensions(mask_v_tex));
     let at = vec2<i32>(clamp(floor(uv * size), vec2<f32>(0.0), size - 1.0));
     let code = textureLoad(mask_v_tex, at, 0).rgb;
@@ -909,13 +1033,49 @@ fn terrain_blend(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, detail: bool) -> T
     }
     var albedo = vec4<f32>(0.0);
     var nxy = vec2<f32>(0.0);
+    var cavity = 1.0;
+    var view_ray = vec2<f32>(0.0);
+    var near = 0.0;
+    let mixed_relief = object.water[7].y > 0.5;
+    if (object.water[7].x > 0.5 && f.depth < 20.0 && camera.water_reflection.y >= 0.0) {
+        let n = normalize(f.normal);
+        let tangent = f.tangent.xyz - n * dot(n, f.tangent.xyz);
+        if (dot(tangent, tangent) > 1e-6) {
+            let t = normalize(tangent);
+            let b = cross(n, t) * f.tangent.w;
+            let v = normalize(camera.eye.xyz - f.world);
+            view_ray = vec2<f32>(dot(v, t), dot(v, b)) / max(dot(v, n), 0.20);
+            near = 1.0 - smoothstep(10.0, 20.0, f.depth);
+        }
+    }
     for (var i = 0; i < 3; i++) {
         let k = tiles[i];
         let scale = object.terrain[k / 4u][k % 4u];
         let cell = vec2<f32>(f32(k / 4u), f32(k % 4u));
-        let tile_uv = fract(uv * scale) * PALETTE_TILE + cell * PALETTE_CELL + PALETTE_ORIGIN;
+        let base = cell * PALETTE_CELL + PALETTE_ORIGIN;
+        var tile = uv * scale;
         let gx = dx * (scale * PALETTE_TILE);
         let gy = dy * (scale * PALETTE_TILE);
+        if (near > 0.0 && weights[i] > select(0.50, 0.02, mixed_relief)) {
+            let depth = object.water[k / 4u][k % 4u];
+            let levels = vec2<f32>(object.water[2u + k / 4u][k % 4u], object.water[4u + k / 4u][k % 4u]);
+            if (depth > 0.0 && levels.y > 0.0) {
+                let strength = near * select(smoothstep(0.50, 0.85, weights[i]),
+                    smoothstep(0.02, 0.40, weights[i]), mixed_relief);
+                // Keep the authored amplitude. Normalising the height signal improves
+                // the mortar contrast, but should not turn small rocks into deep steps.
+                let ray = view_ray * (depth * scale / levels.y);
+                let field = HeightField(base, PALETTE_TILE, gx, gy, levels, true);
+                let out = trace_relief(specular_tex, tile,
+                    strength * clamp(ray, vec2<f32>(-0.065), vec2<f32>(0.065)), field);
+                tile = out.xy;
+                // Recesses receive less diffuse light. The same mask tap keeps the mortar
+                // shading in phase with the displaced colour and normal.
+                let share = select(1.0, weights[i], mixed_relief);
+                cavity -= share * 0.24 * strength * (1.0 - smoothstep(0.10, 0.58, out.z));
+            }
+        }
+        let tile_uv = fract(tile) * PALETTE_TILE + base;
         albedo += weights[i] * textureSampleGrad(diffuse_tex, tex_sampler, tile_uv, gx, gy);
         if (detail && object.ids.z == 1u) {
             let n = textureSampleGrad(normal_tex, tex_sampler, tile_uv, gx, gy);
@@ -930,6 +1090,7 @@ fn terrain_blend(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, detail: bool) -> T
     out.albedo = albedo;
     out.normal_xy = select(vec2<f32>(0.0), nxy * 2.0 - 1.0, detail && object.ids.z == 1u);
     out.spec = spec;
+    out.cavity = cavity;
     return out;
 }
 
@@ -1109,6 +1270,65 @@ fn relief_uv(f: VertexOut) -> vec2<f32> {
     return uv;
 }
 
+// Some static vertex declarations omit a tangent. Reconstruct it from the UV and
+// position gradients, including the handedness of mirrored charts.
+fn relief_tangent(f: VertexOut, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    let world_dx = dpdx(f.world);
+    let world_dy = dpdy(f.world);
+    let n = normalize(f.normal);
+    let tangent = f.tangent.xyz - n * dot(n, f.tangent.xyz);
+    if (dot(tangent, tangent) > 1e-12 && abs(f.tangent.w) > 0.5) {
+        return f.tangent;
+    }
+    let determinant = dx.x * dy.y - dx.y * dy.x;
+    let u = (world_dx * dy.y - world_dy * dx.y) * sign(determinant);
+    let v = (world_dy * dx.x - world_dx * dy.x) * sign(determinant);
+    let t = u - n * dot(n, u);
+    if (dot(t, t) <= 1e-20 || dot(v, v) <= 1e-20) {
+        return vec4<f32>(0.0);
+    }
+    let tn = normalize(t);
+    return vec4<f32>(tn, select(-1.0, 1.0, dot(cross(n, tn), v) >= 0.0));
+}
+
+fn material_surface_relief(f: VertexOut, tangent: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+    if (f.depth >= 14.0 || camera.water_reflection.y < 0.0) {
+        return vec3<f32>(f.uv0, 1.0);
+    }
+    let n = normalize(f.normal);
+    let to_eye = normalize(camera.eye.xyz - f.world);
+    let near = 1.0 - smoothstep(6.0, 14.0, f.depth);
+    let levels = object.water[6].xy;
+    var ray = vec2<f32>(0.0);
+    if (abs(tangent.w) > 0.5) {
+        let t = normalize(tangent.xyz - n * dot(n, tangent.xyz));
+        let b = cross(n, t) * tangent.w;
+        let view_ray = vec2<f32>(dot(to_eye, t), dot(to_eye, b) * object.tflags.w);
+        ray = view_ray * (0.075 / (levels.y * max(dot(to_eye, n), 0.2)));
+        ray = clamp(ray, vec2<f32>(-0.045), vec2<f32>(0.045)) * near;
+        let bounds = object.water[7];
+        let edge = max(min(f.uv0 - bounds.xy, bounds.zw - f.uv0), vec2<f32>(0.0));
+        let fade = clamp(edge / max(abs(ray), vec2<f32>(1e-5)), vec2<f32>(0.0), vec2<f32>(1.0));
+        ray *= min(fade.x, fade.y);
+    }
+    let field = HeightField(vec2<f32>(0.0), vec2<f32>(1.0), dx, dy, levels, false);
+    let hit = trace_relief(mask_v_tex, f.uv0, ray, field);
+    let contrast = smoothstep(1.0 / 255.0, 24.0 / 255.0, 1.0 / levels.y);
+    let cavity = 1.0 - 0.24 * near * contrast * (1.0 - smoothstep(0.10, 0.58, hit.z));
+    return vec3<f32>(hit.xy, cavity);
+}
+
+// A ray crossing can jump in UV space. Sample the same mip as the original
+// surface footprint so the displaced material maps stay aligned.
+fn sample_surface(
+    map: texture_2d<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, relief: bool,
+) -> vec4<f32> {
+    if (relief) {
+        return textureSampleGrad(map, tex_sampler, uv, dx, dy);
+    }
+    return textureSample(map, tex_sampler, uv);
+}
+
 // All geometry passes interpret coverage with the same material reference.
 fn coverage(alpha: f32, uv: vec2<f32>) -> f32 {
     // Hair0 and Hair0_Pass1 both sample the same packed DDS blue channel;
@@ -1155,6 +1375,13 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
     // Derivatives of the first texture coordinates, taken where every fragment reaches them.
     let duv_dx = dpdx(f.uv0);
     let duv_dy = dpdy(f.uv0);
+    let is_terrain = object.tflags.x > 0.5;
+    let authored_relief = !is_terrain && object.tflags.w > 0.0 && object.tflags.w != 1024.0
+        && object.water[6].z < 0.0 && surface != 11u && surface != 12u && surface != SURFACE_WATER;
+    var tangent = f.tangent;
+    if (authored_relief) {
+        tangent = relief_tangent(f, duv_dx, duv_dy);
+    }
     // The CPU computes a smoothed one-ring concavity in inverse model metres, stored in the
     // unused lightmap coordinate of face meshes. Interpolation avoids triangle-edge discontinuities.
     var face_indirect = 1.0;
@@ -1176,6 +1403,16 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
     if (surface == SURFACE_WATER) {
         return water(f);
     }
+    if (object.flags.z == 5.0) {
+        let distance = length(f.world - camera.eye.xyz);
+        let off = smoothstep(23.0, 36.0, distance);
+        // Use the same ordered coverage as vegetation cards, with a far fade for short grass.
+        let p = vec2<u32>(f.clip.xy) % 4u;
+        let bayer = array<f32, 16>(0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+        if (off > (bayer[p.y * 4u + p.x] + 0.5) / 16.0) {
+            discard;
+        }
+    }
     if (surface == SURFACE_SKY_SHADER) {
         return sky_dome(f);
     }
@@ -1183,17 +1420,27 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         return clouds(f);
     }
 
-    let uv_main = relief_uv(f);
-    let is_terrain = object.tflags.x > 0.5;
+    var uv_main = f.uv0;
+    var cavity = 1.0;
+    if (authored_relief) {
+        let relief = material_surface_relief(f, tangent, duv_dx, duv_dy);
+        uv_main = relief.xy;
+        cavity = relief.z;
+    } else if (!is_terrain) {
+        uv_main = relief_uv(f);
+    }
     var terrain: TerrainTexel;
     var texel: vec4<f32>;
     if (is_terrain) {
         // The low-LOD terrain shader (the `sm2_terrain` variants without the normal map) takes over beyond
         // TERRAIN_LOW_LOD metres: the tiles' normal maps are not blended there (GUESSED switch distance)
-        terrain = terrain_blend(f.uv0, duv_dx, duv_dy, f.depth < TERRAIN_LOW_LOD);
+        terrain = terrain_blend(f, duv_dx, duv_dy, f.depth < TERRAIN_LOW_LOD);
         texel = vec4<f32>(terrain.albedo.rgb, 1.0);
     } else {
-        texel = textureSample(diffuse_tex, tex_sampler, uv_main);
+        texel = sample_surface(diffuse_tex, uv_main, duv_dx, duv_dy, authored_relief);
+        if (authored_relief && object.flags.z > 0.5) {
+            texel.a = textureSampleGrad(diffuse_tex, tex_sampler, f.uv0, duv_dx, duv_dy).a;
+        }
     }
     texel.a = coverage(texel.a, uv_main);
     // z: alpha-tested cards (tree and grass cards, see trees.rs) and punch-through materials. Only the
@@ -1207,7 +1454,7 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    var color = decode(texel.rgb);
+    var color = decode(texel.rgb) * cavity;
     if ((surface == 11u || surface == 12u) && (object.ids.w & 1u) != 0u) {
         // hair0.psh: the packed green channel interpolates DiffuseB and
         // DiffuseR; tiled tint noise adds DiffuseG. It does not use packed RGB
@@ -1237,7 +1484,8 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             if (is_terrain) {
                 n = mapped_normal_xy(n, f.tangent, terrain.normal_xy);
             } else if (object.ids.z == 1u) {
-                n = mapped_normal(n, f.tangent, textureSample(normal_tex, tex_sampler, uv_main));
+                let normal = sample_surface(normal_tex, uv_main, duv_dx, duv_dy, authored_relief);
+                n = mapped_normal(n, tangent, normal);
             }
         }
         // A terrain's normals face the sun consistently, and `terrain1.psh` clamps N.L.
@@ -1290,7 +1538,8 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             // static1.psh gates every point light on nonnegative N.L, including the
             // unmasked dynamic light. A light behind the shading normal contributes nothing.
             if ((object.ids.w & 1u) != 0u) {
-                let room = room_lights(f, n, textureSample(specular_tex, tex_sampler, uv_main), s, lm.a);
+                let spec = sample_surface(specular_tex, uv_main, duv_dx, duv_dy, authored_relief);
+                let room = room_lights(f, n, spec, s, lm.a);
                 dyn_light = room.diffuse;
                 shine = room.shine;
             } else {
@@ -1379,7 +1628,15 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             shine = (camera.sun_color.rgb * (3.0 * glint) + cube) * terrain.spec.rgb * terrain.albedo.a
                 * ((0.25 + 0.75 * s * lm.a) * fade);
         }
-        lit = highlight(color * irradiance + shine);
+        lit = highlight(color * irradiance * select(1.0, terrain.cavity, is_terrain) + shine);
+    } else if (object.flags.z == 5.0) {
+        // Short blades still receive sky fill in the shade. Shadow the direct term
+        // independently so their tips stay visible over the baked terrain below.
+        let sun = camera.sun_color.rgb;
+        let direct = max(camera.sun_to.z, 0.0) * sun_visibility(f.world);
+        let sky_fill = mix(0.24, 0.38, 1.0 - f.uv0.y);
+        let ambient = max(camera.ambient.rgb, sky_fill * sun);
+        lit = highlight(color * min(ambient + sun * direct, vec3<f32>(1.0)));
     } else if (object.flags.x > 0.5 && object.flags.z > 1.5) {
         // The shipped SpeedTree frond/billboard programs use directional light
         // plus an additive colour constant, not the character probe or the
@@ -1393,7 +1650,8 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
     } else if (object.flags.x > 0.5) {
         var n = normalize(f.normal);
         if (object.ids.z == 1u && surface != 11u && surface != 12u) {
-            n = mapped_normal(n, f.tangent, textureSample(normal_tex, tex_sampler, uv_main));
+            let normal = sample_surface(normal_tex, uv_main, duv_dx, duv_dy, authored_relief);
+            n = mapped_normal(n, tangent, normal);
         }
         remote_normal = n;
         let is_hair = surface == 11u || surface == 12u;
@@ -1424,7 +1682,8 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             let sun = camera.char_sun.rgb * select(max(sun_ndl, 0.0), max(0.75 * sun_ndl + 0.25, 0.0), is_hair);
             var spec = vec3<f32>(0.0);
             if ((object.ids.w & 1u) == 1u && surface != 11u && surface != 12u) {
-                spec = character_specular(f, n, textureSample(specular_tex, tex_sampler, uv_main));
+                let texel = sample_surface(specular_tex, uv_main, duv_dx, duv_dy, authored_relief);
+                spec = character_specular(f, n, texel);
             }
             var diffuse_light = (ambient + camera.ambient.rgb) * face_indirect + sun;
             // Diagnostic isolation: leave direct sun, point lights and specular reflections intact.
@@ -1993,12 +2252,14 @@ fn partition_visibility(world: vec3<f32>, layer: u32) -> f32 {
     // and c34.xy) at weight 0.25 (`c30.y`). The near map (s7) has a fifth offset, c34.zw, in its blurred
     // channel (pass 460).
     let count = select(5, 4, layer == 1u);
+    // The lower-resolution water capture and ripple sampling already filter these edges.
+    let capture_count = select(count, 1, camera.water_reflection.y == -1.0);
     var lit = 0.0;
     // The recorded offsets have an unknown reference map size. Treat them as a
     // 1024-texel kernel so higher-resolution maps sharpen rather than keeping a
     // constant world-space blur. Indoor multi-actor projection retains its own scale.
     let outdoor_scale = 1024.0 / f32(textureDimensions(shadow_maps).x);
-    for (var i = 0; i < count; i++) {
+    for (var i = 0; i < capture_count; i++) {
         let tap = taps[i] * select(outdoor_scale, 0.2, camera.shadow_params.x > 2.5);
         let sample = textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + tap, layer, p.z);
         if (camera.shadow_params.x > 1.5) {
@@ -2012,7 +2273,7 @@ fn partition_visibility(world: vec3<f32>, layer: u32) -> f32 {
             lit += sample;
         }
     }
-    return lit / f32(count);
+    return lit / f32(capture_count);
 }
 
 fn sun_visibility(world: vec3<f32>) -> f32 {

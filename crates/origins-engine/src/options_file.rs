@@ -22,6 +22,11 @@ use crate::keymap;
 
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+const AMBIENT_DETAIL: &str = "VideoOptions.AmbientDetail";
+const ENHANCED_WATER: &str = "VideoOptions.EnhancedWater";
+const LIVE_WATER_REFLECTIONS: &str = "VideoOptions.LiveWaterReflections";
+const TERRAIN_RELIEF: &str = "VideoOptions.TerrainRelief";
+const MATERIAL_RELIEF: &str = "VideoOptions.MaterialRelief";
 const AMBIENT_WIND: &str = "VideoOptions.AmbientWind";
 const MATERIAL_REFLECTIONS: &str = "VideoOptions.MaterialReflections";
 
@@ -89,7 +94,7 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
         .filter_map(|line| {
             let (key, value) = line.split_once('=')?;
             let key = key.trim();
-            (matches!(key, DYNAMIC_REVERB | MATERIAL_REFLECTIONS | AMBIENT_WIND) || gui_options::is_option(key))
+            (matches!(key, DYNAMIC_REVERB | MATERIAL_REFLECTIONS | AMBIENT_WIND | AMBIENT_DETAIL | ENHANCED_WATER | LIVE_WATER_REFLECTIONS | TERRAIN_RELIEF | MATERIAL_RELIEF) || gui_options::is_option(key))
                 .then(|| (key.to_string(), value.trim().to_string()))
         })
         .collect()
@@ -230,9 +235,18 @@ pub fn saved_graphics_detail() -> i32 {
 /// fresh profile filters bilinearly and without anisotropy, as the exe does). `ForceLowSettings` also turns the shadows off.
 pub fn apply_render_options() {
     viewer::wind::set_enabled(flag(AMBIENT_WIND, false));
+    viewer::outdoors::set_enabled(
+        flag(AMBIENT_DETAIL, false) && !force_low_settings(),
+        flag(ENHANCED_WATER, false) && !force_low_settings(),
+    );
     viewer::gpu::set_material_reflections(
         flag(MATERIAL_REFLECTIONS, false) && !force_low_settings(),
     );
+    viewer::gpu::set_live_water_reflections(
+        flag(LIVE_WATER_REFLECTIONS, false) && !force_low_settings(),
+    );
+    viewer::terrain::set_relief_enabled(flag(TERRAIN_RELIEF, false) && !force_low_settings());
+    viewer::assets::set_material_relief_enabled(flag(MATERIAL_RELIEF, false) && !force_low_settings());
     viewer::shadow::set_enabled(flag("VideoOptions.EnableShadows", true) && !force_low_settings());
     viewer::gpu::set_texture_filtering(
         value("VideoOptions.AnisotropicFilteringLevel").map_or(0, |n| n.round().max(0.0) as u32),
@@ -747,7 +761,7 @@ mod tests {
 
     #[test]
     fn a_changed_option_is_written_and_read_back() {
-        let config = "volume_music = 0.5\nGameOptions.DifficultyLevel = 1\nAudioOptions.DynamicReverb = 1\nVideoOptions.MaterialReflections = 1\nVideoOptions.AmbientWind = 1\n";
+        let config = "volume_music = 0.5\nGameOptions.DifficultyLevel = 1\nAudioOptions.DynamicReverb = 1\nVideoOptions.MaterialReflections = 1\nVideoOptions.AmbientWind = 1\nVideoOptions.AmbientDetail = 1\nVideoOptions.EnhancedWater = 1\nVideoOptions.LiveWaterReflections = 1\nVideoOptions.TerrainRelief = 1\nVideoOptions.MaterialRelief = 1\n";
         let text = with_option(config, "GameOptions.DifficultyLevel", "2");
         let text = with_option(&text, "AudioOptions.MusicVolume", "4");
         // The new value is read back, the old line is replaced and not duplicated
@@ -758,6 +772,11 @@ mod tests {
                 (DYNAMIC_REVERB.to_string(), "1".to_string()),
                 (MATERIAL_REFLECTIONS.to_string(), "1".to_string()),
                 (AMBIENT_WIND.to_string(), "1".to_string()),
+                (AMBIENT_DETAIL.to_string(), "1".to_string()),
+                (ENHANCED_WATER.to_string(), "1".to_string()),
+                (LIVE_WATER_REFLECTIONS.to_string(), "1".to_string()),
+                (TERRAIN_RELIEF.to_string(), "1".to_string()),
+                (MATERIAL_RELIEF.to_string(), "1".to_string()),
                 ("AudioOptions.MusicVolume".to_string(), "4".to_string()),
             ]
         );

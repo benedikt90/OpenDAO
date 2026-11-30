@@ -748,6 +748,10 @@ pub struct Scene {
     /// The optional shared area wind and its exposed broadleaf source points.
     pub wind: Option<crate::wind::Wind>,
     pub wind_leaves: Option<crate::wind::Leaves>,
+    /// Baked depth and exposure texture indices for enhanced water draws.
+    pub(crate) water_depth: std::collections::HashMap<usize, usize>,
+    /// Ripple wind can be enabled independently of ambient vegetation and particles.
+    pub(crate) water_wind: Option<crate::wind::Wind>,
     /// Bind-pose triangles of placed refraction meshes. Their texture indices address `textures`.
     pub distortion_meshes: Vec<crate::particles::ParticleBatch>,
     /// Skin palette: one matrix per bone of every skinned model, `world_anim(bone) *
@@ -797,6 +801,8 @@ impl Clone for Scene {
             emitters: self.emitters.clone(),
             wind: self.wind,
             wind_leaves: self.wind_leaves.clone(),
+            water_depth: self.water_depth.clone(),
+            water_wind: self.water_wind,
             distortion_meshes: self.distortion_meshes.clone(),
             palette: self.palette.clone(),
             poses: self.poses.clone(),
@@ -846,6 +852,8 @@ impl Scene {
             emitters: Vec::new(),
             wind: None,
             wind_leaves: None,
+            water_depth: std::collections::HashMap::new(),
+            water_wind: None,
             distortion_meshes: Vec::new(),
             palette: Vec::new(),
             poses: Vec::new(),

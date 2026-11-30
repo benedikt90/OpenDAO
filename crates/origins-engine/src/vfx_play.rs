@@ -943,10 +943,21 @@ fn prewarm_area_emitter(emitter: &mut particles::Emitter, wind: Option<viewer::w
     let dt = duration / steps as f32;
     for step in (0..steps).rev() {
         let air = wind.filter(|_| emitter.wind_response != 0.0).map_or(glam::Vec2::ZERO, |wind| {
-            wind.velocity(time - f64::from(step as f32 * dt))
+            wind.velocity_at(emitter.transform.w_axis.truncate(), time - f64::from(step as f32 * dt))
         });
         emitter.update_with_wind(dt, emitter.transform, air);
     }
+}
+
+fn emitter_air(
+    wind: Option<viewer::wind::Wind>,
+    elapsed: f64,
+    emitter: &particles::Emitter,
+    transform: Mat4,
+) -> glam::Vec2 {
+    wind.filter(|_| emitter.wind_response != 0.0).map_or(glam::Vec2::ZERO, |wind| {
+        wind.velocity_at(transform.w_axis.truncate(), elapsed)
+    })
 }
 
 impl VfxPlay {
@@ -1018,9 +1029,9 @@ impl VfxPlay {
         self.elapsed += f64::from(dt.max(0.0));
         self.upload_area(rm, live);
         let wind = self.wind_frame();
-        let air = wind.map_or(glam::Vec2::ZERO, |(air, _)| air);
         for sim in &mut self.sims {
             sim.emitter.uv_offset = scroll_offset(sim.emitter.scroll_speed, self.elapsed);
+            let air = emitter_air(self.wind, self.elapsed, &sim.emitter, sim.local);
             sim.emitter.update_with_wind(dt, sim.local, air);
             sim.emitter
                 .fade_by_distance(camera.eye.distance(sim.local.w_axis.truncate()), dt);
@@ -1426,7 +1437,6 @@ impl VfxPlay {
         let mut hooks = (0usize, 0usize);
         let aims = &self.aims;
         let wind = self.wind_frame();
-        let air = wind.map_or(glam::Vec2::ZERO, |(air, _)| air);
         for sim in &mut self.sims {
             let on_hook = match &sim.hook {
                 Some((object, name)) => hook(*object, name),
@@ -1485,6 +1495,7 @@ impl VfxPlay {
                 curve.apply(&mut sim.emitter.params, clip);
             }
             sim.emitter.uv_offset = scroll_offset(sim.emitter.scroll_speed, self.elapsed);
+            let air = emitter_air(self.wind, self.elapsed, &sim.emitter, transform);
             sim.emitter.update_with_wind(dt, transform, air);
             // An emitter fades out beyond the distance of its class (the camera to the emitter)
             let distance = camera.eye.distance(transform.w_axis.truncate());
