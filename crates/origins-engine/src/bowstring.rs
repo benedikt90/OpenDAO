@@ -83,25 +83,27 @@ impl Bowstring {
         }
     }
 
+    /// Whether this arrow is seated on this bow, in the pose that will be drawn.
+    pub fn accepts_nock(&self, world: Mat4, nock: Vec3) -> bool {
+        self.nocked(world.inverse().transform_point3(nock))
+    }
+
     fn midpoint(&self, nock: Option<Vec3>) -> Vec3 {
+        nock.filter(|&point| self.nocked(point))
+            .unwrap_or((self.tips[0] + self.tips[1]) * 0.5)
+    }
+
+    fn nocked(&self, nock: Vec3) -> bool {
         let rest = (self.tips[0] + self.tips[1]) * 0.5;
-        let Some(nock) = nock else { return rest };
         // A linked arrow can sit alongside the bow before being nocked. A point on the pull side
         // of the bow, near its plane and grip height, can pull the string toward the draw hand.
         let offset = nock - rest;
-        let limb = self.tips[1] - self.tips[0];
-        let height_axis = limb.normalize();
-        let lateral = height_axis.cross(self.pull_axis);
+        let span = self.tips[0].distance(self.tips[1]);
         let pull = offset.dot(self.pull_axis);
-        if pull > 0.0
-            && pull < 0.55 * limb.length()
-            && offset.dot(height_axis).abs() < 0.17 * limb.length()
-            && offset.dot(lateral).abs() < 0.10
-        {
-            nock
-        } else {
-            rest
-        }
+        let side_offset = offset - self.pull_axis * pull;
+        pull > 0.0
+            && pull < 0.55 * span
+            && side_offset.length_squared() < (0.17 * span).powi(2)
     }
 }
 
@@ -205,6 +207,21 @@ mod tests {
             let strand = strand_transform(tip, nock);
             assert!(strand.transform_point3(Vec3::ZERO).abs_diff_eq(tip, 1e-5));
             assert!(strand.transform_point3(Vec3::Z).abs_diff_eq(nock, 1e-5));
+        }
+    }
+
+    #[test]
+    fn the_nock_tolerance_scales_with_the_limb_span() {
+        for span in [1.345, 1.705] {
+            let string = Bowstring {
+                bow_draw: 0,
+                draws: [1, 2],
+                tips: [Vec3::NEG_Z * span * 0.5, Vec3::Z * span * 0.5],
+                pull_axis: Vec3::NEG_Y,
+            };
+            let nock = Vec3::new(-0.114, -0.617, 0.185);
+            assert_eq!(string.midpoint(Some(nock)), nock);
+            assert_eq!(string.midpoint(Some(nock + Vec3::X * -0.20)), Vec3::ZERO);
         }
     }
 

@@ -13,7 +13,8 @@ use std::sync::Arc;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::fev::WaveRef;
-use crate::fsb::{FsbBank, PcmBuffer};
+use crate::fsb::{FsbBank, FsbSample, FsbTable, PcmBuffer};
+use aurora::resman::ResourceReader;
 use crate::mixer::{
     command_channel, Command, Commands, Mixer, PlayParams, Source, VoiceId, VoicePlayback,
 };
@@ -178,12 +179,47 @@ fn pick_wave(link: &mut EventLink, rng: &mut u64) -> usize {
 /// and play it with [`SoundBank::play_event`].
 pub struct SoundBank {
     commands: Commands,
-    banks: HashMap<String, FsbBank>,
+    banks: HashMap<String, Bank>,
     decoded: HashMap<(String, usize), Decoded>,
+    decoded_bytes: usize,
     /// The decoded samples' use counter: each use takes the next value.
     clock: u64,
     events: HashMap<String, EventLink>,
     rng: u64,
+}
+
+type OpenBank = dyn Fn() -> aurora::Result<Box<dyn ResourceReader>> + Send + Sync;
+
+enum Bank {
+    Buffered(FsbBank),
+    Seekable { table: FsbTable, open: Box<OpenBank> },
+}
+
+impl Bank {
+    fn samples(&self) -> &[FsbSample] {
+        match self {
+            Self::Buffered(bank) => bank.samples(),
+            Self::Seekable { table, .. } => table.samples(),
+        }
+    }
+
+    fn find(&self, name: &str) -> Option<usize> {
+        self.samples().iter().position(|s| s.name == name)
+    }
+
+    fn decode(&self, index: usize) -> aurora::Result<PcmBuffer> {
+        match self {
+            Self::Buffered(bank) => bank.decode(index),
+            Self::Seekable { table, open } => table.decode_from(open()?.as_mut(), index),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Buffered(bank) => bank.payload_bytes(),
+            Self::Seekable { table, .. } => table.metadata_bytes(),
+        }
+    }
 }
 
 /// Decoded samples kept for replaying, in bytes. Past this, the least recently played are dropped
@@ -203,6 +239,7 @@ impl SoundBank {
             commands,
             banks: HashMap::new(),
             decoded: HashMap::new(),
+            decoded_bytes: 0,
             clock: 0,
             events: HashMap::new(),
             rng: 0x9E37_79B9_7F4A_7C15,
@@ -219,36 +256,56 @@ impl SoundBank {
                 .iter()
                 .min_by_key(|(_, d)| d.used)
                 .map(|(k, _)| k.clone());
-            match oldest {
-                Some(oldest) => {
-                    self.decoded.remove(&oldest);
-                }
-                None => break,
-            }
+            let Some(oldest) = oldest.and_then(|key| self.decoded.remove(&key)) else {
+                break;
+            };
+            self.decoded_bytes -= oldest.pcm.samples.len() * 2;
         }
         self.clock += 1;
         let used = self.clock;
-        self.decoded.insert(key, Decoded { pcm, used });
+        self.decoded_bytes += bytes;
+        if let Some(previous) = self.decoded.insert(key, Decoded { pcm, used }) {
+            self.decoded_bytes -= previous.pcm.samples.len() * 2;
+        }
     }
 
     /// Drop the bank `name` and its decoded samples. A bank is read again when it is next played
     /// from.
     pub fn unload_bank(&mut self, name: &str) {
         self.banks.remove(name);
-        self.decoded.retain(|(b, _), _| b != name);
+        self.decoded.retain(|(b, _), decoded| {
+            let keep = b != name;
+            if !keep {
+                self.decoded_bytes -= decoded.pcm.samples.len() * 2;
+            }
+            keep
+        });
     }
 
-    /// Bytes of the encoded sample data of the loaded banks.
+    /// Bytes held by the loaded banks' payloads or seekable sample tables.
     pub fn bank_bytes(&self) -> usize {
-        self.banks.values().map(|b| b.payload_bytes()).sum()
+        self.banks.values().map(Bank::bytes).sum()
     }
 
     /// Parse an FSB4 bank (the bytes of an `.fsb` resource from ResMan) under `name`. Replaces
     /// a bank of the same name and drops its decoded samples.
     pub fn load_fsb(&mut self, name: &str, data: &[u8]) -> Result<(), SoundError> {
         let bank = FsbBank::parse(data)?;
-        self.decoded.retain(|(b, _), _| b != name);
-        self.banks.insert(name.to_string(), bank);
+        self.unload_bank(name);
+        self.banks.insert(name.to_string(), Bank::Buffered(bank));
+        Ok(())
+    }
+
+    /// Read a bank's table now, reopening the source only when a sample is first decoded.
+    /// The opener must resolve to the same bank for the lifetime of the entry.
+    pub fn load_seekable_fsb(
+        &mut self,
+        name: &str,
+        open: impl Fn() -> aurora::Result<Box<dyn ResourceReader>> + Send + Sync + 'static,
+    ) -> Result<(), SoundError> {
+        let table = FsbTable::read_from(open()?.as_mut())?;
+        self.unload_bank(name);
+        self.banks.insert(name.to_string(), Bank::Seekable { table, open: Box::new(open) });
         Ok(())
     }
 
@@ -330,12 +387,13 @@ impl SoundBank {
     /// Bytes held by decoded samples. Long music tracks are decoded whole, so this is the cost
     /// of keeping them.
     pub fn decoded_bytes(&self) -> usize {
-        self.decoded.values().map(|d| d.pcm.samples.len() * 2).sum()
+        self.decoded_bytes
     }
 
     /// Drop all decoded samples. They are decoded again on the next play.
     pub fn clear_cache(&mut self) {
         self.decoded.clear();
+        self.decoded_bytes = 0;
     }
 
     /// Set the waveforms an event plays. Replaces any earlier link of the same name.

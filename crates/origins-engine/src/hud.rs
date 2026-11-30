@@ -67,6 +67,7 @@ pub fn build(
         Rc::new(RefCell::new(Requests::default())),
     )
     .ok()?;
+    hud.share_pointer_between_movies();
     // The values are defaults of the screens opened next (`set_value` reaches only the screens already on
     // display, and none is yet): a movie reads some of them as it starts, the quickbar's icons the party
     // (`MemberInActiveParty`) to enable themselves. They are dropped once the movies are up, and `feed` keeps

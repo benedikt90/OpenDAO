@@ -23,12 +23,12 @@ impl Play {
 
     /// Keep menus usable while the cinematic owns the world.
     pub fn cinematic_input_blocked(&self) -> bool {
-        self.cinematic_active() && !self.game_modal()
+        (self.cinematic_active() || self.movie_handoff.is_some()) && !self.game_modal()
     }
 
     /// Dialogue and cinematics own the pointer; only their UI receives it.
     pub(super) fn world_pointer_blocked(&self) -> bool {
-        self.cinematic_active() || self.dialogue_open()
+        self.cinematic_active() || self.movie_handoff.is_some() || self.dialogue_open()
     }
 
     /// World hover and selection presentation yield to both cinematics and modal screens.
@@ -38,12 +38,11 @@ impl Play {
 
     /// Stop a cutscene's movie before an underlying screen can consume Escape.
     pub fn skip_cinematic_movie(&mut self) -> bool {
-        if !self.cutscene.as_mut().is_some_and(|cutscene| cutscene.end_movie()) {
-            return false;
-        }
-        if let Some(cutscene) = self.cutscene.as_ref() {
-            cutscene.stop_started_sounds(&mut self.world);
-        }
+        let Some(cutscene) = self.cutscene.as_mut().filter(|cutscene| cutscene.movie_playing()) else {
+            return self.movie_handoff.is_some();
+        };
+        self.movie_handoff = cutscene.stop_movie_with_picture();
+        cutscene.stop_started_sounds(&mut self.world);
         // The movie holds the cutscene clock. Advance the enclosing cutscene as the same
         // Escape does, so a movie-only intro does not leave its scene waiting in silence.
         if self.cutscene.as_mut().is_some_and(|cutscene| cutscene.skip_to_marker(&mut self.world)) {
@@ -55,6 +54,11 @@ impl Play {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn cinematic_movie_playing(&self) -> bool {
+        self.cutscene.as_ref().is_some_and(|cutscene| cutscene.movie_playing())
+    }
+
     pub fn player_saving_enabled(&self) -> bool {
         self.world.player_saving_enabled()
     }
@@ -64,6 +68,12 @@ impl Play {
         self.talk.as_ref().filter(|_| self.dialogue_shown() && !self.dialogue_line_in_progress())
             .map(|talk| talk.replies.iter().map(|&i| talk.conv.nodes[i].text.strref).collect())
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_dialogue_shot(&self) -> bool {
+        self.talk.as_ref().and_then(|talk| talk.held_cut.as_ref())
+            .is_some_and(|cut| cut.has_camera())
     }
 
     #[cfg(test)]

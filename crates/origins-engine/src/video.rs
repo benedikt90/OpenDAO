@@ -331,13 +331,38 @@ impl VideoPlayer {
             renderer.draw(gpu, surface, (width, height), target, size);
         }
     }
+
+    fn stop_audio(&mut self) {
+        if let Some(link) = self.audio.take() {
+            link.commands.stop(link.voice);
+        }
+    }
 }
 
 impl Drop for VideoPlayer {
     fn drop(&mut self) {
-        if let Some(link) = &self.audio {
-            link.commands.stop(link.voice);
-        }
+        self.stop_audio();
+    }
+}
+
+/// The last picture of a stopped movie, held while the next scene is prepared.
+pub(crate) struct FrozenPicture {
+    player: VideoPlayer,
+    renderer: Option<VideoRenderer>,
+}
+
+impl FrozenPicture {
+    pub(crate) fn draw(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) {
+        let renderer = self
+            .renderer
+            .get_or_insert_with(|| VideoRenderer::new(gpu, format));
+        self.player.draw(gpu, renderer, target, size);
     }
 }
 
@@ -388,13 +413,38 @@ impl Playlist {
     /// Advance by `dt` seconds. A movie that has played out gives way to the next one, and a
     /// movie that cannot be opened is reported and skipped.
     pub fn update(&mut self, dt: f32) {
+        self.advance(dt);
+    }
+
+    /// Advance, retaining the outgoing picture if no other movie replaces it.
+    pub(crate) fn update_retaining_picture(&mut self, dt: f32) -> Option<FrozenPicture> {
+        let player = self.advance(dt)?;
+        self.freeze(player)
+    }
+
+    /// Stop playback immediately and retain its last picture for the handoff.
+    pub(crate) fn stop_with_picture(&mut self) -> Option<FrozenPicture> {
+        let player = self.current.take()?;
+        self.freeze(player)
+    }
+
+    fn freeze(&mut self, mut player: VideoPlayer) -> Option<FrozenPicture> {
+        player.shown.as_ref()?;
+        player.stop_audio();
+        Some(FrozenPicture {
+            player,
+            renderer: self.renderer.take(),
+        })
+    }
+
+    fn advance(&mut self, dt: f32) -> Option<VideoPlayer> {
         if let Some(player) = self.current.as_mut() {
             player.update(dt);
             if !player.finished() {
-                return;
+                return None;
             }
         }
-        self.current = None;
+        let previous = self.current.take();
         while let Some(name) = self.queue.pop_front() {
             if self.skip {
                 println!("video skipped: {name}");
@@ -405,11 +455,16 @@ impl Playlist {
                     println!("video playing: {name}");
                     player.update(0.0);
                     self.current = Some(player);
-                    return;
+                    return None;
                 }
                 Err(e) => eprintln!("video: {e:#}"),
             }
         }
+        previous
+    }
+
+    pub(crate) fn has_picture(&self) -> bool {
+        self.current.as_ref().is_some_and(|player| player.shown.is_some())
     }
 
     /// Draw the current movie into `target`, which is `size` pixels in `format`.

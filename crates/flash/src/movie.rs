@@ -809,6 +809,19 @@ impl Player {
         self.pump();
     }
 
+    /// A covered movie loses the pointer and any held button. Do not dispatch a click to it.
+    pub fn cancel_pointer(&mut self) {
+        {
+            let mut stage = self.stage.borrow_mut();
+            stage.mouse = (-1.0e6, -1.0e6);
+            stage.pressed = None;
+            stage.pressed_other = None;
+        }
+        self.update_rollover(None);
+        self.set_mouse_target(None);
+        self.pump();
+    }
+
     /// The left mouse button went down. Coordinates are in stage pixels.
     pub fn mouse_down(&mut self, x: f64, y: f64) {
         self.stage.borrow_mut().mouse = (x, y);

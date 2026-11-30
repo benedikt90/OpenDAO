@@ -1771,7 +1771,7 @@ impl Play {
                             nwscript::ObjectId::INVALID,
                         );
                         let token = "GUIInventory.PartyBackpackView.0.Item";
-                        self.open_examine(token, 0.0, 1.0, Some(item));
+                        self.open_examine(token, false, true, item);
                         self.log(format_args!("examine {resref}: opened"));
                     }
                     None => self.log(format_args!("examine {resref}: none in the party's items")),

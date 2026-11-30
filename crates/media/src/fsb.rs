@@ -106,16 +106,22 @@ impl FsbBank {
             .get(index)
             .ok_or_else(|| Error::NotFound(format!("FSB sample index {index}")))?;
         let data = &self.payload[sample.offset..sample.offset + sample.size];
-        match sample.format {
+        sample.decode_payload(data)
+    }
+}
+
+impl FsbSample {
+    fn decode_payload(&self, data: &[u8]) -> Result<PcmBuffer> {
+        match self.format {
             SampleFormat::Mp3 => decode_mp3(data),
             SampleFormat::ImaAdpcm => Ok(PcmBuffer {
-                sample_rate: sample.frequency,
-                channels: sample.channels,
-                samples: decode_ima_adpcm(data, sample.channels as usize, sample.length as usize)?,
+                sample_rate: self.frequency,
+                channels: self.channels,
+                samples: decode_ima_adpcm(data, self.channels as usize, self.length as usize)?,
             }),
             SampleFormat::Unknown(flags) => Err(Error::Unsupported(format!(
                 "FSB sample \"{}\" uses unsupported codec flags {flags:#x}",
-                sample.name
+                self.name
             ))),
         }
     }
@@ -191,6 +197,25 @@ impl FsbTable {
         let mut bytes = vec![0; sample.size];
         reader.read_exact(&mut bytes)?;
         Ok(encoded_sample(sample, bytes))
+    }
+
+    /// Decode just one sample through a seekable reader of the original bank.
+    pub fn decode_from(
+        &self,
+        reader: &mut (impl Read + Seek + ?Sized),
+        index: usize,
+    ) -> Result<PcmBuffer> {
+        let (sample, start) = self.encoded_location(index)?;
+        reader.seek(SeekFrom::Start(start as u64))?;
+        let mut bytes = vec![0; sample.size];
+        reader.read_exact(&mut bytes)?;
+        sample.decode_payload(&bytes)
+    }
+
+    /// Heap bytes kept by the sample table and its names.
+    pub fn metadata_bytes(&self) -> usize {
+        self.samples.capacity() * std::mem::size_of::<FsbSample>()
+            + self.samples.iter().map(|s| s.name.capacity()).sum::<usize>()
     }
 
     fn encoded_location(&self, index: usize) -> Result<(&FsbSample, usize)> {
@@ -741,6 +766,59 @@ mod tests {
         assert_eq!(reader.bytes_read, HEADER_SIZE + 160 + 3);
         assert!(FsbTable::read_from(&mut Cursor::new(&data[..HEADER_SIZE + 159])).is_err());
         assert!(FsbTable::read_from(&mut Cursor::new(&data[..data.len() - 1])).is_err());
+    }
+
+    #[test]
+    fn playing_a_seekable_bank_matches_buffered_audio_and_reuses_cached_samples() {
+        use crate::mixer::{command_channel, Mixer, PlayParams};
+        use crate::sound::SoundBank;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let data = Arc::new(build_fsb(
+            0,
+            &[TestSample {
+                name: "sound",
+                flags: SAMPLE_FLAG_IMA_ADPCM,
+                length: 60,
+                channels: 1,
+                data: &mono_block(),
+            }],
+        ));
+        let table = FsbTable::read_from(&mut Cursor::new(data.as_slice())).unwrap();
+        assert_eq!(
+            table.decode_from(&mut Cursor::new(data.as_slice()), 0).unwrap(),
+            FsbBank::parse(&data).unwrap().decode(0).unwrap()
+        );
+
+        let (buffered_commands, buffered_rx) = command_channel();
+        let (seekable_commands, seekable_rx) = command_channel();
+        let mut buffered = SoundBank::new(buffered_commands);
+        let mut seekable = SoundBank::new(seekable_commands);
+        buffered.load_fsb("bank", &data).unwrap();
+        let opens = Arc::new(AtomicUsize::new(0));
+        let count = opens.clone();
+        seekable.load_seekable_fsb("bank", move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Cursor::new(data.as_ref().clone())))
+        }).unwrap();
+
+        let mut a = Mixer::new(44100, 2);
+        let mut b = Mixer::new(44100, 2);
+        for looping in [false, true] {
+            let params = PlayParams { looping, ..PlayParams::default() };
+            buffered.play_sample("bank", "sound", params.clone()).unwrap();
+            seekable.play_sample("bank", "sound", params).unwrap();
+            a.drain(&buffered_rx);
+            b.drain(&seekable_rx);
+            let (mut a_pcm, mut b_pcm) = ([0.0; 512], [0.0; 512]);
+            a.render(&mut a_pcm);
+            b.render(&mut b_pcm);
+            assert_eq!(a_pcm, b_pcm);
+        }
+        assert_eq!(opens.load(Ordering::Relaxed), 2, "one table read and one payload read");
+        assert!(seekable.decoded_bytes() > 0);
+        seekable.unload_bank("bank");
+        assert_eq!(seekable.decoded_bytes(), 0);
     }
 
     #[test]

@@ -788,73 +788,61 @@ impl Play {
         }
     }
 
-    /// Open the item examine screen (`itemexamine.gfx`) for the item token the inventory's radial menu named: the
-    /// message is `(token, left or right side, ...)`; the movie reads `GUIItemExamine.ItemToken` and `RightSide`.
+    /// Open the examine movie for the item token sent by a screen's radial menu.
     fn show_item_examine(&mut self, args: &[String]) {
         let Some(token) = args.first() else {
             return;
         };
-        let right = args
-            .get(1)
-            .and_then(|a| a.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        let check = args
-            .get(2)
-            .and_then(|a| a.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        let Some(game) = self.game_screens.as_mut() else {
+        let flag = |index: usize| {
+            args.get(index).is_some_and(|arg| {
+                let arg = arg.trim();
+                arg.eq_ignore_ascii_case("true") || arg.parse::<f64>().is_ok_and(|n| n != 0.0)
+            })
+        };
+        let right = flag(1) || args.get(1).is_some_and(|a| a.eq_ignore_ascii_case("right"));
+        let check = flag(2);
+        let Some(game) = self.game_screens.as_ref() else {
             return;
         };
-        // The screen reads the item's fields (`<token>.Name`, `.Description`, ...) once, while it starts. The open
-        // inventory's feed sets them on every screen, but only from the next frame on, so the page showed its
-        // "Lorem ipsum" placeholders. They are set here as the screen's start values.
-        let item = dragonage::screens_backend::inventory::entry_of_token(token).and_then(|entry| {
-            [
-                dragonage::screens_backend::inventory::MOVIE,
-                dragonage::screens_backend::store::MOVIE,
-            ]
-            .iter()
-            .find_map(|movie| match game.screen_value(movie, entry) {
-                flash::avm::HostValue::Number(n) => Some(nwscript::ObjectId(n as u32)),
-                _ => None,
-            })
-        });
+        // Every item feed publishes <token>.ID, including worn slots that have no ".Item" suffix.
+        let Some(source) = game.top_movie() else {
+            return;
+        };
+        let field = format!("{token}.ID");
+        let flash::avm::HostValue::Number(id) = game.screen_value(source, &field) else {
+            self.log(format_args!("item examine: no item for {token}"));
+            return;
+        };
+        let item = ObjectId(id as u32);
+        if !self.world.object(item).is_some_and(|object| {
+            object.object_type == dragonage::world::object_type::ITEM
+        }) {
+            self.log(format_args!("item examine: unavailable item for {token}"));
+            return;
+        }
         self.open_examine(token, right, check, item);
     }
 
-    /// Open the item examine screen on `token` for `item` (`right` the side, `check` the requirement check flag). HARNESS
-    /// (`play examine`) and the inventory's radial both come here.
-    pub(super) fn open_examine(
-        &mut self,
-        token: &str,
-        right: f64,
-        check: f64,
-        item: Option<ObjectId>,
-    ) {
+    /// Seed the examine movie before LoadDetails reads the selected item.
+    pub(super) fn open_examine(&mut self, token: &str, right: bool, check: bool, item: ObjectId) {
+        use flash::avm::HostValue;
+
+        let leader = self.lead();
         let Some(game) = self.game_screens.as_mut() else {
             return;
         };
-        let item_values = item
-            .map(|item| {
-                dragonage::screens_backend::inventory::examine_values(&mut self.world, token, item)
-            })
-            .unwrap_or_default();
-        let mut values = vec![
-            (
-                "GUIItemExamine.CheckRequirements".to_string(),
-                flash::avm::HostValue::Number(check),
-            ),
-            (
-                "GUIItemExamine.ItemToken".to_string(),
-                flash::avm::HostValue::String(token.into()),
-            ),
-            (
-                "GUIItemExamine.RightSide".to_string(),
-                flash::avm::HostValue::Number(right),
-            ),
-        ];
-        values.extend(item_values);
-        if let Err(e) = game.open_with("itemexamine", &values) {
+        let selected = game.top_movie()
+            .map(|movie| game.screen_value(movie, "GUI.SelectedChar.ID"))
+            .filter(|value| matches!(value, HostValue::Number(id) if *id > 0.0))
+            .unwrap_or(HostValue::Number(f64::from(leader.0)));
+        let mut values = dragonage::screens_backend::inventory::examine_values(&mut self.world, token, item);
+        values.extend([
+            ("GUIItemExamine.CheckRequirements".into(), HostValue::Boolean(check)),
+            ("GUIItemExamine.ItemToken".into(), HostValue::String(token.into())),
+            ("GUIItemExamine.RightSide".into(), HostValue::Number(f64::from(u8::from(right)))),
+            ("GUI.SelectedChar.ID".into(), selected),
+        ]);
+        if let Err(e) = game.open_with_start_values("itemexamine", &values) {
             self.log(format_args!("item examine not shown: {e:#}"));
         }
     }

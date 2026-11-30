@@ -1314,6 +1314,7 @@ pub struct GpuScene {
     fade_masks: Option<[usize; 2]>,
     /// The point lights of the scene (see [`Scene::points`]), written with the camera.
     points: Vec<PointLightSource>,
+    light_picks: RefCell<PlacedLightPicks>,
     flicker_params: Vec<crate::scene::LightFlickerParams>,
     flicker: RefCell<(Option<f32>, Vec<crate::scene::LightFlicker>)>,
     /// Where each of the scene's light probes is, and its irradiance matrices (written with the camera).
@@ -1335,9 +1336,14 @@ pub struct GpuScene {
     /// The model-space box of each joint's bind box under the palette matrix now written, by
     /// palette index (empty for a joint with no box). The skinned draws' bounds are made of these
     /// (see [`GpuDraw::in_view`]). Kept as the palette is written, so it is never stale.
-    pub(crate) posed: RefCell<Vec<Aabb>>,
+    pub(crate) posed: RefCell<PoseBounds>,
     /// The bytes of each GPU category, as uploaded (see `mem`).
     mem: Vec<crate::mem::Row>,
+}
+
+pub(crate) struct PoseBounds {
+    boxes: Vec<Aabb>,
+    revision: u64,
 }
 
 struct MirrorPanel {
@@ -1589,6 +1595,8 @@ pub(crate) struct GpuDraw {
     /// to (see [`GpuScene::posed`] and [`skin_box`]). None for a static draw, and for a skinned
     /// draw that cannot be bounded: that is always in view, and its owner culls it.
     joints: Option<Vec<u32>>,
+    /// World-space posed bounds, reused by the camera, reflections, and shadow views.
+    posed_world: Cell<Option<(u64, Option<Aabb>)>>,
     /// Set by [`Renderer::set_hidden`]: a hidden draw is not drawn.
     hidden: Cell<bool>,
     tree_lod: Option<crate::trees::TreeDrawLod>,
@@ -1654,7 +1662,7 @@ impl GpuDraw {
 
     /// Whether the draw is drawn this frame: not hidden, and possibly in view. `posed` is the
     /// scene's [`GpuScene::posed`], borrowed by the caller for the pass.
-    pub(crate) fn drawn(&self, frustum: &Frustum, posed: &[Aabb]) -> bool {
+    pub(crate) fn drawn(&self, frustum: &Frustum, posed: &PoseBounds) -> bool {
         !self.hidden.get() && self.lod_visible() && self.in_view(frustum, posed)
     }
 
@@ -1666,16 +1674,23 @@ impl GpuDraw {
 
     /// Whether the draw may be in view. A static draw's box, moved by its transform, must meet
     /// the frustum. A skinned draw's box is the one its joints' posed boxes make, moved by its
-    /// transform (see [`skinned_in_view`]); a skinned draw that cannot be bounded is always taken
+    /// transform. A skinned draw that cannot be bounded is always taken
     /// to be, since its owner culls it.
-    pub(crate) fn in_view(&self, frustum: &Frustum, posed: &[Aabb]) -> bool {
+    pub(crate) fn in_view(&self, frustum: &Frustum, posed: &PoseBounds) -> bool {
         if self.local_bounds.is_none() {
-            return skinned_in_view(
-                self.joints.as_deref(),
-                posed,
-                self.state.get().transform,
-                frustum,
-            );
+            let Some(joints) = self.joints.as_deref() else {
+                return true;
+            };
+            let world = match self.posed_world.get() {
+                Some((revision, world)) if revision == posed.revision => world,
+                _ => {
+                    let world = skin_box(joints, &posed.boxes)
+                        .map(|local| world_bounds(Some(local), self.state.get().transform));
+                    self.posed_world.set(Some((posed.revision, world)));
+                    world
+                }
+            };
+            return world.is_none_or(|b| frustum.intersects_aabb(b.min, b.max));
         }
         let world = self.world.get();
         if world.min.x > world.max.x {
@@ -2961,6 +2976,7 @@ impl Renderer {
             }
             draws.push(GpuDraw {
                 joints,
+                posed_world: Cell::new(None),
                 surface: draw.surface,
                 centre: centre_of(&draw.vertices),
                 vertices,
@@ -3053,6 +3069,7 @@ impl Renderer {
             colour_curve: scene.colour_curve.clone(),
             fade_masks: scene.fade_masks,
             points: scene.points.clone(),
+            light_picks: RefCell::default(),
             flicker_params: scene.point_flicker.clone(),
             flicker: RefCell::new((
                 None,
@@ -3092,7 +3109,7 @@ impl Renderer {
             palette_group,
             palette_len,
             bind_boxes,
-            posed: RefCell::new(posed),
+            posed: RefCell::new(PoseBounds { boxes: posed, revision: 0 }),
         }
     }
 
@@ -3128,12 +3145,13 @@ impl Renderer {
         gpu.queue
             .write_buffer(&scene.palette, offset, bytemuck::cast_slice(matrices));
         let mut posed = scene.posed.borrow_mut();
+        posed.revision += 1;
         let start = scene.bind_boxes.partition_point(|(j, _)| *j < first);
         for (j, bind) in &scene.bind_boxes[start..] {
             if *j >= first + matrices.len() {
                 break;
             }
-            posed[*j] = posed_box(bind, Mat4::from_cols_array(&matrices[*j - first]));
+            posed.boxes[*j] = posed_box(bind, Mat4::from_cols_array(&matrices[*j - first]));
         }
         Ok(())
     }
@@ -3154,11 +3172,12 @@ impl Renderer {
             bytemuck::cast_slice(&palette_columns(palette)),
         );
         let mut posed = scene.posed.borrow_mut();
+        posed.revision += 1;
         for (j, bind) in &scene.bind_boxes {
             if *j >= palette.len() {
                 break;
             }
-            posed[*j] = posed_box(bind, palette[*j]);
+            posed.boxes[*j] = posed_box(bind, palette[*j]);
         }
         Ok(())
     }
@@ -3173,6 +3192,7 @@ impl Renderer {
             ..draw.state.get()
         });
         draw.world.set(world_bounds(draw.local_bounds, transform));
+        draw.posed_world.set(None);
         // A static caster moved: its shadow in the cached static maps is out of date
         if draw.influences.is_none() && crate::shadow::casts(draw) {
             crate::shadow::STATIC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3378,47 +3398,44 @@ impl Renderer {
             let placed = scene.points.len().min(all.len());
             modulate_placed_lights(&mut all[..placed], &scene.flicker_params, &mut state, time);
         }
-        // The engine chooses a draw's lights once per object, from its bounding sphere (`FUN_00463e40`),
-        // of all the area's lights. The frame's list for the shader is the lights the draws chose; a
-        // draw's choice is a mask of that list in its uniform.
-        // ponytail: every draw against every light each frame (Slot_7: 2882 draws, 191 lights, 0.9 ms);
-        // cache the picks of the draws that did not move if the frame time needs it.
-        let picks: Vec<Option<[Option<usize>; 4]>> = scene
+        // Cache the placed lights' ranking by draw. Effect lights enter the same ranking
+        // after the placed lights, so an exact tie still goes to the first light.
+        let placed_count = all.len() - layers.lights.len();
+        let mut cache = scene.light_picks.borrow_mut();
+        cache.update(&all[..placed_count], scene.draws.len());
+        let picks: Vec<_> = scene
             .draws
             .iter()
-            .map(|draw| {
+            .enumerate()
+            .map(|(i, draw)| {
                 let world = draw.world.get();
                 let state = draw.state.get();
-                if draw.influences.is_some() {
-                    // A character takes the domain 1 lights (the area's character rig) by the same ranking,
-                    // from its origin (`FUN_004654e0` -> `FUN_00464560` -> `FUN_00463e40`).
-                    // ponytail: a 1 m sphere for every character; the engine's own bounding sphere if it matters.
-                    let at = state.transform.transform_point3(Vec3::ZERO);
-                    Some(pick_lights(&all, at, 1.0, state.light_tag, 3, true))
+                let query = if draw.influences.is_some() {
+                    // Characters use the character rig and the sphere at their origin.
+                    LightQuery {
+                        centre: state.transform.transform_point3(Vec3::ZERO),
+                        radius: 1.0,
+                        tag: state.light_tag,
+                        statics: 3,
+                        character: true,
+                    }
                 } else if world.min.x > world.max.x {
-                    None
+                    return None;
                 } else {
-                    // A terrain piece (flags.y 2) has one static light slot, the other draws three, and it
-                    // belongs to an object of the area (`TERRAIN_OWNER`), so a light owned by a creature's
-                    // effect does not reach it (`FUN_0053d210`).
+                    // Terrain has one static light slot and belongs to the area.
                     let terrain = draw.flags[1] > 1.5;
-                    let statics = if terrain { 1 } else { 3 };
-                    let tag = if terrain {
-                        TERRAIN_OWNER
-                    } else {
-                        state.light_tag
-                    };
-                    Some(pick_lights(
-                        &all,
-                        world.center(),
-                        world.radius(),
-                        tag,
-                        statics,
-                        false,
-                    ))
-                }
+                    LightQuery {
+                        centre: world.center(),
+                        radius: world.radius(),
+                        tag: if terrain { TERRAIN_OWNER } else { state.light_tag },
+                        statics: if terrain { 1 } else { 3 },
+                        character: false,
+                    }
+                };
+                Some(cache.pick(i, query, &all, placed_count))
             })
             .collect();
+        drop(cache);
         let mut picked = vec![false; all.len()];
         for &i in picks.iter().flatten().flatten().flatten() {
             picked[i] = true;
@@ -4096,12 +4113,18 @@ impl Renderer {
                 final_target.texture().width(),
                 final_target.texture().height(),
             );
+            let posed = scene.posed.borrow();
             let mut reflected = Vec::new();
             if clear.is_some() && self.mirror_layout.is_some() && !scene.mirrors.is_empty() {
                 let eye = eye_of(&view_proj);
                 for panel in &scene.mirrors {
                     let draw = &scene.draws[panel.draw];
-                    if !draw.drawn(&frustum, &[]) {
+                    let visible = if draw.local_bounds.is_some() {
+                        draw.drawn(&frustum, &posed)
+                    } else {
+                        !draw.hidden.get() && draw.lod_visible()
+                    };
+                    if !visible {
                         continue;
                     }
                     if let Some(view) = mirror::View::new(
@@ -4163,8 +4186,6 @@ impl Renderer {
                 (Some(r), None) => (&r.scene, None),
                 _ => (color, resolve),
             };
-            let posed_ref = scene.posed.borrow();
-            let posed = posed_ref.as_slice();
             let locals = self.local_shadow.get();
             let count = locals.iter().flatten().count();
             if fit.is_some() || count != 0 {
@@ -4207,7 +4228,7 @@ impl Renderer {
                 }
             }
 
-            let lists = visible_draws(scene, &frustum, &view_proj, posed, None);
+            let lists = visible_draws(scene, &frustum, &view_proj, &posed, None);
             let decals = self.effect_textures.groups.borrow();
             let mut targets = self.mirror_targets.borrow_mut();
             if let Some(layout) = &self.mirror_layout {
@@ -4602,7 +4623,7 @@ fn visible_draws(
     scene: &GpuScene,
     frustum: &Frustum,
     view_proj: &Mat4,
-    posed: &[Aabb],
+    posed: &PoseBounds,
     skip: Option<usize>,
 ) -> VisibleDraws {
     let mut lists = VisibleDraws::default();
@@ -4866,6 +4887,7 @@ fn skin_box(joints: &[u32], posed: &[Aabb]) -> Option<Aabb> {
 
 /// Whether a skinned draw may be in view: its skin box under the draw's `transform` meets the
 /// frustum. A draw without joints (it cannot be bounded) is taken to be.
+#[cfg(test)]
 fn skinned_in_view(
     joints: Option<&[u32]>,
     posed: &[Aabb],
@@ -5249,6 +5271,7 @@ pub(crate) fn select_lights_for(
 /// The lights one object takes, as indices into `points` (any number of them): the `statics`
 /// static ones and the one non-static one that rank first (see [`select_lights`]), ties to the
 /// earlier light.
+#[cfg(test)]
 pub(crate) fn pick_lights(
     points: &[PointLightSource],
     centre: Vec3,
@@ -5257,9 +5280,72 @@ pub(crate) fn pick_lights(
     statics: usize,
     character: bool,
 ) -> [Option<usize>; 4] {
-    // Best first: (priority, reach - distance, index). Slot 0 is the non-static light, 1.. the static.
-    let mut best: [Option<(u8, f32, usize)>; 4] = [None; 4];
-    for (i, light) in points.iter().enumerate() {
+    let mut best = [None; 4];
+    let query = LightQuery { centre, radius, tag, statics, character };
+    rank_lights(points.iter().enumerate(), query, &mut best);
+    best.map(|b| b.map(|(_, _, i)| i))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LightQuery {
+    centre: Vec3,
+    radius: f32,
+    tag: u32,
+    statics: usize,
+    character: bool,
+}
+
+// Best first: (priority, reach - distance, index). Slot 0 is the non-static light.
+type LightRanks = [Option<(u8, f32, usize)>; 4];
+
+#[derive(Default)]
+struct PlacedLightPicks {
+    lights: Vec<PointLightSource>,
+    draws: Vec<Option<(LightQuery, LightRanks)>>,
+}
+
+fn light_rank_key(light: &PointLightSource) -> PointLightSource {
+    PointLightSource { color: Vec3::ZERO, ..*light }
+}
+
+impl PlacedLightPicks {
+    fn update(&mut self, placed: &[PointLightSource], draws: usize) {
+        if !self.lights.iter().copied().eq(placed.iter().map(light_rank_key)) {
+            self.lights.clear();
+            self.lights.extend(placed.iter().map(light_rank_key));
+            self.draws.fill(None);
+        }
+        self.draws.resize(draws, None);
+    }
+
+    fn pick(
+        &mut self,
+        draw: usize,
+        query: LightQuery,
+        all: &[PointLightSource],
+        placed_count: usize,
+    ) -> [Option<usize>; 4] {
+        let mut best = match self.draws[draw] {
+            Some((previous, best)) if previous == query => best,
+            _ => {
+                let mut best = [None; 4];
+                rank_lights(all[..placed_count].iter().enumerate(), query, &mut best);
+                self.draws[draw] = Some((query, best));
+                best
+            }
+        };
+        rank_lights(all.iter().enumerate().skip(placed_count), query, &mut best);
+        best.map(|b| b.map(|(_, _, i)| i))
+    }
+}
+
+fn rank_lights<'a>(
+    points: impl Iterator<Item = (usize, &'a PointLightSource)>,
+    query: LightQuery,
+    best: &mut LightRanks,
+) {
+    let LightQuery { centre, radius, tag, statics, character } = query;
+    for (i, light) in points {
         if light.characters_only != character
             || (light.owner != 0 && tag != 0 && light.owner != tag)
         {
@@ -5284,7 +5370,6 @@ pub(crate) fn pick_lights(
             slots[at] = Some(entry);
         }
     }
-    best.map(|b| b.map(|(_, _, i)| i))
 }
 
 /// The frame's lights for the shader, as indices into `all`: every light when they fit, else the
@@ -8537,6 +8622,35 @@ mod tests {
         assert_eq!(select_lights(&points, Vec3::ZERO, 1.0, 3), 0);
         assert_eq!(select_lights(&points, Vec3::ZERO, 1.0, 9), 0b10);
         assert_eq!(select_lights(&points, Vec3::ZERO, 1.0, 0), 0b10);
+    }
+
+    #[test]
+    fn cached_light_ranking_matches_full_ranking_when_lights_and_actors_change() {
+        let mut points = [
+            light_at(2.0, 5.0, true),
+            light_at(4.0, 5.0, true),
+            light_at(1.0, 5.0, false),
+            light_at(1.0, 5.0, false),
+            light_at(3.0, 3.0, true),
+        ];
+        let mut cache = PlacedLightPicks::default();
+        let mut query = LightQuery { centre: Vec3::ZERO, radius: 1.0, tag: 0, statics: 3, character: false };
+        let mut compare = |points: &[PointLightSource], query: LightQuery| {
+            cache.update(&points[..3], 1);
+            assert_eq!(
+                cache.pick(0, query, points, 3),
+                pick_lights(points, query.centre, query.radius, query.tag, query.statics, query.character)
+            );
+        };
+        compare(&points, query);
+        points[0].color = Vec3::splat(0.4);
+        compare(&points, query);
+        points[3].priority = 1;
+        compare(&points, query);
+        points[1].position = Vec3::splat(90.0);
+        compare(&points, query);
+        query.centre = Vec3::X * 90.0;
+        compare(&points, query);
     }
 
     /// Pass 296: `Terrain2.vsh` has one static light slot (c0, c1) and one dynamic one (c9, c11), so a

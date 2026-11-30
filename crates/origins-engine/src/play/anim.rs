@@ -20,7 +20,7 @@ use dragonage::game_state::{PlayKind, SoundRequest};
 use glam::{Mat4, Quat, Vec3};
 use nwscript::ObjectId;
 use render::anim_dragonage::{
-    death_root_pose, locomotion_root_pose, skin_palette_layers_planned, stationary_root_pose, AnimData, Mat4 as Bone,
+    death_root_pose, locomotion_root_pose, stationary_root_pose, AnimData, Mat4 as Bone,
     RootPose, Skeleton, SkinPlan, MAT4_IDENTITY,
 };
 use viewer::assets;
@@ -178,6 +178,7 @@ pub(super) fn ambient_palette(
     plan: &SkinPlan,
     idle_t: f32,
     playing: &crate::ambient_play::Playing,
+    world: &mut Vec<Bone>,
 ) -> Vec<Bone> {
     let layers: [(&AnimData, f32, f32); 2] = [
         (&anim.clip, idle_t, 1.0),
@@ -190,12 +191,14 @@ pub(super) fn ambient_palette(
         playing.time,
         playing.weight,
     );
-    skin_palette_layers_planned(
+    render::anim_dragonage::skin_palette_layers_in(
         &anim.skeleton,
         &[anim.plan(), plan],
         &layers,
         layers.len(),
         root.as_ref(),
+        |_, local| local,
+        world,
     )
 }
 
@@ -221,6 +224,10 @@ pub(super) struct LayerJob {
 impl LayerJob {
     /// The skin palette of this job (see [`skin_palette_layers_additive`]), with the plans of its layers.
     pub(super) fn palette(&self) -> Vec<Bone> {
+        self.palette_in(&mut Vec::new())
+    }
+
+    fn palette_in(&self, world: &mut Vec<Bone>) -> Vec<Bone> {
         let layers: Vec<(&AnimData, f32, f32)> = self
             .layers
             .iter()
@@ -231,7 +238,7 @@ impl LayerJob {
             .iter()
             .map(|plan| plan.as_deref().unwrap_or_else(|| self.anim.plan()))
             .collect();
-        let palette = render::anim_dragonage::skin_palette_layers_planned_with(
+        let palette = render::anim_dragonage::skin_palette_layers_in(
             &self.anim.skeleton,
             &plans,
             &layers,
@@ -253,6 +260,7 @@ impl LayerJob {
                 }
                 local
             },
+            world,
         );
         if blink_log() {
             if let Some(bone) = self
@@ -321,16 +329,16 @@ enum PoseJob {
 }
 
 impl PoseJob {
-    /// The palette of this job, with `world` as the scratch space of the plain poses.
+    /// The palette of this job, with reusable scratch space for the skeleton transforms.
     fn palette(&self, world: &mut Vec<Bone>) -> Vec<Bone> {
         match self {
-            PoseJob::Layered(job) => job.palette(),
+            PoseJob::Layered(job) => job.palette_in(world),
             PoseJob::Ambient {
                 anim,
                 plan,
                 idle_t,
                 playing,
-            } => ambient_palette(anim, plan, *idle_t, playing),
+            } => ambient_palette(anim, plan, *idle_t, playing, world),
             PoseJob::Plain { anim, t } => {
                 let mut out = vec![MAT4_IDENTITY; anim.skeleton.bone_count()];
                 anim.palette_into(*t, world, &mut out);
@@ -699,7 +707,10 @@ impl Play {
         self.pose_census(scene);
         if let Some(cutscene) = self.cutscene.as_ref().or_else(|| self.talk.as_ref()?.held_cut.as_ref()) {
             profile::time("cutscene pose", || {
-                cutscene.pose(live, scene, &mut self.mirror);
+                let tracked = &self.tracked;
+                cutscene.pose(live, scene, &mut self.mirror, |actor| {
+                    tracked.iter().find(|t| t.object == actor)?.last
+                });
             });
         }
         self.place_equipped_bowstrings(live, scene);
@@ -713,12 +724,11 @@ impl Play {
                 let Some(string) = &weapon.bowstring else { continue };
                 let placement = tracked.last.filter(|_| !live.renderer.is_hidden(live.scene, string.bow_draw))
                     .and_then(|actor| Some(actor * weapon_local(weapon, &self.mirror, scene)?));
-                let nock = if placement.is_none() || weapon.sheathed {
-                    None
-                } else if let Some(cut) = cut {
-                    cut.equipped_bow_nock(tracked.object)
-                } else {
-                    self.acting.get(&tracked.object).and_then(|acting| {
+                let nock = placement.filter(|_| !weapon.sheathed).and_then(|world| {
+                    if let Some(cut) = cut {
+                        cut.equipped_bow_nock(tracked.object, |nock| string.accepts_nock(world, nock))
+                    } else {
+                        let acting = self.acting.get(&tracked.object)?;
                         let release = acting.bow_string_release?;
                         let (_, time, _) = acting.at(self.elapsed)?;
                         if time >= release {
@@ -726,8 +736,8 @@ impl Play {
                         }
                         hook_world(&self.tracked, &self.mirror, scene, tracked.object, &draw_hand)
                             .map(|frame| frame.w_axis.truncate())
-                    })
-                };
+                    }
+                });
                 string.place(live, placement, nock);
             }
         }
@@ -1401,9 +1411,9 @@ impl Play {
             for &(draw, _) in &tracked.draws {
                 live.set_hidden(draw, !needed);
             }
-            let hands = self.world
-                .cutscene_weapons(tracked.object)
-                .or_else(|| held_cut?.actor_weapons(tracked.object));
+            let hands = self.cutscene.as_ref().or(held_cut)
+                .and_then(|cut| cut.actor_weapons(tracked.object))
+                .or_else(|| self.world.cutscene_weapons(tracked.object));
             if let Some(hands) = hands.filter(|_| needed) {
                 for &(draw, slot) in &tracked.weapon_slots {
                     if let Some(&drawn) = hands.get(slot as usize) {
@@ -2404,6 +2414,7 @@ mod tests {
     /// A clip with one constant rotation track per `(bone, rotation)`.
     fn clip(duration: f32, tracks: &[(&str, [f32; 4])]) -> AnimData {
         AnimData {
+            additive: false,
             ignore_scale: false,
             name: "test".into(),
             duration,
@@ -2719,7 +2730,7 @@ mod tests {
             weight: 1.0,
         };
         let plan = SkinPlan::new(&anim.skeleton, &ambient);
-        let palette = ambient_palette(&anim, &plan, 0.0, &playing);
+        let palette = ambient_palette(&anim, &plan, 0.0, &playing, &mut Vec::new());
         let idle_only = skin_palette_layers(&anim.skeleton, &[(&idle, 0.0, 1.0)]);
         let bind = MAT4_IDENTITY;
         // The spine is the idle's, the arm the ambient clip's over it
@@ -2742,7 +2753,7 @@ mod tests {
         let skel = skeleton(&["Root", "Spine", "Head"]);
         let idle = clip(2.0, &[("Spine", about_z(0.5))]);
         let anim = Animation::new(skel, idle.clone());
-        let palette = skin_palette_layers_planned(
+        let palette = render::anim_dragonage::skin_palette_layers_planned(
             &anim.skeleton,
             &[anim.plan()],
             &[(&idle, 0.0, 1.0)],

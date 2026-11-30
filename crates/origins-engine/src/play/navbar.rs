@@ -243,9 +243,7 @@ impl Play {
     pub(super) fn bar_over_book(&self) -> bool {
         self.hud_shown
             && self.hud.is_some()
-            && self
-                .bar_screen_open()
-                .is_some_and(|movie| !matches!(movie, "mainmenu" | "optionsmenu"))
+            && self.top_book().is_some()
     }
 
     /// Hand the navbar the page on display (`GUI.SelectedBookPage`, which the book screens set in their own attributes),

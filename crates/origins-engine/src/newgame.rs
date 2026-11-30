@@ -1349,6 +1349,7 @@ impl NewGame {
                             template_resref: template.clone(),
                             stealable: false,
                             droppable: *droppable != 0,
+                            material: None,
                             set_number: -1,
                         },
                     )

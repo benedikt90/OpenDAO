@@ -1661,6 +1661,7 @@ impl Front {
                         template_resref: template.clone(),
                         stealable: false,
                         droppable: *droppable != 0,
+                        material: None,
                         set_number: -1,
                     },
                 )
@@ -2027,6 +2028,9 @@ impl Front {
         }
         let clear = match self.world.as_mut() {
             Some(world) => {
+                if world.play.draw_cinematic_movie(&self.gpu, view, self.format, size) {
+                    return;
+                }
                 let aspect = crate::options_file::view_aspect(size);
                 profile::time("world draw", || {
                     self.renderer.draw(
@@ -3290,9 +3294,30 @@ pub(crate) mod tests {
             let world = front.world.as_mut().expect("new game");
             let status = world.play.status("");
             assert!(status.contains("area bed100ar_forest_clearing "), "{status}");
-            assert_eq!(world.play.current_cutscene().map(|cut| cut.name.as_str()), Some(expected));
+            let cut = world.play.current_cutscene().unwrap();
+            assert_eq!(cut.name, expected);
+            assert!(world.play.cinematic_movie_playing());
+            let previous = (expected == "game_intro").then(|| front.frame_image().unwrap());
             front.on_key(KeyCode::Escape, true);
             front.on_key(KeyCode::Escape, false);
+            if let Some(previous) = previous {
+                let mut next_movie = false;
+                for frame in 0..8 {
+                    let play = &front.world.as_ref().unwrap().play;
+                    if play.cinematic_movie_playing()
+                        && play.current_cutscene().is_some_and(|cut| cut.name == "bed100cs_intro")
+                    {
+                        next_movie = true;
+                        break;
+                    }
+                    assert!(
+                        front.frame_image().unwrap().as_raw() == previous.as_raw(),
+                        "the 3D world flashed during movie handoff on frame {frame}",
+                    );
+                    front.advance_without_draw(Duration::from_millis(u64::from(FRAME_MS)));
+                }
+                assert!(next_movie, "the next movie took over the held image");
+            }
         }
         // Wine skips the whole introduction and opens Tamlen’s next dialogue shot.
         for _ in 0..120 {
@@ -3310,6 +3335,55 @@ pub(crate) mod tests {
             }
         }
         panic!("the hunters' four dialogue choices never became available after the second Escape");
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH and a graphics adapter"]
+    fn skipping_a_dalish_statement_reaches_the_next_real_choices_without_replaying_the_cut() {
+        let mut front = test_front().expect("DAO_PATH");
+        crate::video::skip_by_default(false);
+        let (audio, _commands) = AppAudio::offline(
+            front.rm.clone(), Arc::new(front.names.clone()), Default::default(),
+        );
+        front.audio = Some(audio);
+        let steps = parse_script(
+            "start bed100ar_forest_clearing default_elf_dal_w; frames 120; escape; frames 80; \
+             escape; frames 3150; keypress Digit4; frames 1500; keypress Digit1; frames 1650; keypress Digit3"
+        ).unwrap();
+        drive(&mut front, &steps, Clock::Simulated, |_, _| unreachable!()).unwrap();
+        let dt = Duration::from_millis(u64::from(FRAME_MS));
+        for _ in 0..48 {
+            front.advance_without_draw(dt);
+        }
+        assert_eq!(
+            front.world.as_ref().unwrap().play.current_cutscene().map(|cut| cut.name.as_str()),
+            Some("51680_intro_7_2"),
+            "the human is answering the accusation",
+        );
+        front.on_key(KeyCode::Escape, true);
+        front.on_key(KeyCode::Escape, false);
+
+        let mut saw_trust_cut = false;
+        for _ in 0..1900 {
+            front.advance_without_draw(dt);
+            let play = &front.world.as_ref().unwrap().play;
+            if let Some(cut) = play.current_cutscene() {
+                saw_trust_cut |= cut.name == "51684_intro_9";
+            } else if saw_trust_cut {
+                // There is a short dispatch interval as the graph passes through its silent
+                // continuation replies. Playing the four recorded statements again takes seconds.
+                for _ in 0..16 {
+                    front.advance_without_draw(dt);
+                }
+                let play = &front.world.as_ref().unwrap().play;
+                let mut replies = play.visible_reply_strrefs();
+                replies.sort_unstable();
+                assert_eq!(replies, [51812, 51815, 51818]);
+                assert!(play.holds_dialogue_shot());
+                return;
+            }
+        }
+        panic!("Escape stranded the dialogue on a line with only an empty continuation");
     }
 
     #[test]

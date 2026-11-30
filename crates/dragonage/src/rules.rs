@@ -171,6 +171,15 @@ impl World {
     /// Make sure `id` has a creature record, loading its blueprint on first use. Returns false if
     /// the object is missing or not a creature.
     pub(crate) fn ensure_creature(&mut self, id: ObjectId) -> bool {
+        self.ensure_creature_with_equipment(id, &[])
+    }
+
+    /// Apply a placed creature's authored equipment list when it overrides the blueprint.
+    pub(crate) fn ensure_creature_with_equipment(
+        &mut self,
+        id: ObjectId,
+        equipment: &[crate::creature::EquippedItem],
+    ) -> bool {
         if self.rules.creatures.contains_key(&id) {
             return true;
         }
@@ -181,11 +190,22 @@ impl World {
             return false;
         }
         let resref = object.resref.clone();
-        let loaded = if resref.is_empty() {
+        let mut loaded = if resref.is_empty() {
             CreatureRules::default()
         } else {
             stats::load_blueprint(&self.resources, &resref).unwrap_or_default()
         };
+        if !equipment.is_empty() {
+            loaded.gear.retain(|item| item.slot.is_none());
+            loaded.gear.extend(equipment.iter().map(|item| stats::BlueprintItem {
+                slot: Some(item.slot),
+                resref: item.template_resref.clone(),
+                stack: 1,
+                set_number: i32::try_from(item.set_number).ok(),
+                droppable: item.droppable,
+                stealable: item.stealable,
+            }));
+        }
         self.rules.creatures.insert(id, loaded);
         self.apply_package_class(id);
         self.make_gear(id);

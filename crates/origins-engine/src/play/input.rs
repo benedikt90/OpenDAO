@@ -933,7 +933,7 @@ impl Play {
             }
             // The quickbar under a book takes the click on its slots (a click uses the slot's ability: its PerformAbility);
             // with no drag on, the bar gets the press and its release, as the navbar does (pass 604 found it took no click)
-            if !self.hud_drag && !self.bar_holds {
+            if self.bar_over_book() && !self.hud_drag && !self.bar_holds {
                 if let Some(hud) = self.hud.as_mut() {
                     if pressed && hud.pointer_on(super::hud::QUICKBAR, at, size, Some(true)) {
                         self.slot_press = true;
@@ -945,7 +945,7 @@ impl Play {
                     }
                 }
             }
-            if !pressed {
+            if !pressed && self.bar_over_book() {
                 // The release drops what the quickbar carries (an ability a drop displaced), else it is a drop on the bar
                 if self.bar_holds {
                     if let Some(hud) = self.hud.as_mut() {

@@ -184,10 +184,9 @@ impl<'w> DaHost<'w> {
 
     /// The table entry for `id`.
     pub fn info(&self, id: u16) -> Option<&'static FunctionInfo> {
-        self.table
-            .binary_search_by_key(&id, |f| f.id)
-            .ok()
-            .map(|i| &self.table[i])
+        self.table.get(usize::from(id)).filter(|f| f.id == id).or_else(|| {
+            self.table.binary_search_by_key(&id, |f| f.id).ok().map(|i| &self.table[i])
+        })
     }
 
     /// Register pure `routine` for function `id`. Returns false if the table has no such id.
@@ -333,6 +332,24 @@ fn same_signature(a: &FunctionInfo, b: &FunctionInfo) -> bool {
     a.ret == b.ret && a.params == b.params && a.defaults == b.defaults
 }
 
+impl nwscript::StaticSignature for FunctionInfo {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn return_type(&self) -> nwscript::Type {
+        self.ret
+    }
+    fn parameters(&self) -> &[nwscript::Type] {
+        self.params
+    }
+    fn minimum_args(&self) -> usize {
+        self.defaults.partition_point(Option::is_none)
+    }
+    fn append_defaults(&self, specified: usize, params: &mut Vec<Variable>) {
+        params.extend(self.defaults[specified..].iter().flatten().map(|d| d.to_variable()));
+    }
+}
+
 impl Host for DaHost<'_> {
     fn warning(&mut self, message: &str) {
         self.world.note_warning_text(message);
@@ -340,6 +357,13 @@ impl Host for DaHost<'_> {
 
     fn signature(&self, routine: u16) -> Option<Signature> {
         self.info(routine).map(FunctionInfo::signature)
+    }
+
+    fn static_signature(&self, routine: u16) -> Option<&'static dyn nwscript::StaticSignature> {
+        if !std::ptr::eq(self.table, DAO_FUNCTIONS) && !std::ptr::eq(self.table, DA2_FUNCTIONS) {
+            return None;
+        }
+        self.info(routine).map(|info| info as &dyn nwscript::StaticSignature)
     }
 
     fn call(&mut self, routine: u16, ctx: &mut FunctionContext<'_>) -> Result<(), Error> {
@@ -462,6 +486,29 @@ mod tests {
         World::new(std::sync::Arc::new(aurora::resman::ResMan::new(
             aurora::hash::HashAlgo::Fnv64,
         )))
+    }
+
+    #[test]
+    fn static_signatures_preserve_the_owned_layout_and_defaults() {
+        use nwscript::StaticSignature;
+
+        for info in DAO_FUNCTIONS.iter().chain(DA2_FUNCTIONS) {
+            let owned = info.signature();
+            assert_eq!(info.minimum_args(), owned.minimum_args(), "{}", info.name);
+            assert_eq!(info.defaults.len(), info.params.len(), "{}", info.name);
+            assert!(!matches!(info.ret, nwscript::Type::Any | nwscript::Type::Reference | nwscript::Type::ScriptState));
+            assert!(!info.params.contains(&nwscript::Type::Void));
+            for count in owned.minimum_args()..=info.params.len() {
+                let mut expected = Vec::new();
+                owned.append_defaults(count, &mut expected);
+                let mut actual = Vec::new();
+                info.append_defaults(count, &mut actual);
+                assert_eq!(actual, expected, "{} with {count} arguments", info.name);
+                for (&param, default) in info.params[count..].iter().zip(&actual) {
+                    assert!(param == nwscript::Type::Any || default.type_of() == param, "{}", info.name);
+                }
+            }
+        }
     }
 
     #[test]

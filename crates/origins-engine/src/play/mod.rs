@@ -102,8 +102,8 @@ use crate::Sky;
 use anim::wrap;
 
 /// The conversation's screen: the game's dialogue movie, with the messages it has sent.
-/// The worn items of the party's members, each by its slot and blueprint (see `Play::worn_of_party`).
-type WornOfParty = Vec<(ObjectId, Vec<(u32, String)>)>;
+/// The worn items of the party's members (see `Play::worn_of_party`).
+type WornOfParty = Vec<(ObjectId, Vec<dragonage::creature::EquippedItem>)>;
 
 const DIALOGUE_SCREEN: &str = "Conversation";
 /// The epilogue's slideshow screen (`BeginSlideshow`), which takes the same lines.
@@ -324,6 +324,8 @@ struct Talk {
     fixed_shot: Option<(crate::conversation_camera::Shot, Option<f32>)>,
     /// The last rendered shot and actor poses while this line waits for a reply.
     held_cut: Option<CutscenePlay>,
+    /// Authored statements already delivered or skipped by the last named dialogue cut.
+    cut_statements: Vec<(ObjectId, String, u32)>,
     /// Original and staged positions of a temporarily placed conversation participant.
     staged_partner: Option<(Vec3, Vec3)>,
     /// Explicit staged headtracks: actor, target, start and stop in the line.
@@ -926,6 +928,8 @@ pub struct Play {
     dialogue_eye_contact: bool,
     /// The cutscene the world is playing, while one plays (see [`crate::cutscene_play`]).
     cutscene: Option<CutscenePlay>,
+    /// Last cinematic picture while the next frame is being prepared.
+    movie_handoff: Option<crate::video::FrozenPicture>,
     /// The cutscene movie (letterbox and subtitles), made by the first cutscene and kept for the next.
     subtitles: Option<Subtitles>,
     /// The conversation screen, made by the first talk and kept for the next. None while no
@@ -1222,6 +1226,7 @@ impl Play {
             dialogue_look,
             dialogue_eye_contact,
             cutscene: None,
+            movie_handoff: None,
             subtitles: None,
             dialogue: None,
             game_screens: None,
@@ -1272,6 +1277,7 @@ impl Play {
             updates: 0,
             update_time: 0.0,
         };
+        play.shown_worn = Some(play.worn_of_party());
         play.adopt(scene, waypoint.as_deref(), false);
         let first = play.pending_scene.take().context("the area has no scene")?;
         Ok((play, first))
@@ -1443,7 +1449,10 @@ fn place_cutscene_props(
             }
         }
         if let Some(string) = &prop.bowstring {
-            string.place(live, placement, cut.and_then(|cut| cut.prop_bow_nock(prop.actor)));
+            let nock = placement.and_then(|world| {
+                cut?.prop_bow_nock(prop.actor, |nock| string.accepts_nock(world, nock))
+            });
+            string.place(live, placement, nock);
         }
     }
 }
@@ -1490,7 +1499,7 @@ impl Host for Play {
         // (which have no window loop) render them. In the window the frontend pumps as well: a harmless extra pass.
         crate::portrait::pump(live.gpu, live.renderer, &self.rm, time.dt);
         if self.frame.is_multiple_of(10)
-            && self.cutscene.is_none()
+            && !self.cinematic_active()
             && !self.loading
             && self.pending_switch.is_none()
             && (self.extra_followers() != self.followers
@@ -1503,8 +1512,8 @@ impl Host for Play {
             self.rebuild_party();
             return;
         }
-        // A cutscene's creature actors are made before it begins: the scene is built again with them
-        // here, and the cutscene begins on the next frame, when the new scene is the one drawn
+        // Rebuild for any actors and props the cut needs. Bind it on the replacement scene
+        // before that scene is drawn.
         // A cutscene cleared before it began leaves its creatures: they go now
         if self.cutscene.is_none() && self.world.game().cutscene.is_none() {
             for id in self.cutscene_owned.take().unwrap_or_default() {
@@ -1903,6 +1912,9 @@ impl Host for Play {
         format: wgpu::TextureFormat,
         size: (u32, u32),
     ) {
+        if self.draw_cinematic_movie(gpu, target, format, size) {
+            return;
+        }
         if let Some(rect) = self.selection_box() {
             let x = rect.left.clamp(0.0, size.0 as f64) as u32;
             let y = rect.top.clamp(0.0, size.1 as f64) as u32;
@@ -1926,7 +1938,6 @@ impl Host for Play {
         }
         if let Some(cutscene) = self.cutscene.as_mut() {
             cutscene.fade(gpu, target, format);
-            cutscene.movie(gpu, target, format, size);
         }
         let showing_cut = self.cutscene.as_ref().or_else(|| self.talk.as_ref()?.held_cut.as_ref());
         if let (Some(movie), Some(cutscene)) = (self.subtitles.as_mut(), showing_cut) {
@@ -2066,6 +2077,12 @@ impl Host for Play {
         if self.gpu_setup {
             self.setup_gpu(live);
         }
+        if self.begin_prepared_cutscene() {
+            self.cutscene_frame(0.0);
+            self.follow(camera, 0.0);
+            camera.include_scene_depth(scene.bounds);
+            self.camera_eye = Some(camera.eye);
+        }
         let aspect = crate::options_file::view_aspect(self.size);
         let view = View {
             frustum: Frustum::new(camera.view_proj(aspect)),
@@ -2073,7 +2090,9 @@ impl Host for Play {
             eye: camera.eye,
         };
         self.move_models(live, scene, &view, self.elapsed);
-        place_cutscene_props(live, &self.cutscene_props, &[], None);
+        let cut = self.cutscene.as_ref().or_else(|| self.talk.as_ref()?.held_cut.as_ref());
+        let cues = cut.map_or_else(Vec::new, CutscenePlay::model_cues);
+        place_cutscene_props(live, &self.cutscene_props, &cues, cut);
     }
 
     fn cursor_images(&self) -> Vec<Option<CursorImage>> {

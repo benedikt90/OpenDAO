@@ -164,6 +164,7 @@ pub fn facefx_blink_clip(actor: &Actor, timing: &AnimData) -> Option<AnimData> {
         }
     }
     Some(AnimData {
+        additive: true,
         ignore_scale: false,
         name: format!("{}.blink", actor.name),
         duration: end,
@@ -445,6 +446,7 @@ mod tests {
             [half.sin(), 0.0, 0.0, half.cos()]
         };
         AnimData {
+            additive: false,
             ignore_scale: false,
             name: "timing".into(),
             duration: 1.0,

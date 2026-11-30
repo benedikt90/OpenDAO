@@ -24,6 +24,7 @@ use viewer::camera::Camera;
 use viewer::gui::Fit;
 
 use crate::conversation_camera::{self, AreaSight, ChosenShot, Shot, HEAD_HEIGHT};
+use crate::cutscene_play::CutscenePlay;
 use crate::gui_manager::{GuiManager, Requests};
 
 use super::{
@@ -147,6 +148,30 @@ pub(super) fn queued_reply_index(
 /// (the reply's id is -1, or the string built from it has length 0).
 pub(super) fn lone_empty_reply(reply_texts: &[String]) -> bool {
     matches!(reply_texts, [only] if only.is_empty())
+}
+
+/// Consume this graph statement and any earlier cues that only exist in the timeline.
+fn consume_cut_statement(
+    statements: &mut Vec<(ObjectId, String, u32)>,
+    speaker: ObjectId,
+    voice: Option<(&str, u32)>,
+) -> bool {
+    let Some((bank, line)) = voice else {
+        return false;
+    };
+    let Some(index) = statements.iter().position(|(id, cue_bank, cue_line)| {
+        *id == speaker && *cue_line == line && cue_bank.eq_ignore_ascii_case(bank)
+    }) else {
+        return false;
+    };
+    statements.drain(..=index);
+    true
+}
+
+fn is_dialogue_description(text: &str) -> bool {
+    text.trim().strip_prefix("<desc>").is_some_and(|body| {
+        body.split_once("</desc>").is_some_and(|(_, after)| after.trim().is_empty())
+    })
 }
 
 /// The shipped action and description captions show their text in parentheses.
@@ -276,6 +301,7 @@ impl Play {
             authored: None,
             fixed_shot: None,
             held_cut: None,
+            cut_statements: Vec::new(),
             staged_partner: None,
             stage_headtracks: Vec::new(),
             stage_poses: HashMap::default(),
@@ -724,7 +750,7 @@ impl Play {
                 talk.cut_end = None;
             }
             if matches!(cut_end, Some(LineCutEnd::Playback)) {
-                self.finish_spoken_line(true);
+                self.finish_spoken_line();
             } else if !self.dialogue_line_in_progress() {
                 self.select_lone_empty_reply();
             }
@@ -791,7 +817,7 @@ impl Play {
             (Rc::clone(&talk.conv), current, replies, ready)
         };
         let caption = self.line_text(&conv.nodes[current].text);
-        let description = caption.starts_with("<desc>");
+        let description = is_dialogue_description(&caption);
         let line = dialogue_caption(&caption);
         let subtitles = self.subtitles_level();
         // The slideshow's picture: the line's texture (the movie's `Conversation.Picture`). The picture is fed, and the
@@ -862,6 +888,9 @@ impl Play {
             screens.set_value("Conversation.Picture", HostValue::String(picture.into()));
         }
         screens.set_conversation_responses(&responses, dialogue.shown, dialogue.serial, ready);
+        if finishing && ready {
+            screens.reveal_finished_conversation_responses();
+        }
         dialogue.shown = responses.len();
         dialogue.continues = ready
             && (responses.is_empty() || (responses.len() == 1 && responses[0].0.is_empty()));
@@ -1037,7 +1066,7 @@ impl Play {
             .as_ref()
             .and_then(|talk| talk.line.map(|line| talk.conv.nodes[line].text.clone()))
         {
-            if self.line_text(&caption).starts_with("<desc>") {
+            if is_dialogue_description(&self.line_text(&caption)) {
                 return false;
             }
         }
@@ -1067,9 +1096,48 @@ impl Play {
         true
     }
 
+    /// Retain the shot and note the authored statements that can account for subsequent
+    /// uncut dialogue nodes. Those nodes still run their graph actions and offer their replies.
+    pub(super) fn hold_line_cut(&mut self, ended: CutscenePlay, skipped: bool) {
+        let Some(talk) = self.talk.as_mut() else {
+            return;
+        };
+        if matches!(talk.cut_end, Some(LineCutEnd::Playback)) {
+            talk.cut_statements = ended.dialogue_statements(skipped);
+            if let Some(line) = talk.line {
+                let speaker = self.world.line_speaker(&talk.conv.nodes[line].speaker, talk.npc);
+                consume_cut_statement(&mut talk.cut_statements, speaker, line_voice(&talk.conv, line));
+            }
+        }
+        talk.held_cut = ended.has_camera().then_some(ended);
+    }
+
+    /// Continue through the graph nodes already spoken within the preceding cut, preserving its
+    /// pose, camera and attachments until the player chooses or a new statement takes over.
+    fn show_staged_statement(&mut self, line: usize) -> bool {
+        let Some(talk) = self.talk.as_mut() else {
+            return false;
+        };
+        let node = &talk.conv.nodes[line];
+        let speaker = self.world.line_speaker(&node.speaker, talk.npc);
+        let covered = !node.is_reply && node.cut_resref.is_empty()
+            && consume_cut_statement(&mut talk.cut_statements, speaker, line_voice(&talk.conv, line));
+        if !covered {
+            talk.cut_statements.clear();
+            return false;
+        }
+        talk.cut_end = None;
+        talk.later_shots.clear();
+        talk.line_in_progress = true;
+        let name_ref = self.world.object(speaker).map_or(0, |o| o.loc_name.str_ref);
+        self.world.record_conversation_line(name_ref, node.text.strref, false);
+        self.finish_spoken_line();
+        true
+    }
+
     /// Publish the response page after speech, or keep the native automatic transition
     /// for a line whose only reply is empty.
-    fn finish_spoken_line(&mut self, auto_continue: bool) {
+    fn finish_spoken_line(&mut self) {
         let Some(talk) = self.talk.as_mut() else {
             return;
         };
@@ -1085,7 +1153,7 @@ impl Play {
         if let Some(dialogue) = self.dialogue.as_mut() {
             dialogue.seen = dialogue.screens.messages().len();
         }
-        if !auto_continue || !self.select_lone_empty_reply() {
+        if !self.select_lone_empty_reply() {
             self.show_line(true);
         }
     }
@@ -1100,7 +1168,7 @@ impl Play {
         if !voice_playing && !self.cinematic_active() && self.talk.as_ref().is_some_and(|talk| {
             talk.line_in_progress && !matches!(talk.cut_end, Some(LineCutEnd::Playback))
         }) {
-            self.finish_spoken_line(true);
+            self.finish_spoken_line();
         }
     }
 
@@ -1132,10 +1200,8 @@ impl Play {
                 cut.stop_started_sounds(&mut self.world);
                 cut.stop_spoken_faces(&mut self.world);
                 cut.end_movie();
-                let held = cut.skip(&mut self.world);
-                if let Some(talk) = self.talk.as_mut().filter(|_| held.has_camera()) {
-                    talk.held_cut = Some(held);
-                }
+                let held = cut.skip_dialogue(&mut self.world);
+                self.hold_line_cut(held, true);
             } else if let Some(owner) = self.world.game().cutscene.as_ref().map(|cut| cut.object) {
                 if let Some(script) = self.world.end_cutscene() {
                     use dragonage::events::{Event, EventType};
@@ -1155,7 +1221,7 @@ impl Play {
         self.choices.clear();
         self.auto_clock = 0.0;
         self.reply_lock = 0.0;
-        self.finish_spoken_line(false);
+        self.finish_spoken_line();
         true
     }
 
@@ -1217,7 +1283,6 @@ impl Play {
             if let Some(face) = talk.held_expression.take() {
                 self.world.stop_line_face(&face);
             }
-            talk.held_cut = None;
         }
         if let Some(speaker) = self.talk.as_mut().and_then(|t| t.revert_speaker.take()) {
             self.reset_line_animation(speaker);
@@ -1228,6 +1293,10 @@ impl Play {
         let Some(line) = talk.line else {
             return;
         };
+        if self.show_staged_statement(line) {
+            return;
+        }
+        let talk = self.talk.as_ref().expect("the conversation is still open");
         let node = &talk.conv.nodes[line];
         let line_talk = node.text.clone();
         let has_authored_shot = node.shot.is_some();
@@ -1439,6 +1508,9 @@ impl Play {
             talk.line_clock = 0.0;
             talk.line_in_progress = line_in_progress;
             talk.cut_end = cut_end;
+            if !matches!(cut_end, Some(LineCutEnd::Playback)) {
+                talk.held_cut = None;
+            }
         }
         let mut started_face = false;
         if let Some(talk) = self.talk.as_ref() {
@@ -1518,6 +1590,12 @@ impl Play {
         }
         talk.line = current;
         talk.replies = replies;
+        let selected = &conv.nodes[line];
+        let implicit = selected.is_reply && selected.text.text.is_empty()
+            && (selected.text.strref == 0 || selected.blank_in_table);
+        if !implicit {
+            talk.cut_statements.clear();
+        }
         let terminal_reply =
             current.is_some_and(|line| conv.nodes[line].is_reply) && talk.replies.is_empty();
         // The reply the player chose is echoed; the NPC's answer is the current line

@@ -77,6 +77,7 @@ fn dump_lid_ring_path() {
     let idle = match std::env::var("DUMP_IDLE") {
         Ok(name) => assets::load_anim(&rm, &name).unwrap(),
         Err(_) => AnimData {
+            additive: false,
             ignore_scale: false,
             name: "idle".into(),
             duration: 1.0,
@@ -447,7 +448,7 @@ fn dump_translation_kinds() {
     }
 }
 
-/// DUMP (pass 297): the unread top-level fields of the ANI files (4011 to 4013 and 4040), counted,
+/// DUMP (pass 297): top-level flags of the ANI files (4011 to 4013 and 4040), counted,
 /// with the clips that have translation tracks per value of 4011 and some of their names.
 #[test]
 #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]

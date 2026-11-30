@@ -16,9 +16,10 @@ use aurora::gda::Table;
 use aurora::gff3::Gff3;
 use aurora::resman::ResMan;
 use dragonage::area::Area;
-use dragonage::creature::{Creature, EquippedItem};
+use dragonage::creature::Creature;
 use dragonage::placeable::Placeable;
-use dragonage::rules::items::slot::{MAIN_HAND, RANGED_AMMO};
+#[cfg(test)]
+use dragonage::rules::items::slot::RANGED_AMMO;
 use dragonage::script::funcs_m2da::{sheet_in, TwoDaRegistry};
 use dragonage::world::World;
 use glam::{Mat4, Vec3};
@@ -274,7 +275,7 @@ pub fn build_instances(
     build_instances_as(rm, area, hero, followers, &Appearances::default(), None)
 }
 
-/// [`build_instances`] with the appearances and generated ammunition of a running area.
+/// [`build_instances`] with the appearances and worn equipment of a running area.
 pub fn build_instances_as(
     rm: &ResMan,
     area: &Area,
@@ -319,7 +320,9 @@ pub(crate) fn build_instances_with_props<'a>(
         }
         let first = builder.placement_count();
         let result = builder.room(&room.file);
-        if let Ok(id) = i32::try_from(room.id) {
+        // A chunked environment lists its open terrain tiles here. They share the area's
+        // lighting across tile boundaries, so only the authored room layouts use room fog.
+        if let Some(id) = i32::try_from(room.id).ok().filter(|_| !area.chunked) {
             room_handles.push((id, first..builder.placement_count()));
         }
         match result {
@@ -381,14 +384,20 @@ pub(crate) fn build_instances_with_props<'a>(
     let mut tinted = Tinted::default();
     let mut weapons = Vec::new();
     let mut creature_blueprints = HashMap::default();
-    let default_ammunition = world.map(default_ammunition_by_creature).unwrap_or_default();
+    let placed_creatures: HashMap<_, _> = world
+        .into_iter()
+        .flat_map(World::area_instances)
+        .filter_map(|id| Some((world?.object(id)?.are_index?, id)))
+        .collect();
     for (index, creature) in area.creatures.iter().enumerate() {
         let mut creature = with_appearance(
             resolved_creature(rm, creature, &mut creature_blueprints),
             appearances.creatures.get(&index).copied(),
         );
-        if let Some((weapon, ammunition)) = default_ammunition.get(&index) {
-            apply_default_ammunition(&mut creature, weapon, ammunition);
+        if let Some(world) = world {
+            if let Some(&owner) = placed_creatures.get(&index) {
+                creature.equipped = world.equipment_of(owner);
+            }
         }
         if let Some(added) = add_creature(
             &mut builder,
@@ -409,20 +418,21 @@ pub(crate) fn build_instances_with_props<'a>(
         ..c
     };
     let party = hero
-        .map(|h| {
-            (
-                InstanceKind::Hero,
-                with_appearance(at_origin(h.clone()), appearances.hero),
-            )
+        .map(|hero| {
+            let mut creature = at_origin(hero.clone());
+            if let Some(world) = world {
+                if let Some(owner) = world.hero() {
+                    // An empty live inventory also overrides the saved equipment.
+                    creature.equipped = world.equipment_of(owner);
+                }
+            }
+            (InstanceKind::Hero, with_appearance(creature, appearances.hero))
         })
         .into_iter()
         .chain(followers.iter().enumerate().map(|(i, c)| {
             let row = appearances.followers.get(i).copied().flatten();
-            let creature = resolved_creature(rm, c, &mut creature_blueprints);
-            (
-                InstanceKind::Follower(i),
-                with_appearance(at_origin(creature), row),
-            )
+            // Callers resolve the follower's blueprint and equipment before building the scene.
+            (InstanceKind::Follower(i), with_appearance(at_origin(c.clone()), row))
         }));
     for (kind, member) in party {
         if let Some(added) = add_creature(
@@ -650,52 +660,6 @@ fn resolved_creature<'a>(
     creature
 }
 
-/// The automatically equipped ammo for the active weapons of area creatures. The world has
-/// initialized their gear before the scene is built, so it already knows each ammo blueprint.
-fn default_ammunition_by_creature(world: &World) -> HashMap<usize, (String, String)> {
-    world
-        .area_instances()
-        .into_iter()
-        .filter_map(|id| {
-            let index = world.object(id)?.are_index?;
-            let ammo = world.ammunition_of(id)?.0;
-            if !world.is_default_ammunition(ammo) {
-                return None;
-            }
-            let (_, weapon) = world
-                .equipped_of(id)
-                .into_iter()
-                .find(|&(slot, _)| slot == MAIN_HAND)?;
-            let weapon = world.object(weapon)?.resref.clone();
-            let ammo = world.object(ammo)?.resref.clone();
-            Some((index, (weapon, ammo)))
-        })
-        .collect()
-}
-
-fn apply_default_ammunition(creature: &mut Creature, weapon: &str, ammunition: &str) {
-    let mut active_gear = creature
-        .equipped
-        .iter()
-        .filter(|item| creature_model::WEAPON_SET_FIRST.contains(&item.set_number));
-    // The ARE can override the blueprint's loadout. Use the world's generated ammo only when
-    // it belongs to the same active weapon the scene is drawing, with no authored ammo already.
-    if active_gear
-        .clone()
-        .find(|item| item.slot == MAIN_HAND)
-        .is_some_and(|item| item.template_resref.eq_ignore_ascii_case(weapon))
-        && !active_gear.any(|item| item.slot == RANGED_AMMO)
-    {
-        creature.equipped.push(EquippedItem {
-            slot: RANGED_AMMO,
-            template_resref: ammunition.to_owned(),
-            stealable: false,
-            droppable: false,
-            set_number: -1,
-        });
-    }
-}
-
 #[cfg(test)]
 #[test]
 #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
@@ -716,22 +680,8 @@ fn area_archers_draw_the_quiver_of_their_generated_ammunition() {
     let tamlen = world.objects_with_tag("bed100cr_tamlen")[0];
     let index = world.object(tamlen).unwrap().are_index.unwrap();
 
-    let defaults = default_ammunition_by_creature(&world);
-    let (bow, arrows) = &defaults[&index];
-    assert_eq!(arrows, "gen_im_arrow");
-    let mut creature = resolved_creature(&rm, &area.creatures[index], &mut HashMap::default());
-    assert!(!creature.equipped.iter().any(|item| item.slot == RANGED_AMMO));
-    apply_default_ammunition(&mut creature, "not_the_rendered_bow", arrows);
-    assert!(!creature.equipped.iter().any(|item| item.slot == RANGED_AMMO));
-    apply_default_ammunition(&mut creature, bow, arrows);
-    let ammo = creature.equipped.last_mut().unwrap();
-    assert_eq!(ammo.slot, RANGED_AMMO);
-    assert_eq!(&ammo.template_resref, arrows);
-    ammo.template_resref = "authored_arrows".into();
-    apply_default_ammunition(&mut creature, bow, arrows);
-    let mut active_ammo = creature.equipped.iter().filter(|item| item.slot == RANGED_AMMO);
-    assert_eq!(active_ammo.next().unwrap().template_resref, "authored_arrows");
-    assert!(active_ammo.next().is_none(), "the authored ammo keeps its slot");
+    let worn = world.equipment_of(tamlen);
+    assert!(worn.iter().any(|item| item.slot == RANGED_AMMO && item.template_resref == "gen_im_arrow"));
 
     let built = build_instances_as(&rm, &area, None, &[], &Appearances::default(), Some(&world))
         .expect("Dalish scene built using the running world's equipment");
@@ -741,6 +691,27 @@ fn area_archers_draw_the_quiver_of_their_generated_ammunition() {
         .find(|instance| matches!(instance.kind, InstanceKind::Creature(i) if i == index))
         .expect("Tamlen's rendered creature");
     assert!(model.weapon_slots.iter().any(|&(_, slot)| slot == RANGED_AMMO));
+}
+
+#[test]
+#[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+fn room_fog_targets_rooms_but_not_terrain_chunks() {
+    let install = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+    let campaigns = dragonage::campaigns::Campaigns::discover(&install);
+    let campaign = campaigns.campaign(dragonage::chargen::MODULE_ORIGINS).unwrap();
+    let (rm, _) = campaigns.mount(&install, campaign).unwrap();
+    for (name, chunked) in [
+        ("bed100ar_forest_clearing", true),
+        ("bhm100ar_tower_level_1", false),
+    ] {
+        let node = campaign.area_node(name).unwrap();
+        let area = dragonage::area::load_area(&rm, &node.area, &node.environment).unwrap();
+        assert_eq!(area.chunked, chunked, "{name}");
+        assert!(area.rooms.len() > 1, "{name}");
+        let scene = build_instances(&rm, &area, None, &[]).unwrap();
+        assert_eq!(scene.room_draws.is_empty(), chunked, "{name}");
+        assert!(!scene.built.scene.draws.is_empty(), "{name}");
+    }
 }
 
 /// The animations creatures are posed with, read once per name. A name that does not load is

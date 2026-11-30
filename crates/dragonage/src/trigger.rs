@@ -596,6 +596,7 @@ mod tests {
             skydome: String::new(),
             start_point: String::new(),
             layout: String::new(),
+            chunked: false,
             rooms: Vec::new(),
             minimap: None,
             tag: resref.into(),

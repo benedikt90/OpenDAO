@@ -1833,7 +1833,7 @@ impl AppAudio {
     pub fn memory_rows(&self) -> Vec<viewer::mem::Row> {
         let payload = self.sounds.bank_bytes();
         vec![
-            ("cpu audio banks (encoded)", payload as u64),
+            ("cpu audio banks (tables and payloads)", payload as u64),
             (
                 "cpu audio decoded (cache)",
                 self.sounds.decoded_bytes() as u64,
@@ -3159,9 +3159,17 @@ impl AppAudio {
         let Some(ty) = filetype::from_extension("fsb") else {
             return false;
         };
-        let loaded = match self.rm.get(bank, ty) {
-            Ok(data) => self.sounds.load_fsb(bank, &data).map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
+        let loaded = if self.rm.supports_partial_reads(bank, ty) {
+            let rm = self.rm.clone();
+            let name = bank.to_owned();
+            self.sounds
+                .load_seekable_fsb(bank, move || rm.open(&name, ty))
+                .map_err(|e| e.to_string())
+        } else {
+            self.rm
+                .get(bank, ty)
+                .map_err(|e| e.to_string())
+                .and_then(|data| self.sounds.load_fsb(bank, &data).map_err(|e| e.to_string()))
         };
         match loaded {
             Ok(()) => {

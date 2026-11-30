@@ -527,7 +527,9 @@ fn held_weapon(
         .equipped
         .iter()
         .filter(|item| item.slot == slot && WEAPON_SET_FIRST.contains(&item.set_number))
-        .find_map(|item| weapon_of_item(rm, sheets, &item.template_resref, wield, slot))
+        .find_map(|item| {
+            weapon_of_item(rm, sheets, &item.template_resref, wield, slot, item.material)
+        })
 }
 
 /// The weapon of the item blueprint `resref`, held at the hand column `wield` of its base item.
@@ -538,6 +540,7 @@ fn weapon_of_item(
     resref: &str,
     wield: &str,
     slot: u32,
+    material: Option<u32>,
 ) -> Option<Weapon> {
     let uti = filetype::from_extension("uti")?;
     let data = rm.get(resref, uti).ok()?;
@@ -568,7 +571,7 @@ fn weapon_of_item(
         tree.to_owned()
     };
     let body_tint = top.get_uint("BodyTint").ok()?.unwrap_or(0);
-    let material = top.get_uint("Material").ok()?.unwrap_or(0);
+    let material = material.map(u64::from).unwrap_or(top.get_uint("Material").ok()?.unwrap_or(0));
     let tint_override = top.get_uint("TintOverride").ok()?.unwrap_or(0);
     let tint = tint_file_of(sheets, tint_override, body_tint, material)
         .and_then(|file| armour_tint(rm, &file));
@@ -1519,13 +1522,18 @@ pub struct Tinted {
 pub type ArmourCache = HashMap<(usize, String, String, bool), usize>;
 
 /// The tint file of the item blueprint `resref`, see [`tint_file_of`].
-fn item_tint_file(rm: &ResMan, sheets: &mut Sheets<'_>, resref: &str) -> Option<String> {
+fn item_tint_file(
+    rm: &ResMan,
+    sheets: &mut Sheets<'_>,
+    resref: &str,
+    material: Option<u32>,
+) -> Option<String> {
     let uti = filetype::from_extension("uti")?;
     let data = rm.get(resref, uti).ok()?;
     let gff = Gff3::parse_expecting(&data, UTI_TYPE).ok()?;
     let top = gff.top();
     let body_tint = top.get_uint("BodyTint").ok()?.unwrap_or(0);
-    let material = top.get_uint("Material").ok()?.unwrap_or(0);
+    let material = material.map(u64::from).unwrap_or(top.get_uint("Material").ok()?.unwrap_or(0));
     let tint_override = top.get_uint("TintOverride").ok()?.unwrap_or(0);
     tint_file_of(sheets, tint_override, body_tint, material)
 }
@@ -1616,7 +1624,7 @@ fn armour_tints(
             else {
                 continue;
             };
-            if let Some(tint) = item_tint_file(rm, sheets, &item.template_resref)
+            if let Some(tint) = item_tint_file(rm, sheets, &item.template_resref, item.material)
                 .and_then(|file| armour_tint(rm, &file))
             {
                 out.push((index, tint));
@@ -2674,11 +2682,86 @@ mod tests {
         let (rm, _) = aurora::dao::index_dao_with_names(&game).unwrap();
         let mut sheets = Sheets::new(&rm);
         for (resref, model) in [("gen_im_arrow", "w_qui_qu01a"), ("gen_im_bolt", "w_qui_bt01a")] {
-            let quiver = weapon_of_item(&rm, &mut sheets, resref, "WearL", 2).expect("authored quiver");
+            let quiver = weapon_of_item(&rm, &mut sheets, resref, "WearL", 2, None).expect("authored quiver");
             assert_eq!(quiver.model, model);
             assert_eq!(quiver.node, "Prop06");
-            assert!(weapon_of_item(&rm, &mut sheets, resref, "WieldR", 2).is_none());
+            assert!(weapon_of_item(&rm, &mut sheets, resref, "WieldR", 2, None).is_none());
         }
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn live_equipment_covers_humanoid_model_slots_and_nonvisual_accessories() {
+        use dragonage::rules::items::slot;
+        use dragonage::screens_backend::inventory::{apply, Command, View};
+        use dragonage::world::World;
+
+        let game = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, names) = aurora::dao::index_dao_with_names(&game).unwrap();
+        let rm = Arc::new(rm);
+        let campaigns = dragonage::campaigns::Campaigns::discover(&game);
+        let campaign = campaigns.campaign("Single Player").unwrap();
+        let mut world = World::new(rm.clone());
+        world.set_resource_names(&names);
+        world.load_module(campaign).unwrap();
+        let hero = world.create_fake_pc();
+        world.enter_module(hero);
+        let mut base = crate::area_scene::hero_blueprint(&rm).unwrap();
+        base.appearance_data.as_mut().unwrap().gender = Some(2);
+        let mut sheets = Sheets::new(&rm);
+        let mut models = |world: &World| {
+            let mut creature = base.clone();
+            creature.equipped = world.equipment_of(hero);
+            creature_models(&rm, &mut sheets, &creature, false).unwrap()
+        };
+        let mut removable = Vec::new();
+        for (slot, item) in [
+            (slot::CHEST, "gen_im_arm_cht_hvy_cer"),
+            (slot::GLOVES, "gen_im_arm_glv_hvy_cer"),
+            (slot::BOOTS, "gen_im_arm_bot_hvy_cer"),
+            (slot::HEAD, "gen_im_arm_hel_mas_tmp"),
+        ] {
+            let before = models(&world);
+            let id = world.wear_item_of(hero, item, Some(slot)).expect(item);
+            let current = models(&world);
+            assert_ne!(before.names, current.names, "{item} changes a drawn part");
+            removable.push((slot, id));
+        }
+        for (slot, item) in [
+            (slot::MAIN_HAND, "gen_im_wep_mel_lsw_lsw"),
+            (slot::OFF_HAND, "gen_im_arm_shd_kit_eam"),
+            (slot::RANGED_AMMO, "gen_im_arrow"),
+        ] {
+            let id = world.wear_item_of(hero, item, Some(slot)).expect(item);
+            let current = models(&world);
+            assert!(current.weapons.iter().any(|weapon| weapon.slot == slot), "{item}");
+            removable.push((slot, id));
+        }
+        let with_models = models(&world);
+        for (slot, item) in [
+            (slot::RING1, "gen_im_acc_rng_age"),
+            (slot::RING2, "gen_im_acc_rng_age"),
+            (slot::NECK, "gen_im_acc_amu_am10"),
+            (slot::BELT, "gen_im_acc_blt_and"),
+        ] {
+            let id = world.wear_item_of(hero, item, Some(slot)).expect(item);
+            let current = models(&world);
+            assert_eq!(current.names, with_models.names, "{item} has no model variation");
+            assert_eq!(current.weapons.len(), with_models.weapons.len(), "{item}");
+            removable.push((slot, id));
+        }
+
+        let view = View { owner: hero, container: None };
+        apply(&mut world, view, Command::SwitchWeaponSet);
+        assert!(models(&world).weapons.is_empty(), "the empty set has no attachments");
+        apply(&mut world, view, Command::SwitchWeaponSet);
+        assert_eq!(models(&world).weapons.len(), 3);
+        for (slot, item) in removable {
+            let result = apply(&mut world, view, Command::Unequip { item });
+            assert!(!world.equipment_of(hero).iter().any(|piece| piece.slot == slot), "{result}");
+        }
+        assert!(models(&world).weapons.is_empty());
+        eprintln!("verified 7 drawn slots, 4 nonvisual slots, both weapon sets, and unequip");
     }
 
     /// `weapon1.psh` lays the heraldry over the diffuse: read at `(u, 2 v)`, so its rows cover the top half of the
@@ -2988,7 +3071,7 @@ mod tests {
         let (rm, _) = aurora::dao::index_dao_with_names(&game).expect("index the install");
         let mut sheets = Sheets::new(&rm);
         let tint = |resref: &str, sheets: &mut Sheets<'_>| {
-            item_tint_file(&rm, sheets, resref).map(|f| f.to_ascii_lowercase())
+            item_tint_file(&rm, sheets, resref, None).map(|f| f.to_ascii_lowercase())
         };
         assert_eq!(
             tint("gen_im_arm_cht_hvy_drb", &mut sheets).as_deref(),
@@ -2999,6 +3082,10 @@ mod tests {
             Some("t3_arm_hst.tnt")
         );
         assert_eq!(tint("gen_im_cth_com_g00", &mut sheets), None);
+        let restored = item_tint_file(&rm, &mut sheets, "gen_im_arm_cht_hvy_drb", Some(3))
+            .map(|file| file.to_ascii_lowercase());
+        assert_eq!(restored.as_deref(), Some("t3_arm_hst.tnt"), "the saved material wins");
+
         let drb = armour_tint(&rm, "t3_arm_drb").expect("the dragonbone tint reads");
         assert_eq!(
             drb.colours[TNT_DIFFUSE_R][..3],
@@ -3036,7 +3123,7 @@ mod tests {
         let game = std::path::PathBuf::from(std::env::var("DAO_PATH").expect("set DAO_PATH"));
         let (rm, _) = aurora::dao::index_dao_with_names(&game).expect("index the install");
         let mut sheets = Sheets::new(&rm);
-        let file = item_tint_file(&rm, &mut sheets, "gen_im_wep_mel_axe_axe")
+        let file = item_tint_file(&rm, &mut sheets, "gen_im_wep_mel_axe_axe", None)
             .map(|f| f.to_ascii_lowercase());
         assert_eq!(file.as_deref(), Some("t3_wpn_irn.tnt"));
         let tint = armour_tint(&rm, "t3_wpn_irn").expect("the iron weapon tint reads");
@@ -3433,6 +3520,7 @@ mod tests {
             inverse_bind,
         };
         let clip = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "idle".into(),
             duration: 1.0,

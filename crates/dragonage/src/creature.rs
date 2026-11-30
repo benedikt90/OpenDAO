@@ -74,6 +74,8 @@ pub struct EquippedItem {
     pub template_resref: String,
     pub stealable: bool,
     pub droppable: bool,
+    /// The material of the live item. Blueprint entries take it from the UTI.
+    pub material: Option<u32>,
     /// `SetNumber`, -1 if absent.
     pub set_number: i64,
 }
@@ -147,6 +149,7 @@ impl EquippedItem {
             template_resref: gff.get_string("TemplateResRef")?.unwrap_or_default(),
             stealable: gff.get_bool("Stealable")?.unwrap_or(false),
             droppable: gff.get_bool("Droppable")?.unwrap_or(false),
+            material: None,
             set_number: gff.get_sint("SetNumber")?.unwrap_or(-1),
         })
     }

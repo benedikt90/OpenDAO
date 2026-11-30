@@ -332,12 +332,9 @@ struct Run {
     calls: u32,
 }
 
-/// Whether a walker can route through and use a door: it must be usable, and a locked one
-/// (`locked`) opens only to the key `key` (its KeyName, empty when it names none), which one of
-/// the `carried` item tags matches. A locked door with no key is a wall for the planner.
-pub(crate) fn locked_door_opens(usable: bool, locked: bool, key: &str, carried: &[String]) -> bool {
-    usable
-        && (!locked || (!key.is_empty() && carried.iter().any(|tag| tag.eq_ignore_ascii_case(key))))
+/// An unlocked door only needs to be usable. Read and check a key only when locked.
+fn locked_door_opens(usable: bool, locked: bool, carries_key: impl FnOnce() -> bool) -> bool {
+    usable && (!locked || carries_key())
 }
 
 #[cfg(test)]
@@ -371,23 +368,26 @@ mod door_route_tests {
     /// Seeded: a closed door opens to anyone; a locked one only to its key, and never without one.
     #[test]
     fn a_locked_door_routes_only_with_its_key() {
-        let carried = vec!["gen_rope".to_string(), "bhn_cellar_key".to_string()];
-        assert!(locked_door_opens(true, false, "", &[]), "closed, no key");
-        assert!(!locked_door_opens(false, false, "", &[]), "not usable");
+        let carried = ["gen_rope", "bhn_cellar_key"];
+        let has = |key: &str, carried: &[&str]| {
+            !key.is_empty() && carried.iter().any(|tag| tag.eq_ignore_ascii_case(key))
+        };
+        assert!(locked_door_opens(true, false, || has("", &[])), "closed, no key");
+        assert!(!locked_door_opens(false, false, || has("", &[])), "not usable");
         assert!(
-            !locked_door_opens(true, true, "", &carried),
+            !locked_door_opens(true, true, || has("", &carried)),
             "locked, no KeyName: lockpicking is not modelled"
         );
         assert!(
-            !locked_door_opens(true, true, "bhn_gate_key", &carried),
+            !locked_door_opens(true, true, || has("bhn_gate_key", &carried)),
             "locked, the party carries another key"
         );
         assert!(
-            locked_door_opens(true, true, "BHN_CELLAR_KEY", &carried),
+            locked_door_opens(true, true, || has("BHN_CELLAR_KEY", &carried)),
             "locked, the key is carried (tags compare without case)"
         );
         assert!(
-            !locked_door_opens(true, true, "bhn_cellar_key", &[]),
+            !locked_door_opens(true, true, || has("bhn_cellar_key", &[])),
             "locked, nobody carries the key"
         );
     }
@@ -528,6 +528,8 @@ pub struct ActionState {
     /// own shape when it has one (see [`World::set_placeable_box`]). Applied to the navmesh when it is
     /// built.
     placeable_boxes: HashMap<ObjectId, (Vec3, Vec3, bool, bool, Option<PlaceableShape>)>,
+    /// Effective blocking and door routing last applied to the current mesh.
+    applied_placeables: HashMap<ObjectId, (bool, bool)>,
     /// The failed-walk log lines already written, so a walk that fails again and again (a follower that cannot
     /// reach its place) is logged at the 1st, 2nd, 4th ... failure and not every time (pass 299).
     walk_fail_log: RepeatLimiter,
@@ -548,6 +550,7 @@ impl ActionState {
     pub(crate) fn set_area_source(&mut self, id: ObjectId, area: Area) {
         self.area_source = Some((id, area));
         self.placeable_boxes.clear();
+        self.applied_placeables.clear();
     }
 
     /// Drop what is kept for an object that has been removed from the world.
@@ -2244,25 +2247,43 @@ impl World {
     /// [`locked_door_opens`]): the door is usable, and if it is locked the party carries its key.
     /// Lockpicking is not modelled, so a locked door without its key is a wall for the planner.
     pub fn door_openable(&self, door: ObjectId) -> bool {
-        let Some(object) = self.object(door) else {
-            return false;
-        };
-        let locked = self.is_locked(door);
-        let key = crate::script::funcs_query::blueprint_text(self, door, "KeyName");
-        let carried: Vec<String> = self
-            .party_pool()
-            .into_iter()
-            .filter_map(|item| self.object(item).map(|o| o.tag.clone()))
-            .collect();
-        locked_door_opens(object.usable, locked, &key, &carried)
+        self.door_openable_with(door, |key| self.party_carries_key(&self.party_pool(), key))
     }
 
-    /// Re-apply every placeable box to the navmesh, so a door's route follows its lock and the
-    /// party's keys as they are now (a key picked up since the mesh was built counts).
+    fn party_carries_key(&self, items: &[ObjectId], key: &str) -> bool {
+        items.iter().any(|&id| {
+            self.object(id).is_some_and(|o| o.tag.eq_ignore_ascii_case(key))
+        })
+    }
+
+    fn door_openable_with(&self, door: ObjectId, carries_key: impl FnOnce(&str) -> bool) -> bool {
+        let usable = self.object(door).is_some_and(|o| o.usable);
+        locked_door_opens(usable, self.is_locked(door), || {
+            let key = crate::script::funcs_query::blueprint_text(self, door, "KeyName");
+            !key.is_empty() && carries_key(&key)
+        })
+    }
+
+    /// Recheck active flags, locks, and carried keys without rebuilding unchanged footprints.
     fn refresh_door_routing(&mut self) {
-        let ids: Vec<ObjectId> = self.actions.placeable_boxes.keys().copied().collect();
-        for id in ids {
-            self.apply_placeable_box(id);
+        let key = self.current_area().unwrap_or(ObjectId::INVALID);
+        if !matches!(&self.actions.nav, Some((k, Some(_))) if *k == key) {
+            return;
+        }
+        let items = std::cell::OnceCell::new();
+        let changed: Vec<_> = self.actions.placeable_boxes.iter().filter_map(
+            |(&id, &(_, _, blocking, door, _))| {
+                let blocks = self.box_blocks(id, blocking);
+                let opens = blocks && door && self.door_openable_with(id, |key| {
+                    self.party_carries_key(items.get_or_init(|| self.party_pool()), key)
+                });
+                (self.actions.applied_placeables.get(&id) != Some(&(blocks, opens)))
+                    .then_some((id, blocks, opens))
+            },
+        ).collect();
+
+        for (id, blocks, opens) in changed {
+            self.apply_placeable_state(id, blocks, opens);
         }
     }
 
@@ -2407,25 +2428,17 @@ impl World {
             }
             _ => None,
         };
-        let built = built.map(|mut mesh| {
-            for (&id, (min, max, blocking, door, shape)) in &self.actions.placeable_boxes {
-                if *blocking && std::env::var_os("DAO_ROUTE_LOG").is_some() {
+        self.actions.nav = Some((key, built));
+        self.actions.applied_placeables.clear();
+        if std::env::var_os("DAO_ROUTE_LOG").is_some() && self.actions.navmesh_for(area).is_some() {
+            for (&id, (min, max, blocking, door, _)) in &self.actions.placeable_boxes {
+                if *blocking {
                     let tag = self.object(id).map_or("", |o| o.tag.as_str());
                     eprintln!("[box] {id:?} {tag} min {min:?} max {max:?} door {door}");
                 }
-                mesh.set_placeable_shape(
-                    id,
-                    *min,
-                    *max,
-                    self.box_blocks(id, *blocking),
-                    *door,
-                    self.door_openable(id),
-                    shape.clone(),
-                );
             }
-            mesh
-        });
-        self.actions.nav = Some((key, built));
+        }
+        self.refresh_door_routing();
     }
 
     /// Set the box of placeable `id` in the current area, in world space, and whether it blocks
@@ -2474,17 +2487,21 @@ impl World {
     /// Apply the box of `id` to the navmesh of the current area, if it is built. Called again when the
     /// placeable's active flag changes (see `World::debug_set_object_active`).
     pub(crate) fn apply_placeable_box(&mut self, id: ObjectId) {
-        let Some((min, max, blocking, door, shape)) =
-            self.actions.placeable_boxes.get(&id).cloned()
-        else {
+        let Some(&(_, _, blocking, door, _)) = self.actions.placeable_boxes.get(&id) else {
             return;
         };
         let blocks = self.box_blocks(id, blocking);
+        let opens = blocks && door && self.door_openable(id);
+        self.apply_placeable_state(id, blocks, opens);
+    }
+
+    fn apply_placeable_state(&mut self, id: ObjectId, blocks: bool, opens: bool) {
         let key = self.current_area().unwrap_or(ObjectId::INVALID);
-        let openable = self.door_openable(id);
         if let Some((k, Some(mesh))) = self.actions.nav.as_mut() {
             if *k == key {
-                mesh.set_placeable_shape(id, min, max, blocks, door, openable, shape);
+                let (min, max, _, door, shape) = &self.actions.placeable_boxes[&id];
+                mesh.set_placeable_shape(id, *min, *max, blocks, *door, opens, shape.clone());
+                self.actions.applied_placeables.insert(id, (blocks, opens));
             }
         }
     }
@@ -2545,6 +2562,7 @@ impl World {
     /// Use `navmesh` for the current area. For tests and synthetic areas.
     #[cfg(test)]
     pub(crate) fn set_navmesh(&mut self, navmesh: NavMesh) {
+        self.actions.applied_placeables.clear();
         let key = self.current_area().unwrap_or(ObjectId::INVALID);
         self.actions.nav = Some((key, Some(navmesh)));
     }
@@ -3662,6 +3680,34 @@ mod tests {
         let cmd = walk_to([8.5, 4.5, 0.0]);
         world.add_command(pc, &cmd, false, false, None);
         (world, pc, door, cmd)
+    }
+
+    #[test]
+    fn route_refresh_keeps_the_footprint_and_rechecks_world_changes() {
+        let (mut world, _, door, _) = walk_through_a_door(true, true);
+        let cell = (5, 4);
+        let mesh = |world: &World| world.actions.navmesh_for(world.current_area()).unwrap().clone();
+
+        let initial = mesh(&world);
+        assert_eq!(initial.door_at(cell), Some(door));
+        world.refresh_door_routing();
+        assert_eq!(mesh(&world), initial);
+
+        let object = world.object_mut(door).unwrap();
+        object.overrides.placeable_state = Some(crate::placeable::LOCKED_STATE);
+        world.refresh_door_routing();
+        assert_eq!(mesh(&world).door_at(cell), None);
+        assert!(!mesh(&world).is_walkable([5.5, 4.5, 0.0]));
+
+        world.object_mut(door).unwrap().active = false;
+        world.refresh_door_routing();
+        assert!(mesh(&world).is_walkable([5.5, 4.5, 0.0]));
+
+        let object = world.object_mut(door).unwrap();
+        object.active = true;
+        object.overrides.placeable_state = None;
+        world.refresh_door_routing();
+        assert_eq!(mesh(&world), initial);
     }
 
     #[test]

@@ -67,7 +67,7 @@
 //!   angle, since the rest value is 0x8001, but this is not verified. Those tracks are skipped
 //!   and listed in [`AnimData::skipped`]. The REA search for `_rotation` in `DAOrigins.exe`
 //!   found one string and no xrefs, so the reader was not located.
-//! - The ANI fields 4011-4013 are not interpreted. Some animations have very long
+//! - ANI fields 4012 and 4013 are not interpreted. Some animations have very long
 //!   durations (one file reports 36000 s), which was not checked.
 //! - MMH fields 6235, 6275, 6306 and 6330 are not interpreted. 6256 matched the bone count in
 //!   `hm_arm`.
@@ -99,8 +99,6 @@ const fn tag(id: &[u8; 4]) -> u32 {
 
 const ANI_TYPE: u32 = tag(b"ANI ");
 const ANI_VERSION: u32 = tag(b"V0.1");
-const MMH_TYPE: u32 = tag(b"MMH ");
-const MMH_VERSION: u32 = tag(b"V0.1");
 
 const LABEL_NODE: u32 = tag(b"node");
 /// A crust hook (`CrustHookN`, field 6235 is its body part). It hangs from a bone with no transform
@@ -112,6 +110,7 @@ const LABEL_ROTA: u32 = tag(b"rota");
 const F_ANI_TRACKS: u32 = 4005;
 const F_ANI_NAME: u32 = 4006;
 const F_ANI_DURATION: u32 = 4009;
+const F_ANI_ADDITIVE: u32 = 4011;
 const F_ANI_IGNORE_SCALE: u32 = 4040;
 const F_TRACK_NAME: u32 = 4000;
 const F_TRACK_KIND: u32 = 4001;
@@ -178,6 +177,8 @@ pub struct Track {
 /// A parsed `.ani` animation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimData {
+    /// ANI field 4011 marks keys that are offsets from the current pose.
+    pub additive: bool,
     /// ANI field 4040 bypasses the appearance multiplier on sampled translation keys.
     pub ignore_scale: bool,
     pub name: String,
@@ -560,6 +561,7 @@ impl AnimData {
         }
 
         Ok(AnimData {
+            additive: top.get_bool(F_ANI_ADDITIVE)?.unwrap_or(false),
             ignore_scale: top.get_bool(F_ANI_IGNORE_SCALE)?.unwrap_or(false),
             name,
             duration,
@@ -730,9 +732,12 @@ impl Skeleton {
     /// Build the skeleton from MMH data. Bones are the nodes with a skin bone index (field
     /// 6254). Each node's bind pose is its local `trsl` and `rota`, composed down the tree.
     pub fn from_mmh(data: &[u8]) -> Result<Skeleton> {
-        let gff = Gff4::parse_with_type(data, MMH_TYPE)?;
-        check_version(gff.type_version(), MMH_VERSION, "MMH")?;
-        let top = gff.top_level();
+        Self::from_hierarchy(&crate::model_dragonage::Mmh::parse(data)?)
+    }
+
+    /// Build the bind skeleton from an already decoded model hierarchy.
+    pub fn from_hierarchy(mmh: &crate::model_dragonage::Mmh) -> Result<Skeleton> {
+        let top = mmh.top_level();
 
         let mut nodes = Vec::new();
         for child in child_structs(&top)? {
@@ -1276,32 +1281,35 @@ pub fn skin_palette_from_tracks(
         skeleton,
         motion,
         layers,
-        found,
+        |layer, node| found[layer][node],
         additive_from,
         None,
         root,
         |_, local| local,
+        &mut Vec::new(),
     )
 }
 
 /// Apply a final node-local adjustment after blending the body layers, before parent transforms.
-fn skin_palette_from_tracks_with(
+fn skin_palette_from_tracks_with<'a>(
     skeleton: &Skeleton,
     motion: &[Motion],
     layers: &[(&AnimData, f32, f32)],
-    found: &[Vec<Option<&Track>>],
+    track_at: impl Fn(usize, usize) -> Option<&'a Track>,
     additive_from: usize,
     cutscene_body_from: Option<usize>,
     root: Option<&RootPose>,
     tweak: impl Fn(usize, Transform) -> Transform,
+    world: &mut Vec<Mat4>,
 ) -> Vec<Mat4> {
     let fallback_end = cutscene_body_from.unwrap_or(additive_from);
-    let mut world: Vec<Mat4> = Vec::with_capacity(skeleton.nodes.len());
+    world.clear();
+    world.reserve(skeleton.nodes.len());
     for (i, node) in skeleton.nodes.iter().enumerate() {
         let mut local = match layers.first() {
             Some(&(clip, t, _)) => animated_from(
                 node,
-                found[0][i],
+                track_at(0, i),
                 motion[i],
                 t,
                 clip.translation_scale(skeleton),
@@ -1309,7 +1317,7 @@ fn skin_palette_from_tracks_with(
             None => node.bind,
         };
         for (layer, &(clip, t, weight)) in layers.iter().enumerate().take(fallback_end).skip(1) {
-            let Some(track) = found[layer][i] else {
+            let Some(track) = track_at(layer, i) else {
                 continue;
             };
             if weight <= 0.0 || (motion[i] == Motion::Travel && !root_stays_put(track)) {
@@ -1335,17 +1343,21 @@ fn skin_palette_from_tracks_with(
                 node,
                 motion[i],
                 local,
-                layers[body.clone()]
-                    .iter()
-                    .zip(&found[body])
-                    .filter_map(|(&(clip, t, weight), tracks)| {
-                        Some((tracks[i]?, t, weight, clip.translation_scale(skeleton)))
-                    }),
+                layers[body.clone()].iter().enumerate().filter_map(
+                    |(offset, &(clip, t, weight))| {
+                        Some((
+                            track_at(body.start + offset, i)?,
+                            t,
+                            weight,
+                            clip.translation_scale(skeleton),
+                        ))
+                    },
+                ),
             );
         }
         if motion[i] == Motion::Bone {
             for (layer, &(clip, t, weight)) in layers.iter().enumerate().skip(additive_from.max(1)) {
-                let Some(track) = found[layer][i] else {
+                let Some(track) = track_at(layer, i) else {
                     continue;
                 };
                 if weight <= 0.0 {
@@ -1482,9 +1494,22 @@ pub fn skin_palette_layers_planned_with(
     root: Option<&RootPose>,
     tweak: impl Fn(usize, Transform) -> Transform,
 ) -> Vec<Mat4> {
-    let found = planned_layer_tracks(skeleton, plans, layers);
+    skin_palette_layers_in(skeleton, plans, layers, additive_from, root, tweak, &mut Vec::new())
+}
+
+/// Sample the same layers with a reusable buffer for the skeleton's world transforms.
+pub fn skin_palette_layers_in(
+    skeleton: &Skeleton,
+    plans: &[&SkinPlan],
+    layers: &[(&AnimData, f32, f32)],
+    additive_from: usize,
+    root: Option<&RootPose>,
+    tweak: impl Fn(usize, Transform) -> Transform,
+    world: &mut Vec<Mat4>,
+) -> Vec<Mat4> {
+    let track_at = planned_layer_tracks(skeleton, plans, layers);
     let motion = plans.first().map_or(&[][..], |plan| plan.motion());
-    skin_palette_from_tracks_with(skeleton, motion, layers, &found, additive_from, None, root, tweak)
+    skin_palette_from_tracks_with(skeleton, motion, layers, track_at, additive_from, None, root, tweak, world)
 }
 
 /// Poses a CUT blend tree. The layers below `body_from` are the fallback pose.
@@ -1499,40 +1524,34 @@ pub fn skin_palette_cutscene_planned_with(
     root: Option<&RootPose>,
     tweak: impl Fn(usize, Transform) -> Transform,
 ) -> Vec<Mat4> {
-    let found = planned_layer_tracks(skeleton, plans, layers);
+    let track_at = planned_layer_tracks(skeleton, plans, layers);
     let motion = plans.first().map_or(&[][..], |plan| plan.motion());
     skin_palette_from_tracks_with(
         skeleton,
         motion,
         layers,
-        &found,
+        track_at,
         additive_from,
         Some(body_from),
         root,
         tweak,
+        &mut Vec::new(),
     )
 }
 
-fn planned_layer_tracks<'a>(
+fn planned_layer_tracks<'a, 'b>(
     skeleton: &Skeleton,
-    plans: &[&SkinPlan],
-    layers: &[(&'a AnimData, f32, f32)],
-) -> Vec<Vec<Option<&'a Track>>> {
+    plans: &'b [&SkinPlan],
+    layers: &'b [(&'a AnimData, f32, f32)],
+) -> impl Fn(usize, usize) -> Option<&'a Track> + use<'a, 'b> {
     assert_eq!(plans.len(), layers.len(), "one skin plan per layer");
-    layers
-        .iter()
-        .zip(plans)
-        .map(|(&(clip, _, _), plan)| {
-            assert!(
-                plan.fits(skeleton, clip),
-                "skin plan was built for another skeleton or clip"
-            );
-            plan.track_of_node()
-                .iter()
-                .map(|track| track.map(|i| &clip.tracks[i]))
-                .collect()
-        })
-        .collect()
+    for (&(clip, _, _), plan) in layers.iter().zip(plans) {
+        assert!(
+            plan.fits(skeleton, clip),
+            "skin plan was built for another skeleton or clip"
+        );
+    }
+    move |layer, node| plans[layer].track_of_node()[node].map(|track| &layers[layer].0.tracks[track])
 }
 
 /// A root-motion node posed by a clip (see [`death_root_pose`]): the node's index in the skeleton,
@@ -1998,6 +2017,7 @@ mod tests {
     #[test]
     fn anim_sample_defaults_and_case_insensitive_lookup() {
         let anim = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "a".into(),
             duration: 2.0,
@@ -2020,6 +2040,7 @@ mod tests {
     fn track_lookup_handles_long_duplicate_and_non_ascii_names() {
         let long = "Bone_".repeat(20);
         let anim = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "a".into(),
             duration: 1.0,
@@ -2154,6 +2175,7 @@ mod tests {
             ],
         };
         let clip1 = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "one".into(),
             duration: 3.0,
@@ -2178,6 +2200,7 @@ mod tests {
             ],
         };
         let clip2 = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "two".into(),
             duration: 1.0,
@@ -2289,6 +2312,7 @@ mod tests {
         ));
         // At rest nothing moves a vertex: a mesh already at the moved place stays there
         let rest = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "rest".into(),
             duration: 1.0,
@@ -2301,6 +2325,7 @@ mod tests {
         // A quarter turn about z of the arm (a track on its own node): the point 1 unit along x from
         // the moved pivot (1, 0.5, 0) goes to the pivot plus (0, 1, 0)
         let bend = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "bend".into(),
             duration: 1.0,
@@ -2373,6 +2398,7 @@ mod tests {
 
     fn lid_idle() -> AnimData {
         AnimData {
+            additive: false,
             ignore_scale: false,
             name: "idle".into(),
             duration: 1.0,
@@ -2461,6 +2487,7 @@ mod tests {
         let angle = -43.0f32.to_radians();
         let (s, c) = (angle * 0.5).sin_cos();
         let blink = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "blink".into(),
             duration: 1.0,
@@ -2546,6 +2573,7 @@ mod tests {
         };
 
         let rest = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "rest".into(),
             duration: 1.0,
@@ -2561,6 +2589,7 @@ mod tests {
         // Rotate the arm 90 degrees about z at the bone's pivot. A point on the arm, at
         // (2, 0, 0), should move to (1, 1, 0) in model space.
         let bend = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "bend".into(),
             duration: 1.0,
@@ -2620,6 +2649,7 @@ mod tests {
             ],
         };
         let clip = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "bend".into(),
             duration: 1.0,
@@ -2679,6 +2709,7 @@ mod tests {
             .unwrap()],
         };
         let spin = |bone: &str| AnimData {
+            additive: false,
             ignore_scale: false,
             name: "spin".into(),
             duration: 1.0,
@@ -2762,6 +2793,7 @@ mod tests {
 
     fn clip_of(tracks: Vec<Track>) -> AnimData {
         AnimData {
+            additive: false,
             ignore_scale: false,
             name: "c".into(),
             duration: 1.0,
@@ -2888,6 +2920,7 @@ mod tests {
     /// A clip with a root track of `keys` (time, position, rotation) and nothing else.
     fn root_clip(duration: f32, keys: &[(f32, Vec3, Quat)]) -> AnimData {
         AnimData {
+            additive: false,
             ignore_scale: false,
             name: "root".into(),
             duration,
@@ -2988,6 +3021,7 @@ mod tests {
             }],
             skipped: Vec::new(),
             index: TrackIndex::default(),
+            additive: false,
             ignore_scale: false,
         };
         let middle = locomotion_root_pose(&skeleton, &clip, 0.5, 1.0).unwrap();
@@ -3299,6 +3333,7 @@ mod tests {
 
         // The rest pose must give identity palettes, which checks the bind-pose math.
         let empty = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "empty".into(),
             duration: 1.0,
@@ -3355,6 +3390,7 @@ mod tests {
             inverse_bind: vec![mat4_inverse(&transform_matrix(&Transform::default())).unwrap()],
         };
         let turn = |angle: f32| AnimData {
+            additive: false,
             ignore_scale: false,
             name: "turn".into(),
             duration: 1.0,
@@ -3398,6 +3434,7 @@ mod tests {
             inverse_bind: vec![MAT4_IDENTITY],
         };
         let clip = |tracks: usize| AnimData {
+            additive: false,
             ignore_scale: false,
             name: "clip".into(),
             duration: 1.0,

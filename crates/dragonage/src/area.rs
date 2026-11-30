@@ -29,6 +29,7 @@ const ENV_AREA_ID: u32 = 3011;
 const ENV_AREA_NAME: u32 = 3012;
 const ENV_AREA_ROOM_LIST: u32 = 3016;
 const ENV_AREA_SKYDOME_MODEL: u32 = 3025;
+const ENV_AREA_CHUNK_IS_CHUNK: u32 = 3122;
 const ENV_AREA_LAYOUT_NAME: u32 = 3127;
 const ENV_AREA_START_POINT_NAME: u32 = 3128;
 /// `EnvMinimapLowerLeftPoint` and `EnvMinimapUpperRightPoint`: the world bounds of the minimap
@@ -59,6 +60,8 @@ pub struct Area {
     pub start_point: String,
     /// `EnvAreaLayoutName`, the layout RIM base name.
     pub layout: String,
+    /// `EnvAreaChunkIsChunk`. The room list describes terrain tiles in a chunked environment.
+    pub chunked: bool,
     pub rooms: Vec<AreaRoom>,
     /// The minimap's world bounds, lower left and upper right, from the ARL. None if absent.
     pub minimap: Option<([f32; 3], [f32; 3])>,
@@ -178,6 +181,7 @@ pub fn load_environment(rm: &ResMan, environment: &str) -> Result<Area> {
             .get_string(ENV_AREA_START_POINT_NAME)?
             .unwrap_or_default(),
         layout: top.get_string(ENV_AREA_LAYOUT_NAME)?.unwrap_or_default(),
+        chunked: top.get_bool(ENV_AREA_CHUNK_IS_CHUNK)?.unwrap_or(false),
         rooms,
         minimap: top
             .get_vector3(ENV_MINIMAP_LOWER_LEFT)?

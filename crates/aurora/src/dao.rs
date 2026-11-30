@@ -347,6 +347,10 @@ impl ArchiveSource for LooseFiles {
         Ok(Box::new(std::fs::File::open(&file.path)?))
     }
 
+    fn supports_partial_reads(&self, index: usize) -> bool {
+        index < self.0.len()
+    }
+
     fn size(&self, index: usize) -> Result<u64> {
         let file = self
             .0

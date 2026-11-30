@@ -154,10 +154,7 @@ impl Play {
             if let Some(mut creature) = area_scene::blueprint_creature(&self.rm, &resref) {
                 // Equipment as the world has it (the follower may have been given other items, or
                 // wears the items a save gave it): the model is drawn with what it wears
-                let worn = self.world.equipment_of(id);
-                if !worn.is_empty() {
-                    creature.equipped = worn;
-                }
+                creature.equipped = self.world.equipment_of(id);
                 creature.template_resref = resref;
                 ids.push(id);
                 creatures.push(creature);
@@ -166,20 +163,11 @@ impl Play {
         (ids, creatures)
     }
 
-    /// The hero as the scene draws it: the creature the session loaded (or the blueprint), with the gear the world has it
-    /// wearing. Scripts and the inventory change the worn items after the load, and the followers' models take the
-    /// world's gear (`party_creatures`); the hero's took the load's, so an area change drew the gear the hero had at
-    /// the load, not the gear he was wearing when he left.
+    /// The appearance the session loaded. The area builder applies the hero's live equipment.
     fn hero_model(&self) -> Option<Creature> {
-        let mut hero = self
-            .hero_creature
+        self.hero_creature
             .clone()
-            .or_else(|| area_scene::hero_blueprint(&self.rm))?;
-        let worn = self.world.equipment_of(self.hero);
-        if !worn.is_empty() {
-            hero.equipped = worn;
-        }
-        Some(hero)
+            .or_else(|| area_scene::hero_blueprint(&self.rm))
     }
 
     /// Put the party's leader at the waypoint tagged `tag`, or the area's start point, or its first waypoint. The
@@ -1022,21 +1010,15 @@ impl Play {
         }
     }
 
-    /// What the party's members wear, by slot and blueprint: the hero's and the followers'. A change of it (an equip, a
-    /// switch of the weapon set) is one the scene's models show, so the party's models are built again (see `update`).
+    /// Watch every party member, including companions already represented by an area or runtime actor.
     pub(super) fn worn_of_party(&self) -> WornOfParty {
-        std::iter::once(self.hero)
-            .chain(self.followers.iter().copied())
-            .map(|id| {
-                let worn = self
-                    .world
-                    .equipment_of(id)
-                    .into_iter()
-                    .map(|item| (item.slot, item.template_resref))
-                    .collect();
-                (id, worn)
-            })
-            .collect()
+        let mut owners = self.world.party();
+        for &id in &self.followers {
+            if !owners.contains(&id) {
+                owners.push(id);
+            }
+        }
+        owners.into_iter().map(|id| (id, self.world.equipment_of(id))).collect()
     }
 
     /// The followers that need models of their own: the party's, but not the creatures the area

@@ -16,7 +16,7 @@ pub use variable::{
     new_array, ArrayRef, Engine, ObjectId, RefTarget, ScriptState, Type, Variable,
     VariableContainer,
 };
-pub use vm::{FunctionContext, Host, Signature, Vm, DEFAULT_INSTRUCTION_LIMIT};
+pub use vm::{FunctionContext, Host, Signature, StaticSignature, Vm, DEFAULT_INSTRUCTION_LIMIT};
 
 /// Everything that can go wrong parsing or running a script.
 #[derive(Debug, thiserror::Error)]

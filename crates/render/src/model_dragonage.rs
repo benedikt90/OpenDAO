@@ -1560,6 +1560,25 @@ fn read_transform(gff: &Struct<'_>) -> Result<([f32; 3], [f32; 4])> {
     Ok((position, rotation))
 }
 
+/// A validated model hierarchy, shared by mesh and skeleton readers.
+pub struct Mmh(Gff4);
+
+impl Mmh {
+    pub fn parse(data: impl Into<Vec<u8>>) -> Result<Self> {
+        let gff = Gff4::parse_with_type(data, MMH_TYPE)?;
+        check_version(gff.type_version(), &[MMH_VERSION], "MMH")?;
+        Ok(Self(gff))
+    }
+
+    pub(crate) fn top_level(&self) -> Struct<'_> {
+        self.0.top_level()
+    }
+
+    pub fn msh_name(&self) -> Result<String> {
+        gstr(&self.top_level(), F_MMH_MSH_NAME)
+    }
+}
+
 impl ModelData {
     /// Parse a model from its MMH data and, if available, its MSH data.
     ///
@@ -1574,11 +1593,13 @@ impl ModelData {
         msh: Option<&[u8]>,
         lightmaps: &Lightmaps,
     ) -> Result<ModelData> {
-        let gff = Gff4::parse_with_type(mmh, MMH_TYPE)?;
-        check_version(gff.type_version(), &[MMH_VERSION], "MMH")?;
+        Self::from_mmh(&Mmh::parse(mmh)?, msh, lightmaps)
+    }
 
+    /// Parse the meshes and drawable hierarchy using an already decoded MMH.
+    pub fn from_mmh(mmh: &Mmh, msh: Option<&[u8]>, lightmaps: &Lightmaps) -> Result<Self> {
         let msh = msh.map(MshFile::parse).transpose()?;
-        let top = gff.top_level();
+        let top = mmh.top_level();
 
         let mut builder = ModelBuilder {
             msh: msh.as_ref(),

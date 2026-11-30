@@ -704,17 +704,16 @@ impl World {
             .inventory
             .equipped
             .iter()
-            .map(|(&slot, &item)| EquippedItem {
-                slot,
-                template_resref: self
-                    .rules
-                    .items
-                    .get(&item)
-                    .map(|record| record.resref.clone())
-                    .unwrap_or_default(),
-                stealable: false,
-                droppable: false,
-                set_number: -1,
+            .map(|(&slot, &item)| {
+                let record = self.rules.items.get(&item);
+                EquippedItem {
+                    slot,
+                    template_resref: record.map(|r| r.resref.clone()).unwrap_or_default(),
+                    stealable: false,
+                    droppable: false,
+                    material: record.and_then(|r| u32::try_from(r.material).ok()),
+                    set_number: -1,
+                }
             })
             .collect()
     }

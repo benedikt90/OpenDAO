@@ -485,8 +485,7 @@ pub(crate) struct HookRef {
 /// property (`FUN_0055d770`: Rotation 0, Translation 1; `FUN_0055dbe0` gives the property's slot in
 /// the node), and the animation blend (`FUN_00544f30`, called for every animation by `FUN_00549e30`)
 /// ends by storing the sampled value into that property (`**(param_1 + 0x10) = value`). Creature
-/// bones and effect nodes take the same path; no `.ani` header flag tells them apart (the fields
-/// 4011, 4012, 4013 and 4040 are 0 in the creature and the effect files alike).
+/// bones and effect nodes take the same path. The tested effect tracks use absolute keys.
 fn path_transform(node: &PathNode, anim: Option<&AnimData>, t: f32) -> Mat4 {
     let Some(channels) = anim.and_then(|a| a.sample_channels(&node.name, t)) else {
         return node_local(node.position, node.rotation);
@@ -3419,6 +3418,7 @@ mod tests {
         rotations: Option<[[f32; 4]; 2]>,
     ) -> AnimData {
         AnimData {
+            additive: false,
             ignore_scale: false,
             name: "test".into(),
             duration: 1.0,

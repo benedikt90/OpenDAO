@@ -31,6 +31,10 @@ pub trait ArchiveSource: Send + Sync {
     fn open(&self, index: usize) -> Result<Box<dyn ResourceReader>> {
         Ok(Box::new(Cursor::new(self.read(index)?)))
     }
+    /// Whether opening an entry avoids reading its entire payload.
+    fn supports_partial_reads(&self, _index: usize) -> bool {
+        false
+    }
     /// Size of an entry's data. Archives that record sizes override this to avoid reading.
     fn size(&self, index: usize) -> Result<u64> {
         Ok(self.read(index)?.len() as u64)
@@ -328,6 +332,15 @@ impl ResMan {
             Source::File(path) => Ok(Box::new(std::fs::File::open(path)?)),
             Source::Archive(archive, index) => archive.open(*index),
             Source::Blacklist => unreachable!(),
+        }
+    }
+
+    /// Whether the winning resource can be read piecemeal without extracting the whole entry.
+    pub fn supports_partial_reads(&self, name: &str, type_id: u16) -> bool {
+        match self.find(name, type_id).map(|entry| &entry.source) {
+            Some(Source::File(_)) => true,
+            Some(Source::Archive(archive, index)) => archive.supports_partial_reads(*index),
+            _ => false,
         }
     }
 

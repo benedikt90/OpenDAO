@@ -135,6 +135,7 @@ mod tests {
             inverse_bind: vec![MAT4_IDENTITY; names.len()],
         };
         let clip = AnimData {
+            additive: false,
             ignore_scale: false,
             name: "idle".into(),
             duration: 1.0,
@@ -147,6 +148,7 @@ mod tests {
 
     fn clip(bones: &[&str]) -> Arc<AnimData> {
         Arc::new(AnimData {
+            additive: false,
             ignore_scale: false,
             name: "ambient".into(),
             duration: 2.0,

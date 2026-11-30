@@ -648,6 +648,8 @@ pub struct GuiManager {
     /// Attributes every screen starts with (see [`GuiManager::set_default`]).
     defaults: HashMap<String, HostValue>,
     screens: Vec<Movie2d>,
+    /// Independent HUD movies share input. Stacked screens give it to the foreground movie.
+    pointer_passthrough: bool,
     floor: usize,
     /// The file named by ORIGINS_GUI_LOG, which gets every request the screens make that the
     /// backend cannot answer.
@@ -707,6 +709,7 @@ impl GuiManager {
             sizes,
             defaults: HashMap::default(),
             screens: Vec::new(),
+            pointer_passthrough: false,
             floor: 0,
             log,
             logged: HashSet::default(),
@@ -785,6 +788,11 @@ impl GuiManager {
 
     /// Open the screen `screen` on top of the others.
     pub fn push(&mut self, screen: &str) -> Result<()> {
+        self.push_with(screen, &[])
+    }
+
+    /// Set attributes for this opening only, before the movie runs its first frame.
+    pub fn push_with(&mut self, screen: &str, values: &[(String, HostValue)]) -> Result<()> {
         let movie = screen_movie(screen);
         if movie == "saveload" {
             self.set_save_list();
@@ -792,6 +800,14 @@ impl GuiManager {
         if movie == "guiscreenshots" {
             self.set_screenshot_list();
         }
+        let local_defaults;
+        let defaults = if values.is_empty() {
+            &self.defaults
+        } else {
+            local_defaults = self.defaults.iter().map(|(key, value)| (key.clone(), value.clone()))
+                .chain(values.iter().cloned()).collect();
+            &local_defaults
+        };
         let screen = start_movie(
             &self.rm,
             &movie,
@@ -799,11 +815,17 @@ impl GuiManager {
             &self.talk,
             &self.twodas,
             &self.sizes,
-            &self.defaults,
+            defaults,
         )
         .with_context(|| format!("opening the GUI screen {screen:?}"))?;
         if BOOK_SCREENS.contains(&movie.as_str()) {
             self.open_book()?;
+        }
+        if !self.pointer_passthrough {
+            self.abort_drag();
+            if let Some(previous) = self.screens.last_mut() {
+                previous.player.cancel_pointer();
+            }
         }
         self.screens.push(screen);
         Ok(())
@@ -1665,6 +1687,29 @@ impl GuiManager {
         self.set_value("Conversation.ResponsesReady", HostValue::Boolean(ready));
     }
 
+    /// Use the conversation movie's visible refresh frame when a spoken line completes.
+    /// Its intro has clickable buttons while the authored fade still makes them transparent.
+    pub(crate) fn reveal_finished_conversation_responses(&mut self) {
+        const FLAG: &str = "m_bShowResponsesImmediately";
+        let conversation = self.vm_of("conversation").and_then(|vm| {
+            let Value::Object(conversation) = vm.get_variable("Conversation").ok()? else {
+                return None;
+            };
+            let previous = vm.get_member(conversation, FLAG).ok()?;
+            vm.set_member(conversation, FLAG, Value::Boolean(true)).ok()?;
+            Some((conversation, previous))
+        });
+        self.deliver_tokens();
+        if let Some((conversation, previous)) = conversation {
+            if let Some(screen) = self.screens.iter_mut().rev().find(|s| s.name == "conversation") {
+                // Refresh enters the first frame of the authored sequence. Its next frame fills
+                // the buttons. Run it before drawing or accepting input on the new page.
+                screen.player.advance_frame();
+                let _ = screen.player.vm().set_member(conversation, FLAG, previous);
+            }
+        }
+    }
+
     /// The value of an attribute of the screen `movie`, Null if it is not on display or not set.
     pub fn value_of(&self, movie: &str, name: &str) -> HostValue {
         self.screens
@@ -2128,13 +2173,27 @@ impl GuiManager {
         }
     }
 
-    /// A pointer event for every screen, top first, at window pixel `at` of a window of `size`:
-    /// `press` is Some(true) for a press, Some(false) for a release and None for a move. Returns
-    /// whether a button of some screen was under the pointer (the event is then the screens').
-    /// A release always reaches every screen, so a press that started on a button ends.
+    /// The HUD uses separate movies for controls that are all active at the same time.
+    pub fn share_pointer_between_movies(&mut self) {
+        self.pointer_passthrough = true;
+    }
+
+    fn pointer_movies(&mut self) -> impl Iterator<Item = &mut Movie2d> {
+        let count = if self.pointer_passthrough { self.screens.len() } else { 1 };
+        self.screens.iter_mut().rev().take(count)
+    }
+
+    /// An attribute of the foreground movie, even if lower movies also set it.
+    pub fn foreground_value(&self, name: &str) -> HostValue {
+        self.screens.last().map_or(HostValue::Null, |screen| screen.backend.borrow().value(name))
+    }
+
+    /// Route a pointer event at window pixel `at` to the input movies, front to back.
+    /// A press is Some(true), a release Some(false), and movement None. Returns whether an
+    /// eligible movie has a button under the pointer.
     pub fn pointer(&mut self, at: (f64, f64), size: (u32, u32), press: Option<bool>) -> bool {
         let mut over = false;
-        for screen in self.screens.iter_mut().rev() {
+        for screen in self.pointer_movies() {
             let (x, y) = Fit::for_player(&screen.player, size).to_stage(at.0, at.1);
             let here = screen.player.is_over_button(x, y);
             if trace_enabled() && press.is_some() {
@@ -2179,7 +2238,7 @@ impl GuiManager {
         button: u32,
         pressed: bool,
     ) -> bool {
-        for screen in self.screens.iter_mut().rev() {
+        for screen in self.pointer_movies() {
             let (x, y) = Fit::for_player(&screen.player, size).to_stage(at.0, at.1);
             if pressed {
                 let took = screen.player.mouse_down_button(x, y, button);
@@ -2335,7 +2394,7 @@ mod tests {
         let requests = Rc::new(RefCell::new(Requests::default()));
         let mut screens = GuiManager::new(Arc::new(rm), &names, requests).unwrap();
         let token = "GUIInventory.PartyBackpackView.3.Item";
-        for (key, value) in [
+        let values = [
             ("GUIItemExamine.CheckRequirements", HostValue::Number(0.0)),
             ("GUIItemExamine.RightSide", HostValue::Number(0.0)),
             ("GUIItemExamine.ItemToken", HostValue::String(token.into())),
@@ -2355,10 +2414,12 @@ mod tests {
             (&format!("{token}.StackSize"), HostValue::Number(1.0)),
             (&format!("{token}.Cost"), HostValue::Number(250.0)),
             (&format!("{token}.RuneSlots"), HostValue::Number(0.0)),
-        ] {
-            screens.set_default(key, value);
-        }
-        screens.push("itemexamine").unwrap();
+        ].map(|(key, value)| (key.to_owned(), value));
+        screens.push("inventory").unwrap();
+        screens.set_value_of("inventory", "GUI.TooltipText", HostValue::String("inventory tooltip".into()));
+        screens.push_with("itemexamine", &values).unwrap();
+        assert_eq!(screens.pointer_movies().map(|movie| movie.name.as_str()).collect::<Vec<_>>(), ["itemexamine"]);
+        assert_eq!(screens.foreground_value("GUI.TooltipText"), HostValue::Null);
         for _ in 0..6 {
             screens.update(17);
         }
@@ -2375,6 +2436,9 @@ mod tests {
             !texts.iter().any(|t| t.contains("Lorem ipsum")),
             "no placeholder text: {texts:?}"
         );
+        assert!(screens.hide_top());
+        assert_eq!(screens.pointer_movies().next().map(|movie| movie.name.as_str()), Some("inventory"));
+        assert_eq!(screens.foreground_value("GUIItemExamine.ItemToken"), HostValue::Null);
     }
 
     #[test]

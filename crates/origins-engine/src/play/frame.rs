@@ -129,34 +129,45 @@ impl Play {
             .collect()
     }
 
-    /// Start the cutscene the world is playing, if it is not started, and advance it. A cutscene
-    /// that ends gives the camera, the models and the hero back on this frame.
-    pub(super) fn cutscene_frame(&mut self, dt: f32) {
-        if self.cutscene.is_none() && self.world.game().cutscene.is_some() {
-            // A script can start a cut during the world tick, after this frame's scene preparation.
-            let Some(owned) = self.cutscene_owned.take() else {
-                return;
-            };
-            if let Some(talk) = &mut self.talk {
-                talk.held_cut = None;
-            }
-            // The creatures made for the actors no object drives (see `update`), and the scene that
-            // has them; the cutscene binds them
-            let tracked = self.tracked_objects();
-            let subtitles = self
-                .game_screens
-                .as_ref()
-                .map_or_else(crate::options_file::saved_subtitles, |g| {
-                    g.subtitles_level()
-                });
-            let audio = self.audio.as_ref().and_then(|a| a.output_commands());
-            self.cutscene =
-                CutscenePlay::begin(&mut self.world, &self.rm, &tracked, subtitles, audio);
-            if let Some(cutscene) = self.cutscene.as_mut() {
-                cutscene.own(owned);
-                subtitles::open_for(&mut self.subtitles, &self.rm);
-            }
+    /// Bind a queued cut only once its scene contains the necessary actors and props.
+    pub(super) fn begin_prepared_cutscene(&mut self) -> bool {
+        if self.cutscene.is_some() || self.world.game().cutscene.is_none() {
+            return false;
         }
+        // A script can start a cut after this frame's scene preparation. Keep the previous shot
+        // until the replacement has been built and the new cut can be bound.
+        let Some(owned) = self.cutscene_owned.take() else {
+            return false;
+        };
+        let tracked = self.tracked_objects();
+        let subtitles = self
+            .game_screens
+            .as_ref()
+            .map_or_else(crate::options_file::saved_subtitles, |g| g.subtitles_level());
+        let audio = self.audio.as_ref().and_then(|a| a.output_commands());
+        let Some(mut cutscene) =
+            CutscenePlay::begin(&mut self.world, &self.rm, &tracked, subtitles, audio)
+        else {
+            return false;
+        };
+        cutscene.own(owned);
+        if let Some(talk) = &mut self.talk {
+            talk.held_cut = None;
+        }
+        self.cutscene = Some(cutscene);
+        subtitles::open_for(&mut self.subtitles, &self.rm);
+        true
+    }
+
+    /// Advance the bound cut. Retain the last shot of a line while the player replies.
+    pub(super) fn cutscene_frame(&mut self, dt: f32) {
+        self.begin_prepared_cutscene();
+        if self.cutscene.is_none() && self.world.game().cutscene.is_some() {
+            return;
+        }
+        // A previous movie remains visible until the next cut binds or a world update
+        // completes without a queued cut.
+        self.movie_handoff = None;
         // A spoken line's voice-over holds the cutscene's end (`0x7cf840` counts the running statements in the
         // cutscene's +0xe8, `0x7cd290` finishes only at 0). A line cut's voice is the talk's line, not a statement.
         let voice_runs = self.audio.as_ref().is_some_and(|a| a.line_voice_playing());
@@ -188,9 +199,10 @@ impl Play {
         self.world.set_cutscene_end_held(held);
         if let Some(cutscene) = self.cutscene.as_mut() {
             if !cutscene.advance(&mut self.world, dt) {
+                self.movie_handoff = cutscene.take_finished_movie();
                 let ended = self.cutscene.take();
-                if let Some(talk) = self.talk.as_mut().filter(|_| !own_cut) {
-                    talk.held_cut = ended.filter(CutscenePlay::has_camera);
+                if let Some(ended) = ended.filter(|_| !own_cut) {
+                    self.hold_line_cut(ended, false);
                 }
                 if let Some(movie) = self.subtitles.as_mut() {
                     movie.set_text("");
@@ -204,6 +216,24 @@ impl Play {
                 movie.close();
             }
             movie.update((dt * 1000.0) as u32);
+        }
+    }
+
+    /// A fullscreen cinematic movie owns presentation, including its frame during a handoff.
+    pub(crate) fn draw_cinematic_movie(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) -> bool {
+        if self.cutscene.as_mut().is_some_and(|cutscene| cutscene.movie(gpu, target, format, size)) {
+            true
+        } else if let Some(picture) = self.movie_handoff.as_mut() {
+            picture.draw(gpu, target, format, size);
+            true
+        } else {
+            false
         }
     }
 

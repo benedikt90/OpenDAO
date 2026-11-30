@@ -633,13 +633,30 @@ fn voiced_dialogue_reveals_its_replies_on_completion_or_escape() {
         assert!(play.world.speaking_line(speaker).is_none());
         assert!(!play.visible_reply_strrefs().is_empty());
         assert_eq!(play.talk.as_ref().unwrap().line, line);
-        play.dialogue_frame(0.017);
         let screens = &mut play.dialogue.as_mut().unwrap().screens;
         assert_eq!(screens.top_value("Conversation.ResponsesReady"), HostValue::Boolean(true));
         assert!(matches!(
             screens.top_value("Conversation.Responses.0.Text"),
             HostValue::String(text) if !text.is_empty()
         ));
+        let player = screens.top().unwrap();
+        let response_drawn = player.draw_list().iter().any(|item| {
+            let flash::movie::Content::Text(text) = &item.content else {
+                return false;
+            };
+            let opacity = f32::from(text.color[3]) / 255.0 * item.color.mul[3] + item.color.add[3];
+            text.text.contains("trying to rob you")
+                && opacity > 0.5
+                && (0.0..player.stage_size().1 as f32).contains(&item.transform.ty)
+        });
+        assert!(response_drawn, "stage {:?} drawn text {:?} clip {:?}",
+            player.stage_size(),
+            player.draw_list().iter().filter_map(|item| {
+                let flash::movie::Content::Text(text) = &item.content else { return None };
+                Some((text.text.clone(), item.transform.ty, text.color, item.color))
+            }).collect::<Vec<_>>(),
+            screens.dump_top("ButtonContainer_mc"),
+        );
         let player = screens.top().unwrap();
         assert!(
             player.draw_list().iter().any(|item| item.transform.ty >= 0.0
@@ -917,6 +934,7 @@ fn a_creature_dead_on_load_holds_its_death_loop_not_its_idle() {
     use std::sync::Arc;
     let clip = |name: &str, duration: f32| {
         Arc::new(AnimData {
+            additive: false,
             ignore_scale: false,
             name: name.into(),
             duration,

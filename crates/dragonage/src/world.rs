@@ -1908,6 +1908,9 @@ impl World {
         for (index, mut o) in instances.into_iter().enumerate() {
             o.area = Some(id);
             let creature = o.object_type & object_type::CREATURE != 0;
+            let placed_equipment = o.are_index
+                .and_then(|index| area.creatures.get(index))
+                .map_or(&[][..], |creature| creature.equipped.as_slice());
             let placeable = o.object_type & object_type::PLACEABLE != 0;
             let is_trigger = o.object_type & object_type::TRIGGER != 0;
             let oid = self.insert(o);
@@ -1931,7 +1934,7 @@ impl World {
                 if let Some(&rank) = instance_ranks.get(&index) {
                     self.game.set_int(oid, "Rank", rank);
                 }
-                self.ensure_creature(oid);
+                self.ensure_creature_with_equipment(oid, placed_equipment);
                 if instance_drawn.contains(&index) {
                     // The record's byte +10 and the drawn state: the creature stands with its weapons out
                     self.set_weapons_unsheathed(oid, true);
@@ -2955,6 +2958,7 @@ mod tests {
             skydome: String::new(),
             start_point: String::new(),
             layout: String::new(),
+            chunked: false,
             rooms: Vec::new(),
             minimap: None,
             tag: "t".into(),

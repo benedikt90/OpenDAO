@@ -6,6 +6,7 @@ use viewer::assets;
 
 fn idle() -> AnimData {
     AnimData {
+        additive: false,
         ignore_scale: false,
         name: "idle".into(),
         duration: 1.0,

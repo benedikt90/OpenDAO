@@ -321,6 +321,11 @@ impl GameScreens {
     /// Open the screen `name` (a name for `gui_manager::screen_movie`) over the others. A refused screen
     /// is not opened.
     pub fn open(&mut self, name: &str) -> Result<()> {
+        self.open_with_start_values(name, &[])
+    }
+
+    /// Open a screen with its own initial attributes without retaining them for later screens.
+    pub fn open_with_start_values(&mut self, name: &str, values: &[(String, HostValue)]) -> Result<()> {
         if is_refused(name) {
             return Ok(());
         }
@@ -328,7 +333,7 @@ impl GameScreens {
             let (name, value) = menu::save_token(self.saving_enabled);
             self.screens.set_default(name, value);
         }
-        self.screens.push(name)?;
+        self.screens.push_with(name, values)?;
         // The root frame of a movie sets its scene class, and the scene starts after that frame
         self.screens.update(FRAME_MS);
         self.screens.restart_top_scene();
@@ -573,11 +578,11 @@ impl GameScreens {
         // A drag hides the tooltips until it ends: the row under the pointer is the drag's, not a tooltip to read
         // (`GUI.Dragging` is set on the source screen; the exe re-enables the tooltips in StopDraggingMessage, pass 597)
         let dragging = matches!(
-            self.screens.top_value("GUI.Dragging"),
+            self.screens.foreground_value("GUI.Dragging"),
             HostValue::Number(v) if v != 0.0
         );
         for name in tooltip_values() {
-            match self.screens.top_value(name) {
+            match self.screens.foreground_value(name) {
                 HostValue::Null => tooltips.remove_value_of(TOOLTIPS, name),
                 _ if dragging => tooltips.remove_value_of(TOOLTIPS, name),
                 value => tooltips.set_value_of(TOOLTIPS, name, value),

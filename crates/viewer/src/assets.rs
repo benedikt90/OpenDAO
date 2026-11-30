@@ -26,7 +26,7 @@ use glam::{Mat4, Vec3};
 use render::anim_dragonage::{AnimData, Skeleton, SkeletonNode, Transform};
 use render::dds;
 use render::model_dragonage::{
-    msh_name, Lightmaps, MaterialData, MeshData, ModelData, ModelNode, RoomModels, Vertices,
+    Lightmaps, MaterialData, MeshData, Mmh, ModelData, ModelNode, RoomModels, Vertices,
 };
 use render::speedtree;
 
@@ -119,9 +119,11 @@ pub fn load_model_scene(rm: &ResMan, resref: &str) -> Result<Scene> {
 /// Load the model and retain the bind skeleton used to build its skinning palette.
 pub fn load_model_with_skeleton(rm: &ResMan, resref: &str) -> Result<(Scene, Option<Skeleton>)> {
     let mut loader = Loader::new(rm);
-    let model = loader.read_model(resref, &Lightmaps::new())?;
+    let lightmaps = Lightmaps::new();
+    let (name, mmh) = read_hierarchy(rm, resref)?;
+    let model = loader.read_hierarchy_model(&name, &mmh, &lightmaps)?;
     // A model whose skeleton does not parse still draws, unskinned.
-    let skeleton = match load_skeleton(rm, resref) {
+    let skeleton = match hierarchy_skeleton(&name, &mmh) {
         Ok(skeleton) => skeleton,
         Err(e) => {
             loader.warn_once(format!("model {resref}: skeleton: {e:#}"));
@@ -132,7 +134,7 @@ pub fn load_model_with_skeleton(rm: &ResMan, resref: &str) -> Result<(Scene, Opt
 
     let mut draws = Vec::new();
     let skin = bones.map(|bones| Skin { bones, base: 0 });
-    loader.add_model(&model, Mat4::IDENTITY, &Lightmaps::new(), skin, false, &mut draws);
+    loader.add_model(&model, Mat4::IDENTITY, &lightmaps, skin, false, &mut draws);
     if draws.is_empty() {
         bail!("model {resref} has no drawable meshes");
     }
@@ -152,11 +154,12 @@ pub fn load_model_with_skeleton(rm: &ResMan, resref: &str) -> Result<(Scene, Opt
 ///   `MeshData::bones`) maps it to the skin bone, with weight `w` moving the vertex by
 ///   `w * palette[skin bone]`.
 pub fn load_skeleton(rm: &ResMan, resref: &str) -> Result<Option<Skeleton>> {
-    let name = resolve_model(rm, resref);
-    let mmh = rm
-        .get(&name, MMH)
-        .with_context(|| format!("reading {name}.mmh"))?;
-    let skeleton = Skeleton::from_mmh(&mmh).with_context(|| format!("skeleton of {name}"))?;
+    let (name, mmh) = read_hierarchy(rm, resref)?;
+    hierarchy_skeleton(&name, &mmh)
+}
+
+fn hierarchy_skeleton(name: &str, mmh: &Mmh) -> Result<Option<Skeleton>> {
+    let skeleton = Skeleton::from_hierarchy(mmh).with_context(|| format!("skeleton of {name}"))?;
     Ok((skeleton.bone_count() > 0).then_some(skeleton))
 }
 
@@ -2013,27 +2016,16 @@ impl<'a> Loader<'a> {
 
     /// Read a model's MMH and MSH, with its lightmaps applied to the meshes that have an entry.
     fn read_model(&mut self, resref: &str, lightmaps: &Lightmaps) -> Result<ModelData> {
-        let name = resolve_model(self.rm, resref);
-        let mmh = self
-            .rm
-            .get(&name, MMH)
-            .with_context(|| format!("reading {name}.mmh"))?;
+        let (name, mmh) = read_hierarchy(self.rm, resref)?;
+        self.read_hierarchy_model(&name, &mmh, lightmaps)
+    }
 
-        // As in the C++, the MSH is named only by the MMH. Without a name the model has no meshes.
-        let msh_ref = msh_name(&mmh).with_context(|| format!("parsing {name}.mmh"))?;
-        let msh = if msh_ref.is_empty() {
-            None
-        } else {
-            let msh_base = base_name(&msh_ref).to_owned();
-            let msh = self.rm.get(&msh_base, MSH).ok();
-            if msh.is_none() {
-                self.warn_once(format!("model {name}: no MSH {msh_base}"));
-            }
-            msh
-        };
-
-        ModelData::parse_with_lightmaps(&mmh, msh.as_deref(), lightmaps)
-            .with_context(|| format!("parsing model {name}"))
+    fn read_hierarchy_model(&mut self, name: &str, mmh: &Mmh, lightmaps: &Lightmaps) -> Result<ModelData> {
+        let (model, warning) = read_model_data(self.rm, name, mmh, lightmaps)?;
+        if let Some(warning) = warning {
+            self.warn_once(warning);
+        }
+        Ok(model)
     }
 
     /// Append the drawable meshes of `model`, placed with `base` as the model transform. `bones`
@@ -3813,26 +3805,31 @@ fn read_placed(
     rm: &ResMan,
     placement: &Placement,
 ) -> (Result<(ModelData, Option<String>)>, Option<Skeleton>) {
-    let model = read_model_data(rm, &placement.resref, &placement.lightmaps);
+    let (name, mmh) = match read_hierarchy(rm, &placement.resref) {
+        Ok(parsed) => parsed,
+        Err(error) => return (Err(error), None),
+    };
+    let model = read_model_data(rm, &name, &mmh, &placement.lightmaps);
     // A skeleton that does not parse leaves the model unskinned.
-    let skeleton = load_skeleton(rm, &placement.resref).ok().flatten();
+    let skeleton = hierarchy_skeleton(&name, &mmh).ok().flatten();
     (model, skeleton)
 }
 
-/// Read a model's MMH and MSH, with its lightmaps applied to the meshes that have an entry.
-/// The second value is a warning, if the MSH is missing.
+fn read_hierarchy(rm: &ResMan, resref: &str) -> Result<(String, Mmh)> {
+    let name = resolve_model(rm, resref);
+    let bytes = rm.get(&name, MMH).with_context(|| format!("reading {name}.mmh"))?;
+    let mmh = Mmh::parse(bytes).with_context(|| format!("parsing {name}.mmh"))?;
+    Ok((name, mmh))
+}
+
+/// Read the MSH named by the hierarchy, with its per-placement lightmap UVs.
 fn read_model_data(
     rm: &ResMan,
-    resref: &str,
+    name: &str,
+    mmh: &Mmh,
     lightmaps: &Lightmaps,
 ) -> Result<(ModelData, Option<String>)> {
-    let name = resolve_model(rm, resref);
-    let mmh = rm
-        .get(&name, MMH)
-        .with_context(|| format!("reading {name}.mmh"))?;
-
-    // As in the C++, the MSH is named only by the MMH. Without a name the model has no meshes.
-    let msh_ref = msh_name(&mmh).with_context(|| format!("parsing {name}.mmh"))?;
+    let msh_ref = mmh.msh_name().with_context(|| format!("parsing {name}.mmh"))?;
     let mut warning = None;
     let msh = if msh_ref.is_empty() {
         None
@@ -3845,7 +3842,7 @@ fn read_model_data(
         msh
     };
 
-    let model = ModelData::parse_with_lightmaps(&mmh, msh.as_deref(), lightmaps)
+    let model = ModelData::from_mmh(mmh, msh.as_deref(), lightmaps)
         .with_context(|| format!("parsing model {name}"))?;
     Ok((model, warning))
 }

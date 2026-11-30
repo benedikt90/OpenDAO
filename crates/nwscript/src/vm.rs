@@ -96,10 +96,42 @@ pub struct FunctionContext<'a> {
     pub env: &'a mut VariableContainer,
 }
 
+/// A compiled-in ACTION signature. Its parameter and default types must already agree.
+pub trait StaticSignature {
+    fn name(&self) -> &str;
+    fn return_type(&self) -> Type;
+    fn parameters(&self) -> &[Type];
+    fn minimum_args(&self) -> usize;
+    fn append_defaults(&self, specified: usize, params: &mut Vec<Variable>);
+}
+
+impl StaticSignature for Signature {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn return_type(&self) -> Type {
+        self.ret
+    }
+    fn parameters(&self) -> &[Type] {
+        &self.params
+    }
+    fn minimum_args(&self) -> usize {
+        self.min_args()
+    }
+    fn append_defaults(&self, specified: usize, params: &mut Vec<Variable>) {
+        params.extend(self.defaults[specified - self.min_args()..].iter().cloned());
+    }
+}
+
 /// The engine side of the VM: which ACTION routines exist, and their behaviour.
 pub trait Host {
     /// The signature of ACTION routine `routine`, or `None` if it does not exist.
     fn signature(&self, routine: u16) -> Option<Signature>;
+
+    /// An immutable signature that can be reused across ACTION calls.
+    fn static_signature(&self, _routine: u16) -> Option<&'static dyn StaticSignature> {
+        None
+    }
 
     /// Run ACTION routine `routine`. Return an error to abort the script.
     fn call(&mut self, routine: u16, ctx: &mut FunctionContext<'_>) -> Result<(), Error>;
@@ -1088,37 +1120,32 @@ impl<H: Host> Machine<'_, H> {
     }
 
     fn action(&mut self, routine: u16, argc: u8) -> Result<(), Error> {
-        let sig = self
-            .host
-            .signature(routine)
-            .ok_or(Error::UnknownRoutine(routine))?;
-        sig.validate()?;
-
+        let owned;
+        let sig: &dyn StaticSignature = if let Some(sig) = self.host.static_signature(routine) {
+            sig
+        } else {
+            owned = self.host.signature(routine).ok_or(Error::UnknownRoutine(routine))?;
+            owned.validate()?;
+            &owned
+        };
         let argc = usize::from(argc);
-        let min = sig.min_args();
-        let max = sig.params.len();
+        let types = sig.parameters();
+        let min = sig.minimum_args();
+        let max = types.len();
+        let return_type = sig.return_type();
         if argc < min || argc > max {
             return Err(Error::ArgCount {
-                name: sig.name.clone(),
+                name: sig.name().to_owned(),
                 given: argc,
                 min,
                 max,
             });
         }
 
-        let mut params: Vec<Variable> = sig
-            .params
-            .iter()
-            .map(|&t| Variable::default_of(t))
-            .collect();
-        for (slot, default) in params[min..].iter_mut().zip(&sig.defaults) {
-            *slot = default.clone();
-        }
-
+        let mut params = Vec::with_capacity(max);
         // Arguments were pushed last-first, so argument 0 is on top.
-        let mut refs: Vec<Option<RefTarget>> = vec![None; max];
-        for i in 0..argc {
-            let declared = sig.params[i];
+        let mut refs = Vec::new();
+        for (i, &declared) in types[..argc].iter().enumerate() {
             let popped = match declared {
                 Type::Vector => {
                     let z = self.pop_float()?;
@@ -1132,17 +1159,17 @@ impl<H: Host> Machine<'_, H> {
                 }
                 _ => self.stack.pop()?,
             };
-            let value = match popped {
+            let (value, by_ref) = match popped {
                 Variable::Reference(Some(target))
                     if matches!(declared, Type::Reference | Type::Any) =>
                 {
                     let current = self.read_target(&target)?;
-                    refs[i] = Some(target);
-                    current
+                    refs.push((i, target));
+                    (current, true)
                 }
-                other => other,
+                other => (other, false),
             };
-            if declared == Type::Reference && refs[i].is_none() {
+            if declared == Type::Reference && !by_ref {
                 return Err(Error::TypeMismatch {
                     expected: Type::Reference,
                     found: value.type_of(),
@@ -1154,13 +1181,15 @@ impl<H: Host> Machine<'_, H> {
                     found: value.type_of(),
                 });
             }
-            params[i] = value;
+            params.push(value);
         }
+
+        sig.append_defaults(argc, &mut params);
 
         let mut ctx = FunctionContext {
             params,
             params_specified: argc,
-            ret: Variable::default_of(sig.ret),
+            ret: Variable::default_of(return_type),
             caller: self.owner,
             triggerer: self.triggerer,
             env: &mut *self.env,
@@ -1168,15 +1197,13 @@ impl<H: Host> Machine<'_, H> {
         self.host.call(routine, &mut ctx)?;
         let FunctionContext { params, ret, .. } = ctx;
 
-        for (i, target) in refs.iter().enumerate() {
-            if let Some(target) = target {
-                self.write_target(target, params[i].clone())?;
-            }
+        for (i, target) in &refs {
+            self.write_target(target, params[*i].clone())?;
         }
 
-        if ret.type_of() != sig.ret {
+        if ret.type_of() != return_type {
             return Err(Error::TypeMismatch {
-                expected: sig.ret,
+                expected: return_type,
                 found: ret.type_of(),
             });
         }

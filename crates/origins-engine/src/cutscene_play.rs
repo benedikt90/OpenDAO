@@ -77,14 +77,14 @@ use media::mixer::Commands;
 use nwscript::ObjectId;
 use render::anim_dragonage::{
     cutscene_root_pose, cutscene_stationary_root_pose, death_root_pose, skin_palette_cutscene_planned_with,
-    AnimData, Mat4 as Bone, RootPose, Skeleton, SkinPlan,
+    quat_slerp, AnimData, Mat4 as Bone, RootPose, Skeleton, SkinPlan,
 };
 use viewer::camera::Camera;
 use viewer::scene::{PointLightSource, Scene};
 use viewer::window::Live;
 
 use crate::face::{apply_delta, node_deltas, FaceDriver};
-use crate::video::Playlist;
+use crate::video::{FrozenPicture, Playlist};
 
 type SceneClip = (Arc<AnimData>, f32, f32, bool, f32, f32, f32, bool);
 
@@ -234,6 +234,8 @@ pub struct CutscenePlay {
     gad_bases: Vec<Option<([f32; 3], [f32; 4])>>,
     /// Seconds into the cutscene.
     time: f32,
+    /// Beginning of the next cutscene event window. This can differ from time when priming frame zero.
+    next_event: f32,
     shot: Option<Shot>,
     /// The objects a show-and-hide track (type 32) has hidden: shown again when the cutscene ends.
     hidden: Vec<ObjectId>,
@@ -249,8 +251,7 @@ pub struct CutscenePlay {
     /// The screen fade this frame, as a colour with alpha, if one has been set.
     fade: Option<[f32; 4]>,
     clips: HashMap<String, Option<Arc<AnimData>>>,
-    /// Content classification of each loaded clip, computed once rather than every frame.
-    gesture_cache: HashMap<usize, bool>,
+    /// Whether each loaded clip loops, computed once rather than every frame.
     loop_cache: HashMap<usize, bool>,
     fader: Option<Fader>,
     /// The player's subtitle setting (`GameOptions.SubtitlesLevel`): 0 hides the text of a voiced line only.
@@ -284,6 +285,8 @@ pub struct CutscenePlay {
     logged: f32,
     /// The movie a movie track (42) started, while it plays: the cutscene waits for it to end.
     movie: Option<Playlist>,
+    /// The final movie picture if playback ended on this update.
+    finished_movie: Option<FrozenPicture>,
     /// Cutscene time at which control returns from the movie to the live scene.
     movie_end: Option<f32>,
     /// The audio the movies play through, if the play has any.
@@ -435,13 +438,13 @@ impl CutscenePlay {
             poses,
             gad_bases,
             time: 0.0,
+            next_event: 0.0,
             shot: None,
             anims: Vec::new(),
             base_poses,
             plans: RefCell::new(HashMap::default()),
             fade: None,
             clips: HashMap::default(),
-            gesture_cache: HashMap::default(),
             loop_cache: HashMap::default(),
             fader: None,
             subtitles,
@@ -459,6 +462,7 @@ impl CutscenePlay {
             link_points: RefCell::new(HashMap::default()),
             logged: -1.0,
             movie: None,
+            finished_movie: None,
             movie_end: None,
             audio,
             faces: FaceDriver::default(),
@@ -476,14 +480,16 @@ impl CutscenePlay {
         // would move the new cutscene's clock, and its tracks would be applied by the old player.
         if let Some(playback) = world.game().cutscene.as_ref() {
             if !Rc::ptr_eq(&playback.cutscene, &self.cut) {
+                self.finished_movie = self.stop_movie_with_picture();
                 self.restore_actors(world);
                 self.release(world);
                 return false;
             }
         }
         // Keep the live shot frozen while the movie owns the screen.
+        self.finished_movie = None;
         if let Some(movie) = self.movie.as_mut() {
-            movie.update(dt);
+            self.finished_movie = movie.update_retaining_picture(dt);
             if movie.is_active() {
                 return true;
             }
@@ -501,7 +507,6 @@ impl CutscenePlay {
     }
 
     fn advance_tracks(&mut self, world: &mut World, dt: f32) -> bool {
-        let from = self.time;
         let end = world.advance_cutscene(dt);
         // A cutscene that ends takes its playback with it, so its last events are all due.
         let to = match world.game().cutscene.as_ref() {
@@ -509,7 +514,10 @@ impl CutscenePlay {
             None => f32::INFINITY,
         };
         let cut = Rc::clone(&self.cut);
-        for event in cut.events_at(from, to) {
+        // A prepared scene can be presented before any clock time elapses. Apply time-zero
+        // cues once there so a movie can be visible on the very first frame of its cut.
+        let before = if to == 0.0 { to.next_up() } else { to };
+        for event in cut.events_at(self.next_event, before) {
             if event.kind != EventKind::Start {
                 continue;
             }
@@ -578,11 +586,13 @@ impl CutscenePlay {
                             end
                         }
                     });
-                    self.movie = Some(Playlist::new(
+                    let mut movie = Playlist::new(
                         self.rm.clone(),
                         &[name.as_str()],
                         self.audio.clone(),
-                    ));
+                    );
+                    movie.update(0.0);
+                    self.movie = Some(movie);
                 }
                 // Blood and gore: the level the creature's gore component takes
                 Action::SetGore { amount } => {
@@ -603,6 +613,7 @@ impl CutscenePlay {
                 _ => {}
             }
         }
+        self.next_event = before;
         if to.is_finite() {
             self.time = to;
         }
@@ -646,7 +657,7 @@ impl CutscenePlay {
             .collect()
     }
 
-    /// The render state of the last sampled frame, after gameplay's overrides have been restored.
+    /// The weapon state at the sampled time, including keys on the cut's first frame.
     pub(crate) fn actor_weapons(&self, id: ObjectId) -> Option<[bool; 2]> {
         let track = self.actor_track(id, |action| matches!(action, Action::DrawWeapon { .. }))?;
         match track.action {
@@ -674,7 +685,7 @@ impl CutscenePlay {
             .zip(&self.cut.actors)
             .filter(|(object, _)| **object == Some(id))
             .flat_map(|(_, actor)| &actor.tracks)
-            .filter(|track| track.start < self.time && select(&track.action))
+            .filter(|track| track.start <= self.time && select(&track.action))
             .max_by(|a, b| a.start.total_cmp(&b.start))
     }
 
@@ -690,15 +701,13 @@ impl CutscenePlay {
             {
                 continue;
             }
-            if last_started(&actor.tracks, t, |a| matches!(a, Action::ChangeVisibility { .. }))
-                .is_some_and(|tr| matches!(tr.action, Action::ChangeVisibility { visible: false }))
-            {
+            if !self.model_actor_visible(index) {
                 continue;
             }
             let (position, orientation) = if let Some(frame) = links.get(&index) {
                 let (_, orientation, position) = frame.to_scale_rotation_translation();
                 (position.to_array(), orientation.to_array())
-            } else if on_track(&actor.tracks, t, RAW_LINK_TO_ACTOR).is_some() {
+            } else if link_track(&actor.tracks, t, self.cut.fps).is_some() {
                 // A pose is needed for a linked prop. Its separate origin may be offstage.
                 continue;
             } else {
@@ -748,35 +757,65 @@ impl CutscenePlay {
         out
     }
 
-    pub(crate) fn prop_bow_nock(&self, actor: usize) -> Option<Vec3> {
+    pub(crate) fn prop_bow_nock(
+        &self,
+        actor: usize,
+        fits: impl Fn(Vec3) -> bool,
+    ) -> Option<Vec3> {
         let holder = self.links.iter().find(|link| link.actor == actor)?.target;
-        self.arrow_nock(|target| target == holder)
+        self.arrow_nock(|target| target == holder, fits)
     }
 
-    pub(crate) fn equipped_bow_nock(&self, object: ObjectId) -> Option<Vec3> {
-        self.arrow_nock(|target| self.objects[target] == Some(object))
+    pub(crate) fn equipped_bow_nock(
+        &self,
+        object: ObjectId,
+        fits: impl Fn(Vec3) -> bool,
+    ) -> Option<Vec3> {
+        self.arrow_nock(|target| self.objects[target] == Some(object), fits)
     }
 
-    fn arrow_nock(&self, belongs_to: impl Fn(usize) -> bool) -> Option<Vec3> {
+    fn arrow_nock(
+        &self,
+        belongs_to: impl Fn(usize) -> bool,
+        fits: impl Fn(Vec3) -> bool,
+    ) -> Option<Vec3> {
         let points = self.link_points.borrow();
         self.links.iter().filter(|link| belongs_to(link.target)).find_map(|link| {
             let actor = &self.cut.actors[link.actor];
-            // The cinematic arrow has its shaft along +Y with the nock at the model origin.
-            // Use its pose only when the visible arrow was attached to a hand.
+            // Cinematic arrows have the nock at the model origin. The authored link can
+            // move it between hand sockets. Test its alignment before choosing it, so
+            // a loose arrow cannot mask another one seated on this bow.
             if !actor.model.to_ascii_lowercase().starts_with("plc_arrow_")
-                || !matches!(&link.node, LinkNode::Named(node) if node.eq_ignore_ascii_case("Prop01"))
-                || last_started(&actor.tracks, self.time, |a| matches!(a, Action::ChangeVisibility { .. }))
-                    .is_some_and(|track| matches!(track.action, Action::ChangeVisibility { visible: false }))
+                || !matches!(&link.node, LinkNode::Named(node)
+                    if node.eq_ignore_ascii_case("Prop01") || node.eq_ignore_ascii_case("Prop02"))
+                || !self.model_actor_visible(link.actor)
             {
                 return None;
             }
-            Some(points.get(&link.actor)?.w_axis.truncate())
+            Some(points.get(&link.actor)?.w_axis.truncate()).filter(|&point| fits(point))
         })
+    }
+
+    fn model_actor_visible(&self, index: usize) -> bool {
+        let hidden = |index: usize| {
+            last_started(&self.cut.actors[index].tracks, self.time, |action| {
+                matches!(action, Action::ChangeVisibility { .. })
+            }).is_some_and(|track| matches!(track.action, Action::ChangeVisibility { visible: false }))
+        };
+        !hidden(index)
+            && !self.links.iter().find(|link| link.actor == index)
+                .is_some_and(|link| hidden(link.target))
     }
 
     /// Write the palettes of the animated actors. The play code calls this after it has posed the
     /// models, so these palettes are the ones drawn.
-    pub fn pose(&self, live: &Live<'_>, scene: &Scene, mirror: &mut [Bone]) {
+    pub fn pose(
+        &self,
+        live: &Live<'_>,
+        scene: &Scene,
+        mirror: &mut [Bone],
+        presented_actor: impl Fn(ObjectId) -> Option<Mat4>,
+    ) {
         let mut plans = self.plans.borrow_mut();
         let mut spans: Vec<(usize, usize)> = Vec::new();
         for (actor, clips) in &self.anims {
@@ -816,22 +855,9 @@ impl CutscenePlay {
                     .get(*actor)
                     .and_then(Option::as_ref)
                     .map(|(face, deltas)| node_deltas(face, skeleton, deltas));
-                // If there is no moving position spline, the clip's own root supplies the
-                // authored walk. Avoid applying it as well as a separate world-space path.
-                let root = applicable.iter().rev().find(|c| !c.3 && c.2 > 0.0 && c.0.track("root").is_some()).and_then(|c| {
-                    if c.7 {
-                        death_root_pose(skeleton, &pose.animation.clip, &c.0, c.1, c.2)
-                    } else {
-                        cutscene_stationary_root_pose(skeleton, &pose.animation.clip, &c.0, c.1, c.2)
-                            .or_else(|| {
-                                if actor_has_moving_spline(&self.cut.actors[*actor], c.5, c.6) {
-                                    return None;
-                                }
-                                posed_root_state(skeleton, &pose.animation.clip, &c.0, c.1, c.2)
-                                    .or_else(|| cutscene_root_pose(skeleton, &c.0, c.1, c.4, c.2))
-                            })
-                    }
-                });
+                let root = cutscene_blended_root_pose(
+                    skeleton, &pose.animation.clip, &self.cut.actors[*actor], &applicable,
+                );
                 let palette = skin_palette_cutscene_planned_with(
                     skeleton,
                     &refs,
@@ -856,19 +882,21 @@ impl CutscenePlay {
         let mut points = self.link_points.borrow_mut();
         points.clear();
         for link in &self.links {
-            let Some(Some((at, turn))) = self.places.get(link.target) else {
-                continue;
-            };
+            let target = self.objects[link.target]
+                .and_then(&presented_actor)
+                .or_else(|| self.places.get(link.target).copied().flatten()
+                    .map(|(at, turn)| Mat4::from_rotation_translation(turn, at)));
+            let Some(target) = target else { continue };
             let local = match link.node {
                 LinkNode::Root => Some(Mat4::IDENTITY),
                 _ => self.poses[link.target].iter().find_map(|&p| {
                     let pose = scene.poses.get(p)?;
-                    let palette = mirror.get(pose.base..)?;
+                    let end = pose.base + pose.animation.skeleton.bone_count();
+                    let palette = mirror.get(pose.base..end)?;
                     link_node_frame(&pose.animation.skeleton, palette, &link.node)
                 }),
             };
             if let Some(local) = local {
-                let target = Mat4::from_rotation_translation(*turn, *at);
                 points.insert(link.actor, target * local * link.offset);
             }
         }
@@ -994,6 +1022,24 @@ impl CutscenePlay {
         self.advance(world, marker - t);
         self.skipping = false;
         true
+    }
+
+    /// Skip the remaining statements without playing their speech. When several statements share
+    /// this timeline, use its final shot for the reply page reached after the skip.
+    pub(crate) fn skip_dialogue(mut self, world: &mut World) -> Self {
+        let last_frame = (self.cut.duration - 1.0 / self.cut.fps.max(1) as f32).max(0.0);
+        let has_later_speech = self.cut.actors.iter().flat_map(|actor| &actor.tracks).any(|track| {
+            track.start > self.time && track.start <= last_frame
+                && matches!(&track.action, Action::SpokenLine(line) if line.voice().is_some())
+        });
+        if has_later_speech {
+            self.skipping = true;
+            if !self.advance_tracks(world, last_frame - self.time) {
+                return self;
+            }
+            self.skipping = false;
+        }
+        self.skip(world)
     }
 
     /// End the cutscene now and run its end script. A skipped dialogue can keep the sampled shot.
@@ -1253,11 +1299,7 @@ impl CutscenePlay {
                     } else {
                         sample.clip_time
                     };
-                    let additive = additive_cutscene_clip(&anim.name)
-                        || *self
-                            .gesture_cache
-                            .entry(Arc::as_ptr(&clip) as usize)
-                            .or_insert_with(|| neutral_gesture(&clip));
+                    let additive = clip.additive;
                     running.push((
                         track.start,
                         clip,
@@ -1288,7 +1330,7 @@ impl CutscenePlay {
         // Resolve the current link tracks. Model cues consume the actual node matrices after posing.
         self.links.clear();
         for (index, actor) in cut.actors.iter().enumerate() {
-            let Some(track) = on_track(&actor.tracks, t, RAW_LINK_TO_ACTOR) else {
+            let Some(track) = link_track(&actor.tracks, t, cut.fps) else {
                 continue;
             };
             let Action::LinkToActor {
@@ -1315,7 +1357,7 @@ impl CutscenePlay {
                 LinkNode::Root
             };
             let offset = if *use_offset {
-                link_offset(actor, t)
+                link_offset(actor, t.min(track.stop))
             } else {
                 Mat4::IDENTITY
             };
@@ -1511,6 +1553,26 @@ impl CutscenePlay {
         }
     }
 
+    /// Statements from bound actors in dialogue playback order. Explicitly skipping a line cut
+    /// consumes the rest of its statements as well.
+    pub(super) fn dialogue_statements(&self, skipped: bool) -> Vec<(ObjectId, String, u32)> {
+        let end = if skipped { self.cut.duration } else { self.time };
+        let mut statements: Vec<_> = self.cut.actors.iter().zip(&self.objects)
+            .flat_map(|(actor, &object)| {
+                actor.tracks.iter().filter_map(move |track| match &track.action {
+                    Action::SpokenLine(line) if track.start <= end => {
+                        Some((track.start, object?, line.voice()?))
+                    }
+                    _ => None,
+                })
+            })
+            .collect();
+        statements.sort_by(|a, b| a.0.total_cmp(&b.0));
+        statements.into_iter().map(|(_, actor, (bank, line))| {
+            (actor, bank.to_string(), line)
+        }).collect()
+    }
+
     /// The subtitle this frame, for the subtitle box (see `screens::subtitles`). None for none.
     pub fn subtitle(&self) -> Option<&str> {
         self.subtitle.as_deref()
@@ -1523,10 +1585,12 @@ impl CutscenePlay {
         target: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         size: (u32, u32),
-    ) {
-        if let Some(movie) = self.movie.as_mut() {
-            movie.draw(gpu, target, format, size);
-        }
+    ) -> bool {
+        let Some(movie) = self.movie.as_mut().filter(|movie| movie.has_picture()) else {
+            return false;
+        };
+        movie.draw(gpu, target, format, size);
+        true
     }
 
     /// Whether a movie currently covers the world cutscene.
@@ -1558,9 +1622,19 @@ impl CutscenePlay {
         }
     }
 
+    /// End the movie the cutscene plays, drawing its last image until the handoff completes.
+    pub(crate) fn stop_movie_with_picture(&mut self) -> Option<FrozenPicture> {
+        self.movie_end = None;
+        self.movie.take()?.stop_with_picture()
+    }
+
+    pub(crate) fn take_finished_movie(&mut self) -> Option<FrozenPicture> {
+        self.finished_movie.take()
+    }
+
     /// End the movie the cutscene plays, as Escape does. True when a movie was playing.
     pub fn end_movie(&mut self) -> bool {
-        let playing = self.movie.as_ref().is_some_and(Playlist::is_active);
+        let playing = self.movie_playing();
         self.movie = None;
         self.movie_end = None;
         playing
@@ -1995,15 +2069,6 @@ fn cutscene_pose_names(rm: &ResMan, tree: &str) -> HashMap<String, String> {
     crate::creature_model::anb_states(rm, &tree).unwrap_or_default()
 }
 
-fn additive_cutscene_clip(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("mh_o.eyejitter")
-        || name.starts_with("mh_o.eyelids")
-        || name.starts_with("cs_player_face.")
-}
-
-/// Partial gestures whose keyed joints return to identity at both ends are offsets from the body
-/// pose. Treating these keys as absolute pulls the shoulders and eyes away from their body pose.
 /// Closed clips can repeat when a CUT track outlasts the ANI. Compare every animated
 /// channel, so a one-shot holds its authored final pose instead of jumping to its start.
 fn closes_as_loop(clip: &AnimData) -> bool {
@@ -2024,34 +2089,59 @@ fn closes_as_loop(clip: &AnimData) -> bool {
     })
 }
 
-fn neutral_gesture(clip: &AnimData) -> bool {
-    if clip.tracks.is_empty() || clip.tracks.len() > 64 {
-        return false;
-    }
-    let mut rotations = 0;
-    for track in &clip.tracks {
-        if let (Some((_, first)), Some((_, last))) =
-            (track.rotations.first(), track.rotations.last())
-        {
-            rotations += 1;
-            if [first, last].iter().any(|q| q[3].abs() < 0.9999) {
-                return false;
+/// Apply the same weights to the corrected root transforms as to the body clips. A clip
+/// fading in must not drop the outgoing clip's root as soon as its weight becomes positive.
+fn cutscene_blended_root_pose(
+    skeleton: &Skeleton,
+    idle: &AnimData,
+    actor: &Actor,
+    clips: &[&SceneClip],
+) -> Option<RootPose> {
+    let mut base = None;
+    let mut blended = None;
+    let mut authored_weight = 0.0;
+    for clip in clips.iter().copied().filter(|c| !c.3 && c.2 > 0.0 && c.0.track("root").is_some()) {
+        let (anim, time, weight, _, start, track_start, track_stop, gad) = clip;
+        let root = if *gad {
+            death_root_pose(skeleton, idle, anim, *time, *weight)
+        } else {
+            cutscene_stationary_root_pose(skeleton, idle, anim, *time, *weight).or_else(|| {
+                // An independently animated world position already supplies the travel.
+                if actor_has_moving_spline(actor, *track_start, *track_stop) {
+                    return None;
+                }
+                posed_root_state(skeleton, idle, anim, *time, *weight)
+                    .or_else(|| cutscene_root_pose(skeleton, anim, *time, *start, *weight))
+            })
+        };
+        if *track_start == f32::NEG_INFINITY {
+            base = root;
+        } else {
+            authored_weight += *weight;
+            if let Some(root) = root {
+                blended = Some(blended.map_or(root, |other| mix_root_poses(other, root)));
             }
         }
-        if track
-            .positions
-            .first()
-            .into_iter()
-            .chain(track.positions.last())
-            .any(|(_, p)| p.iter().any(|v| v.abs() > 0.0001))
-        {
-            return false;
-        }
-        if !track.scales.is_empty() {
-            return false;
+    }
+    if let Some(mut base) = base {
+        base.weight *= (1.0_f32 - authored_weight).max(0.0);
+        if base.weight > 0.0 {
+            blended = Some(blended.map_or(base, |root| mix_root_poses(base, root)));
         }
     }
-    rotations > 0
+    blended
+}
+
+fn mix_root_poses(mut a: RootPose, b: RootPose) -> RootPose {
+    debug_assert_eq!(a.node, b.node);
+    let fraction = b.weight / (a.weight + b.weight);
+    a.local.translation = Vec3::from_array(a.local.translation)
+        .lerp(Vec3::from_array(b.local.translation), fraction).to_array();
+    a.local.rotation = quat_slerp(a.local.rotation, b.local.rotation, fraction);
+    a.local.scale = Vec3::from_array(a.local.scale)
+        .lerp(Vec3::from_array(b.local.scale), fraction).to_array();
+    a.weight += b.weight;
+    a
 }
 
 /// Layer a cutscene's partial clips over the actor's regular idle. Facial jitter and lid
@@ -2552,6 +2642,29 @@ fn on_track(tracks: &[Track], t: f32, raw: u8) -> Option<&Track> {
         .iter()
         .rev()
         .find(|tr| tr.raw_type == raw && tr.start <= t && (tr.stop >= UNBOUNDED || t < tr.stop))
+}
+
+/// Keep an attachment across adjacent authored samples of the same socket. Editors can
+/// place the preceding track's last sample one frame before the next starts. A longer
+/// gap or a link to another socket still returns the prop to its free transform.
+fn link_track(tracks: &[Track], t: f32, fps: i64) -> Option<&Track> {
+    if let Some(active) = on_track(tracks, t, RAW_LINK_TO_ACTOR) {
+        return Some(active);
+    }
+    let links = || tracks.iter().filter(|track| track.raw_type == RAW_LINK_TO_ACTOR);
+    let previous = links().filter(|track| track.stop <= t)
+        .max_by(|a, b| a.stop.total_cmp(&b.stop))?;
+    let next = links().filter(|track| t < track.start)
+        .min_by(|a, b| a.start.total_cmp(&b.start))?;
+    let frame_seconds = 1.0 / if fps > 0 { fps as f32 } else { 30.0 };
+    let socket = |track: &Track| match track.action {
+        Action::LinkToActor { target_id, node_id, target_is_crust, .. } => {
+            Some((target_id, node_id, target_is_crust))
+        }
+        _ => None,
+    };
+    (next.start - previous.stop <= frame_seconds + 1.0e-4
+        && socket(previous) == socket(next)).then_some(previous)
 }
 
 /// The height of the floor under an actor. SnapToWalkmesh (0x7da4f0) casts against
@@ -3370,7 +3483,7 @@ mod tests {
     fn only_matching_clip_endpoints_are_loop_candidates() {
         use render::anim_dragonage::Track as BoneTrack;
         let mut clip = AnimData {
-            name: "cycle".into(), duration: 1.0, ignore_scale: false,
+            name: "cycle".into(), duration: 1.0, additive: false, ignore_scale: false,
             tracks: vec![BoneTrack {
                 bone: "foot".into(),
                 positions: vec![(0.0, [0.0; 3]), (0.5, [1.0, 0.0, 0.0]), (1.0, [0.0; 3])],
@@ -3459,11 +3572,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn retail_cutscene_root_keeps_the_outgoing_animation_during_a_crossfade() {
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let cut_type = aurora::filetype::from_extension("cut").unwrap();
+        let cut = Cutscene::parse(&rm.get("51666_intro_1", cut_type).unwrap()).unwrap();
+        let actor = cut.actors.iter().find(|actor| actor_key(actor) == "bed100cr_hunter3").unwrap();
+        let skeleton = viewer::assets::load_skeleton(&rm, "hm_cth_comb").unwrap().unwrap();
+        let idle = viewer::assets::load_anim(&rm, "mh_m.p").unwrap();
+        let track_clip = |track: &Track, clip: Arc<AnimData>, t| {
+            let Action::Animation(anim) = &track.action else { unreachable!() };
+            let sample = track.animation_at(t).unwrap();
+            (
+                clip, sample.clip_time, sample.weight, false, anim.start_offset, track.start,
+                track.stop, anim.play_gad && (!anim.gad_positions.is_empty() || !anim.gad_rotations.is_empty()),
+            )
+        };
+        let (walk, scared) = ("mh.dg_wander_s_ex", "mh.dg_tk_scared_v2");
+        let walk_clip = Arc::new(viewer::assets::load_anim(&rm, walk).unwrap());
+        let scared_clip = Arc::new(viewer::assets::load_anim(&rm, scared).unwrap());
+        let track = |name| actor.tracks.iter().find(|track|
+            matches!(&track.action, Action::Animation(anim) if anim.name.starts_with(name))
+        ).unwrap();
+        let (walk_track, scared_track) = (track(walk), track(scared));
+        let t = scared_track.start + 0.005;
+        let walk = track_clip(walk_track, walk_clip, t);
+        let scared = track_clip(scared_track, scared_clip, t);
+        assert!(walk.2 > 0.95 && scared.2 > 0.0 && scared.2 < 0.05);
+        let outgoing = cutscene_blended_root_pose(&skeleton, &idle, actor, &[&walk]).unwrap();
+        let incoming = cutscene_blended_root_pose(&skeleton, &idle, actor, &[&scared]).unwrap();
+        let mixed = cutscene_blended_root_pose(&skeleton, &idle, actor, &[&walk, &scared]).unwrap();
+        assert!((mixed.weight - outgoing.weight - incoming.weight).abs() < 1e-5);
+        let outgoing_position = Vec3::from_array(outgoing.local.translation);
+        let incoming_position = Vec3::from_array(incoming.local.translation);
+        let mixed_position = Vec3::from_array(mixed.local.translation);
+        assert!(mixed_position.distance(outgoing_position) < 0.05 * incoming_position.distance(outgoing_position));
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn retail_cutscene_keeps_broad_authored_gestures_additive() {
+        let install = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&install).unwrap();
+        let rm = Arc::new(rm);
+        let campaigns = dragonage::campaigns::Campaigns::discover(&install);
+        let campaign = campaigns.campaign("Single Player").unwrap();
+        let node = campaign.area_node("bed100ar_forest_clearing").unwrap();
+        let area = dragonage::area::load_area(&rm, &node.area, &node.environment).unwrap();
+        let mut world = World::new(rm.clone());
+        world.load_module(campaign).unwrap();
+        let pc = world.create_fake_pc();
+        world.enter_module(pc);
+        world.enter_area(&area).unwrap();
+        let tamlen = world.object_with_tag_in_play("bed100cr_tamlen").unwrap();
+        let hunter = world.object_with_tag_in_play("bed100cr_hunter2").unwrap();
+        assert!(world.start_line_cutscene_resref("51684_intro_9", tamlen, None));
+        let tracked = [(pc, vec![0]), (tamlen, vec![1]), (hunter, vec![2])];
+        let mut playback = CutscenePlay::begin(&mut world, &rm, &tracked, 0, None).unwrap();
+        let hunter_index = playback.objects.iter().position(|id| *id == Some(hunter)).unwrap();
+        assert!(playback.advance(&mut world, 13.26));
+        let clips = &playback.anims.iter().find(|(index, _)| *index == hunter_index).unwrap().1;
+        let gesture = clips.iter().find(|(clip, ..)| clip.name == "mh.po_2arm_01.ani").unwrap();
+        let step = clips.iter().find(|(clip, ..)| clip.name == "mh.dg_stepaside_l_lp.ani").unwrap();
+        assert!(gesture.0.tracks.len() > 64 && gesture.2 >= 0.99);
+        assert!(gesture.3, "the full-weight arm gesture offsets the underlying body and face");
+        assert!(!step.3, "the step's authored joints supply an absolute body pose");
+    }
+
+    #[test]
     fn partial_eye_clip_preserves_idle_body_and_eye_bind() {
         use render::anim_dragonage::{SkeletonNode, Track as BoneTrack, Transform, MAT4_IDENTITY};
-        assert!(additive_cutscene_clip("mh_o.eyejitter__1"));
-        assert!(additive_cutscene_clip("cs_player_face.harrow__1"));
-        assert!(!additive_cutscene_clip("cs_player.harrow__1"));
         let q = [
             0.0,
             0.0,
@@ -3503,6 +3682,7 @@ mod tests {
             name: name.into(),
             duration: 1.0,
             tracks: vec![track],
+            additive: false,
             ignore_scale: false,
             skipped: vec![],
             index: Default::default(),
@@ -3515,38 +3695,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        let eye = Arc::new(clip(
+        let mut eye = clip(
             "eye",
             BoneTrack {
                 bone: "eye_left".into(),
                 rotations: vec![(0.0, [0.0, 0.0, 0.0, 1.0])],
                 ..Default::default()
             },
-        ));
-        let neutral = clip(
-            "gesture",
-            BoneTrack {
-                bone: "arm".into(),
-                rotations: vec![
-                    (0.0, [0.0, 0.0, 0.0, 1.0]),
-                    (0.5, q),
-                    (1.0, [0.0, 0.0, 0.0, 1.0]),
-                ],
-                ..Default::default()
-            },
         );
-        assert!(neutral_gesture(&neutral));
-        assert!(!neutral_gesture(&idle));
-        let clips = vec![(
-            eye,
-            0.0,
-            1.0,
-            additive_cutscene_clip("mh_o.eyejitter__1"),
-            0.0,
-            0.0,
-            1.0,
-            false,
-        )];
+        eye.additive = true;
+        let additive = eye.additive;
+        let clips = vec![(Arc::new(eye), 0.0, 1.0, additive, 0.0, 0.0, 1.0, false)];
         let (layers, body_from, additive_from) = cutscene_layers(&idle, 0.0, &clips);
         let plans: Vec<_> = layers
             .iter()
@@ -4707,6 +4866,83 @@ mod tests {
     }
 
     #[test]
+    fn a_same_socket_link_handoff_keeps_the_attachment_but_releases_still_detach() {
+        let link = |start, stop, target_id, node_id, use_offset| Track {
+            raw_type: RAW_LINK_TO_ACTOR,
+            ..track(
+                Action::LinkToActor {
+                    target_id,
+                    node_id,
+                    target_is_crust: false,
+                    use_offset,
+                },
+                start,
+                stop,
+                Vec::new(),
+            )
+        };
+        let mut tracks = vec![
+            link(0.0, 2.0, 1, 14, false),
+            link(2.03, 4.0, 1, 14, true),
+        ];
+        assert_eq!(link_track(&tracks, 2.016, 30), tracks.first());
+        assert_eq!(link_track(&tracks, 2.03, 30), tracks.last());
+        assert!(link_track(&tracks, 4.0, 30).is_none(), "detaching at the end releases the prop");
+
+        tracks[1] = link(2.03, 4.0, 2, 8, true);
+        assert!(link_track(&tracks, 2.016, 30).is_none(), "a handoff to a new socket leaves the flight intact");
+        tracks[1] = link(2.25, 4.0, 1, 14, true);
+        assert!(link_track(&tracks, 2.10, 30).is_none(), "extended gaps leave the prop free");
+    }
+
+    #[test]
+    fn a_bow_string_uses_the_aligned_arrow_and_hides_with_its_owner() {
+        let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
+        let mut world = World::new(rm.clone());
+        let mut actor = Actor::default();
+        actor.tracks.push(track(
+            Action::ChangeVisibility { visible: false },
+            2.0,
+            2.0,
+            Vec::new(),
+        ));
+        world.start_cutscene(
+            "nock",
+            ObjectId::INVALID,
+            Cutscene {
+                duration: 4.0,
+                actors: vec![
+                    actor,
+                    Actor { model: "w_lbw_lb01a_0".into(), ..Default::default() },
+                    Actor { model: "plc_arrow_01".into(), ..Default::default() },
+                    Actor { model: "plc_arrow_01".into(), ..Default::default() },
+                ],
+                ..Default::default()
+            },
+        );
+        let mut play = CutscenePlay::begin(&mut world, &rm, &[], 0, None).unwrap();
+        for (actor, node, point) in [(1, "Prop02", Vec3::ZERO), (2, "Prop01", Vec3::X), (3, "Prop02", Vec3::Y)] {
+            play.links.push(ActorLink {
+                actor,
+                target: 0,
+                offset: Mat4::IDENTITY,
+                node: LinkNode::Named(node.into()),
+            });
+            play.link_points.borrow_mut().insert(actor, Mat4::from_translation(point));
+        }
+        play.time = 1.0;
+        assert_eq!(play.prop_bow_nock(1, |point| point == Vec3::Y), Some(Vec3::Y));
+        assert_eq!(play.prop_bow_nock(1, |_| false), None);
+        assert!(play.model_actor_visible(1));
+        assert!(play.model_actor_visible(3));
+
+        play.time = 2.0;
+        assert_eq!(play.prop_bow_nock(1, |_| true), None);
+        assert!(!play.model_actor_visible(1));
+        assert!(!play.model_actor_visible(3));
+    }
+
+    #[test]
     fn a_static_linked_prop_uses_its_local_curves_and_visibility() {
         let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
         let mut world = World::new(rm.clone());
@@ -4771,6 +5007,9 @@ mod tests {
         let mut playback =
             CutscenePlay::begin(&mut world, &rm, &[(hero, vec![0]), (tamlen, vec![1])], 0, None)
                 .expect("the authored reply cut");
+        for actor in [hero, tamlen] {
+            assert_eq!(playback.actor_weapons(actor), Some([true, true]));
+        }
         assert!(playback.advance(&mut world, playback.cut.duration - 0.01));
         assert!(playback.has_camera());
         // The renderer computes these attachments from the current actor palette.
@@ -4797,7 +5036,7 @@ mod tests {
         for (actor, point) in [(hero, Vec3::X), (tamlen, Vec3::Y)] {
             assert_eq!(world.cutscene_weapons(actor), None);
             assert_eq!(playback.actor_weapons(actor), Some([true, true]));
-            assert_eq!(playback.equipped_bow_nock(actor), Some(point));
+            assert_eq!(playback.equipped_bow_nock(actor, |_| true), Some(point));
         }
         assert_eq!(
             playback.model_cues().iter().filter(|cue| cue.track.is_none()).count(),
