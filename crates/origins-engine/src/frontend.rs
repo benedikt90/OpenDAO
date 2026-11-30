@@ -845,6 +845,7 @@ struct Front {
     playable: Vec<Campaign>,
     /// The character creation in progress: its choices, and the screen that makes them.
     newgame: Option<NewGame>,
+    stats_overlay: Option<crate::stats_overlay::StatsOverlay>,
 }
 
 impl Front {
@@ -893,6 +894,7 @@ impl Front {
             audio: None,
             playable,
             newgame: None,
+            stats_overlay: None,
         })
     }
 
@@ -1811,6 +1813,15 @@ impl Front {
     /// fly camera, and PrintScreen or F12 takes a screenshot (F11 opens the gallery, in `Play::key`). Other keys go to
     /// the top screen, or to the game.
     fn on_key(&mut self, code: KeyCode, pressed: bool) {
+        if code == KeyCode::F3 {
+            if pressed {
+                profile::toggle_shown();
+                if let Some(panel) = self.stats_overlay.as_mut() {
+                    panel.set_stats(&self.gpu, None, self.size);
+                }
+            }
+            return;
+        }
         // A movie covers any underlying screen. Escape must stop both its picture and audio
         // before that screen gets a chance to consume the key.
         if pressed && code == KeyCode::Escape
@@ -2015,6 +2026,20 @@ impl Front {
         }
         if let Some(target) = target {
             profile::time("front draw", || self.draw(target));
+            if profile::shown() {
+                let panel = self.stats_overlay.get_or_insert_with(|| {
+                    let mut panel = crate::stats_overlay::StatsOverlay::new(&self.gpu, self.format);
+                    panel.set_stats(&self.gpu, None, self.size);
+                    panel
+                });
+                panel.draw(&self.gpu, target, self.size, self.hud_scale);
+            }
+        }
+    }
+
+    fn update_stats(&mut self, summary: &profile::Summary) {
+        if let Some(panel) = self.stats_overlay.as_mut().filter(|_| profile::shown()) {
+            panel.set_stats(&self.gpu, Some(summary), self.size);
         }
     }
 
@@ -2315,18 +2340,18 @@ impl App {
     }
 
     /// The frame's stats (see `viewer::profile::frame_end`): stderr with `ORIGINS_FRAME_LOG`, and
-    /// the window's title while F3 shows them.
+    /// the performance panel while F3 shows it.
     fn frame_stats(&mut self, begun: Instant) {
         let Some(summary) = profile::frame_end(begun) else {
             return;
         };
-        let phases =
-            profile::take_report(summary.frames) + &dragonage::profile::take_phases(summary.frames);
         if profile::logging() {
+            let phases =
+                profile::take_report(summary.frames) + &dragonage::profile::take_phases(summary.frames);
             eprintln!("{}", summary.log(&phases));
         }
-        if let Some(running) = self.running.as_ref().filter(|_| profile::shown()) {
-            running.window.set_title(&summary.title());
+        if let Some(running) = self.running.as_mut() {
+            running.front.update_stats(&summary);
         }
     }
 
@@ -2428,13 +2453,7 @@ impl ApplicationHandler for App {
                     return;
                 };
                 let pressed = event.state == ElementState::Pressed;
-                // F3 shows the frame rate and the frame times in the title (see `frame_stats`)
-                if pressed && code == KeyCode::F3 && !event.repeat {
-                    profile::toggle_shown();
-                    if let Some(running) = self.running.as_ref() {
-                        running.window.set_title("OpenDAO");
-                    }
-                }
+                if code == KeyCode::F3 && event.repeat { return; }
                 if let Some(running) = self.running.as_mut() {
                     if pressed {
                         let typed = match (code, event.text.as_deref()) {
@@ -2786,11 +2805,12 @@ impl Timer {
         };
         front.finish_frame(target);
         if let Some(summary) = profile::frame_end(begun) {
-            let phases = profile::take_report(summary.frames)
-                + &dragonage::profile::take_phases(summary.frames);
             if profile::logging() {
+                let phases = profile::take_report(summary.frames)
+                    + &dragonage::profile::take_phases(summary.frames);
                 eprintln!("{}", summary.log(&phases));
             }
+            front.update_stats(&summary);
         }
         control
     }
@@ -3017,7 +3037,7 @@ fn save_screen(front: &mut Front, path: &Path) -> Result<()> {
     // The window's renderers write to its surface format, so the picture is drawn in that format.
     let target = gui::offscreen_target_as(&front.gpu, size, front.format);
     let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-    front.draw(&view);
+    front.finish_frame(Some(&view));
     gui::read_back(&front.gpu, &target, size)?
         .save(path)
         .with_context(|| format!("writing {}", path.display()))?;

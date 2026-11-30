@@ -578,15 +578,16 @@ pub(crate) fn build_environment(
 
     let detail = outdoors::detail_enabled();
     let water = outdoors::water_enabled();
-    if !wind::enabled() && !detail && !water {
+    let outside = !area.skydome.is_empty();
+    let wet = outside && viewer::wetness::enabled();
+    if !wind::enabled() && !detail && !water && !wet {
         return builder.build();
     }
-    let outside = !area.skydome.is_empty();
     if !outside && !water {
         return builder.build_with_wind(Some(Wind::CALM), &mut |_| true);
     }
     let existing = world.and_then(World::loaded_area_collision);
-    let fallback = if existing.is_none() {
+    let fallback = if existing.is_none() && (wind::enabled() || detail || water) {
         use dragonage::physics::{Collision, NavGrid};
         Collision::for_area(rm, area).ok().map(|mut collision| {
             if water {
@@ -614,6 +615,9 @@ pub(crate) fn build_environment(
     };
     let extent = area.minimap.map(|(min, max)| ([min[0], min[1]], [max[0], max[1]]))
         .filter(|(min, max)| min.iter().zip(max).all(|(a, b)| a.is_finite() && b.is_finite() && *a < *b));
+    if wet {
+        viewer::profile::time("rain shelter bake", || viewer::wetness::prepare(&mut built.scene, extent));
+    }
     if water {
         let mut water_exposure = HashMap::default();
         viewer::profile::time("water depth bake", || {

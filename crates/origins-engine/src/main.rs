@@ -29,6 +29,7 @@ mod play;
 mod portrait;
 mod screen_shake;
 mod screens;
+mod stats_overlay;
 mod sweep;
 #[cfg(test)]
 mod talk_sweep;

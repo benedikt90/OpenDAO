@@ -1370,6 +1370,32 @@ fn is_terrain_relief(name: &str) -> bool {
 }
 
 static MATERIAL_RELIEF: AtomicBool = AtomicBool::new(false);
+static SKIN_SHADING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_skin_shading_enabled(enabled: bool) {
+    SKIN_SHADING.store(enabled, Ordering::Relaxed);
+}
+
+pub(crate) fn skin_shading_enabled() -> bool {
+    SKIN_SHADING.load(Ordering::Relaxed)
+}
+
+// ArmourSkinTint's diffuse alpha weight identifies skin in the mixed
+// equipment atlases. Other tint semantics and the shared black placeholder
+// do not have this meaning. The same semantic on the dog controls its coat.
+fn equipment_skin_mask(data: &MaterialData) -> Option<&str> {
+    if !data.material.eq_ignore_ascii_case("character.mat")
+        || !data.default_semantic.to_ascii_lowercase().starts_with("armourskintint")
+    {
+        return None;
+    }
+    let mask = data.textures.get("mml_tTintMask")?;
+    let prefix = mask.split_once('_')?.0;
+    ["pm", "pf", "pn", "hm", "hf", "em", "ef", "dm", "df", "qm", "qf"]
+        .iter()
+        .any(|humanoid| prefix.eq_ignore_ascii_case(humanoid))
+        .then_some(mask.as_str())
+}
 
 /// Enhance the regular materials' authored height maps for newly loaded scenes.
 pub fn set_material_relief_enabled(enabled: bool) {
@@ -1545,6 +1571,8 @@ struct Loader<'a> {
     /// Decoded texture index by name. `None` records a failed load.
     texture_ids: HashMap<String, Option<usize>>,
     texture_mips: HashMap<usize, Vec<Vec<u8>>>,
+    cloth_sheen: HashMap<String, crate::cloth::Sheen>,
+    equipment_skin_masks: HashMap<String, usize>,
     /// The volume textures read so far (see [`Loader::volume_texture`]).
     volume_ids: HashMap<String, Option<(usize, u32)>>,
     distortion_materials: HashMap<String, Option<(usize, crate::particles::ParticleBlend)>>,
@@ -1589,6 +1617,8 @@ impl<'a> Loader<'a> {
             ],
             texture_ids: HashMap::new(),
             texture_mips: HashMap::new(),
+            cloth_sheen: HashMap::new(),
+            equipment_skin_masks: HashMap::new(),
             volume_ids: HashMap::new(),
             distortion_materials: HashMap::new(),
             distortion_volumes: HashMap::new(),
@@ -1704,6 +1734,8 @@ impl<'a> Loader<'a> {
     fn finish(self, draws: Vec<Draw>) -> Scene {
         let mut scene = Scene::new(self.textures, draws);
         scene.texture_mips = self.texture_mips;
+        scene.cloth_sheen = self.cloth_sheen;
+        scene.equipment_skin_masks = self.equipment_skin_masks;
         scene.points = self.points;
         scene.point_flicker = self.point_flicker;
         scene.probes = self.probes;
@@ -1904,6 +1936,28 @@ impl<'a> Loader<'a> {
                 } else {
                     diffuse_slot(&data)
                 };
+                let textile = if crate::cloth::enabled() && crate::cloth::compatible(surface) {
+                    diffuse
+                        .as_deref()
+                        .and_then(|texture| crate::cloth::classify(&class, name, texture))
+                } else {
+                    None
+                };
+                if let Some(textile) = textile {
+                    let mask = if textile.needs_skin_mask() {
+                        named("mml_tTintMask").and_then(|name| self.texture(&name))
+                    } else {
+                        None
+                    };
+                    if let Some(sheen) = textile.sheen(mask) {
+                        self.cloth_sheen.insert(name.to_owned(), sheen);
+                    }
+                }
+                if skin_shading_enabled() && crate::cloth::compatible(surface) {
+                    if let Some(mask) = equipment_skin_mask(&data).and_then(|name| self.texture(name)) {
+                        self.equipment_skin_masks.insert(name.to_owned(), mask);
+                    }
+                }
                 Material {
                     diffuse,
                     lightmap_slot: data
@@ -3776,6 +3830,13 @@ impl<'a> SceneBuilder<'a> {
         scene.tree_lod = tree_lod;
         scene.wind = wind;
         scene.wind_leaves = wind_leaves;
+        if crate::wetness::enabled() {
+            scene.ambient_rain = placements
+                .iter()
+                .filter(|p| p.ambient)
+                .map(|p| crate::wetness::rain_rate(&p.resref))
+                .fold(0.0, f32::max);
+        }
         scene.terrain_lod = terrain_pairs
             .into_iter()
             .filter_map(|(high, low)| {
@@ -4328,6 +4389,28 @@ mod tests {
         );
         for class in ["Eye.mat", "HairAlpha.mat", "Character.mat", "Armour.mat"] {
             assert_eq!(select(class, Surface::Opaque, false, true), Surface::Opaque);
+        }
+    }
+
+    #[test]
+    fn only_humanoid_equipment_skin_tint_maps_supply_skin_coverage() {
+        let material = |class: &str, semantic: &str, map: &str| MaterialData {
+            material: class.into(),
+            default_semantic: semantic.into(),
+            textures: [("mml_tTintMask".into(), map.into())].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::equipment_skin_mask(&material("Character.mat", "ArmourSkinTintL2", "pf_cth_coma_0tL2.dds")),
+            Some("pf_cth_coma_0tL2.dds")
+        );
+        for (class, semantic, mask) in [
+            ("Character.mat", "ArmourSkinTint", "c_dog_tata.dds"),
+            ("Character.mat", "ArmourSkinTint", "dpl_black32.dds"),
+            ("Character.mat", "LerpedTint", "df_arm_nuda_0t.dds"),
+            ("Weapon.mat", "ArmourSkinTint", "pf_cth_coma_0t.dds"),
+        ] {
+            assert_eq!(super::equipment_skin_mask(&material(class, semantic, mask)), None);
         }
     }
 

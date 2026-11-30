@@ -726,6 +726,10 @@ pub struct Scene {
     /// Authored RGBA mip levels after level zero, indexed by texture. Hair coverage
     /// uses these levels to sample the packed blue channel as the original does.
     pub(crate) texture_mips: std::collections::HashMap<usize, Vec<Vec<u8>>>,
+    /// By resolved material name. The optional skin mask indexes this scene's textures.
+    pub(crate) cloth_sheen: std::collections::HashMap<String, crate::cloth::Sheen>,
+    /// Original ArmourSkinTint masks by material, indexed into this scene's textures.
+    pub(crate) equipment_skin_masks: std::collections::HashMap<String, usize>,
     pub draws: Vec<Draw>,
     pub(crate) tree_lod: std::collections::HashMap<usize, crate::trees::TreeDrawLod>,
     /// Matched terrain draw ranges and the world-space bounds of the high-detail piece.
@@ -752,6 +756,10 @@ pub struct Scene {
     pub(crate) water_depth: std::collections::HashMap<usize, usize>,
     /// Ripple wind can be enabled independently of ambient vegetation and particles.
     pub(crate) water_wind: Option<crate::wind::Wind>,
+    /// The overhead surface at each sampled footprint, for outdoor rain shelter.
+    pub(crate) wet_roof: Option<std::sync::Arc<crate::wetness::RoofMap>>,
+    /// Steady precipitation from environment effects placed with the scene.
+    pub ambient_rain: f32,
     /// Bind-pose triangles of placed refraction meshes. Their texture indices address `textures`.
     pub distortion_meshes: Vec<crate::particles::ParticleBatch>,
     /// Skin palette: one matrix per bone of every skinned model, `world_anim(bone) *
@@ -788,6 +796,8 @@ impl Clone for Scene {
         Scene {
             textures: self.textures.clone(),
             texture_mips: self.texture_mips.clone(),
+            cloth_sheen: self.cloth_sheen.clone(),
+            equipment_skin_masks: self.equipment_skin_masks.clone(),
             draws: self.draws.clone(),
             tree_lod: self.tree_lod.clone(),
             terrain_lod: self.terrain_lod.clone(),
@@ -803,6 +813,8 @@ impl Clone for Scene {
             wind_leaves: self.wind_leaves.clone(),
             water_depth: self.water_depth.clone(),
             water_wind: self.water_wind,
+            wet_roof: self.wet_roof.clone(),
+            ambient_rain: self.ambient_rain,
             distortion_meshes: self.distortion_meshes.clone(),
             palette: self.palette.clone(),
             poses: self.poses.clone(),
@@ -819,6 +831,11 @@ impl Drop for Scene {
 }
 
 impl Scene {
+    /// The same shelter geometry the wetness shader reads, retained by the area's rain emitters.
+    pub fn rain_shelter(&self) -> Option<std::sync::Arc<crate::wetness::RoofMap>> {
+        self.wet_roof.clone()
+    }
+
     /// Drop the pixels of every texture, and the geometry of every draw: for a scene that is in
     /// the GPU already, which reads them from there. See [`Texture::release`] and
     /// [`Scene::release_geometry`].
@@ -830,6 +847,7 @@ impl Scene {
         for probe in &mut self.probes {
             probe.cube = None;
         }
+        self.wet_roof = None;
         self.release_geometry();
     }
 
@@ -839,6 +857,8 @@ impl Scene {
         Scene {
             textures,
             texture_mips: Default::default(),
+            cloth_sheen: Default::default(),
+            equipment_skin_masks: Default::default(),
             draws,
             tree_lod: Default::default(),
             terrain_lod: Vec::new(),
@@ -854,6 +874,8 @@ impl Scene {
             wind_leaves: None,
             water_depth: std::collections::HashMap::new(),
             water_wind: None,
+            wet_roof: None,
+            ambient_rain: 0.0,
             distortion_meshes: Vec::new(),
             palette: Vec::new(),
             poses: Vec::new(),

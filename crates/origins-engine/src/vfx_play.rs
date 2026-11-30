@@ -886,12 +886,15 @@ pub struct VfxPlay {
     requests: Vec<Request>,
     /// Mode-5 appearance crusts requested by scripts: appearance, row, running effect ID.
     appearance_requests: HashMap<ObjectId, (i32, i32, Option<u32>)>,
-    cutscene_cues: HashMap<(u64, usize, usize), u32>,
+    cutscene_cues: HashMap<(u64, usize, Option<usize>), u32>,
     /// Time accumulated across effect phases and area changes, in seconds. This approximates
     /// the renderer's application-uptime uniform without restarting a scroll at each phase.
     elapsed: f64,
     wind: Option<viewer::wind::Wind>,
     wind_leaves: Option<WindLeaves>,
+    ambient_rain: f32,
+    ground_wetness: f32,
+    rain_shelter: Option<Arc<viewer::wetness::RoofMap>>,
     /// The `vfx_base` table, read the first time a visual is asked for.
     table: Option<Vec<VisualEffect>>,
     models: HashMap<String, Option<Arc<ModelData>>>,
@@ -984,6 +987,8 @@ impl VfxPlay {
     }
 
     fn replace_area_scene(&mut self, scene: &Scene, same_area: bool) {
+        self.ambient_rain = scene.ambient_rain;
+        self.rain_shelter = scene.rain_shelter();
         if same_area {
             self.sims.retain(|sim| sim.owner.is_some());
         } else {
@@ -992,6 +997,7 @@ impl VfxPlay {
             self.appearance_requests.clear();
             self.sims.clear();
             self.trails.clear();
+            self.ground_wetness = self.ambient_rain;
         }
         self.remote_draws.clear();
         self.area_pending.clear();
@@ -1033,6 +1039,9 @@ impl VfxPlay {
             sim.emitter.uv_offset = scroll_offset(sim.emitter.scroll_speed, self.elapsed);
             let air = emitter_air(self.wind, self.elapsed, &sim.emitter, sim.local);
             sim.emitter.update_with_wind(dt, sim.local, air);
+            if let Some(roof) = &self.rain_shelter {
+                sim.emitter.clip_rain(roof);
+            }
             sim.emitter
                 .fade_by_distance(camera.eye.distance(sim.local.w_axis.truncate()), dt);
         }
@@ -1043,6 +1052,7 @@ impl VfxPlay {
             batches,
             lights: Vec::new(),
             wind,
+            ground_wetness: None,
             eye: Some(camera.eye),
         });
     }
@@ -1236,8 +1246,13 @@ impl VfxPlay {
         rm: &ResMan,
         cues: &[crate::cutscene_play::CutsceneModelCue<'_>],
     ) {
+        let effect_key = |cue: &crate::cutscene_play::CutsceneModelCue<'_>| {
+            (cue.track.is_some()
+                || viewer::wetness::enabled() && viewer::wetness::rain_rate(cue.model) > 0.0)
+                .then_some((cue.owner, cue.actor, cue.track))
+        };
         let active: std::collections::HashSet<_> = cues.iter()
-            .filter_map(|cue| cue.track.map(|track| (cue.owner, cue.actor, track)))
+            .filter_map(effect_key)
             .collect();
         let ended: Vec<_> = self
             .cutscene_cues
@@ -1253,12 +1268,13 @@ impl VfxPlay {
             }
         }
         for cue in cues {
-            let (Some(track), Some(animation)) = (cue.track, cue.animation) else {
-                // Static props use the same renderer as other scene meshes.
+            let Some(key) = effect_key(cue) else {
                 continue;
             };
-            let key = (cue.owner, cue.actor, track);
-            let anchor = node_local(cue.position, cue.orientation);
+            let mut anchor = node_local(cue.position, cue.orientation);
+            if viewer::wetness::enabled() && viewer::wetness::rain_rate(cue.model) > 0.0 {
+                anchor *= Mat4::from_scale(Vec3::splat(cue.scale));
+            }
             if let Some(id) = self.cutscene_cues.get(&key) {
                 if let Some(effect) = self.effects.iter_mut().find(|e| e.id == *id) {
                     effect.attach = cue.target.unwrap_or(ObjectId::INVALID);
@@ -1273,9 +1289,11 @@ impl VfxPlay {
                 continue;
             }
             // CUT animation instances append an instance suffix to the phase resource name.
-            let name = animation.rsplit('.').next().unwrap_or(animation);
-            let phase_name = name.split_once("__").map_or(name, |(phase, _)| phase);
-            if phase_name.is_empty() {
+            let phase_name = cue.animation.map(|animation| {
+                let name = animation.rsplit('.').next().unwrap_or(animation);
+                name.split_once("__").map_or(name, |(phase, _)| phase)
+            });
+            if phase_name == Some("") {
                 continue;
             }
             let phase = Phase {
@@ -1283,9 +1301,9 @@ impl VfxPlay {
                 length: cue.remaining.unwrap_or(3600.0).max(0.001),
                 birth: true,
                 sound: None,
-                curves: phase_curves(rm, cue.model, phase_name),
-                anim: phase_animation(rm, cue.model, phase_name),
-                bursts: phase_bursts(rm, cue.model, phase_name),
+                curves: phase_name.map_or_else(Vec::new, |phase| phase_curves(rm, cue.model, phase)),
+                anim: phase_name.and_then(|phase| phase_animation(rm, cue.model, phase)),
+                bursts: phase_name.map_or_else(Vec::new, |phase| phase_bursts(rm, cue.model, phase)),
                 cycle: 0.0,
                 clip_offset: cue.clip_time.max(0.0),
                 clip_speed: cue.speed.max(0.0),
@@ -1315,7 +1333,7 @@ impl VfxPlay {
             vlog!(
                 "cutscene model {} phase {} begins as effect {id}",
                 cue.model,
-                phase_name
+                phase_name.unwrap_or("continuous emitter")
             );
         }
     }
@@ -1497,6 +1515,9 @@ impl VfxPlay {
             sim.emitter.uv_offset = scroll_offset(sim.emitter.scroll_speed, self.elapsed);
             let air = emitter_air(self.wind, self.elapsed, &sim.emitter, transform);
             sim.emitter.update_with_wind(dt, transform, air);
+            if let Some(roof) = &self.rain_shelter {
+                sim.emitter.clip_rain(roof);
+            }
             // An emitter fades out beyond the distance of its class (the camera to the emitter)
             let distance = camera.eye.distance(transform.w_axis.truncate());
             sim.emitter.fade_by_distance(distance, dt);
@@ -1581,10 +1602,20 @@ impl VfxPlay {
         if log_on() {
             self.log_summary(dt, &attach, hooks, lights.len(), &batches);
         }
+        let ground_wetness = viewer::wetness::enabled().then(|| {
+            let rain = self.effects.iter()
+                .filter(|effect| effect.left > 0.0 && !effect.worn)
+                .filter_map(|effect| effect.current.as_ref().filter(|phase| phase.birth))
+                .map(|phase| viewer::wetness::rain_rate(&phase.model.name))
+                .fold(self.ambient_rain, f32::max);
+            self.ground_wetness = viewer::wetness::advance(self.ground_wetness, rain, dt);
+            self.ground_wetness
+        });
         live.set_layers(Layers {
             batches,
             lights,
             wind,
+            ground_wetness,
             eye: Some(camera.eye),
         });
     }

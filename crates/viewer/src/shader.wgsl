@@ -61,7 +61,6 @@ struct Camera {
     // x: 1 when the sun's shadows are on. y: how much the shadow darkens the lightmap RGB.
     shadow_params: vec4<f32>,
     interior_shadow_light: vec4<f32>,
-    local_shadow_vp: array<mat4x4<f32>, 12>,
     local_shadow_info: vec4<f32>,
     // x: emitter radius in metres, y: select the higher sample count.
     local_shadow_soft: vec4<f32>,
@@ -102,6 +101,7 @@ struct Camera {
     water_wind: vec4<f32>,
     water_reflection_vp: mat4x4<f32>,
     water_reflection: vec4<f32>,
+    ground_wetness: vec4<f32>,
 }
 
 // The point lights' light on a directional-lit surface is scaled by this (a guess: the game's
@@ -155,6 +155,10 @@ struct Object {
     // Second probe (one-based) and its contribution to character lighting.
     probe_blend: array<vec4<f32>, 6>,
     probe_blended_sh: array<mat4x4<f32>, 3>,
+    // Metal: xy is the cross-grain UV axis, z the strength, w the mixed-atlas reflectance floor.
+    metal: vec4<f32>,
+    // Microfiber sheen: strength, inverse roughness, authored skin-mask presence.
+    cloth_sheen: vec4<f32>,
 }
 
 const SURFACE_EYELASH: u32 = 10u;
@@ -220,6 +224,7 @@ const CARD_FADE_FAR: f32 = 14.0;
 // `EnvironmentMap`), and their sampler.
 @group(2) @binding(1) var probe_cubes: texture_cube_array<f32>;
 @group(2) @binding(2) var probe_sampler: sampler;
+@group(2) @binding(3) var rain_shelter: texture_2d<f32>;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -762,20 +767,93 @@ fn sample_probe(world: vec3<f32>, ray: vec3<f32>, probe: u32, lod: f32) -> vec3<
     return decode(textureSampleLevel(probe_cubes, probe_sampler, probe_ray(world, ray, probe), probe, lod).rgb);
 }
 
+fn metal_grain(f: VertexOut, n: vec3<f32>, tangent: vec4<f32>, mask: vec4<f32>, albedo: vec3<f32>) -> vec4<f32> {
+    if (object.metal.z <= 0.0 || abs(tangent.w) < 0.5) { return vec4<f32>(0.0); }
+    var amount = object.metal.z;
+    if (object.metal.w > 0.0) {
+        // Mixed weapon and armour atlases contain leather, wood and gems. Only give
+        // high-reflectance, glossy, metal-like pixels the directional lobe.
+        let reflectance = max(max(mask.r, mask.g), mask.b);
+        let spec_chroma = reflectance - min(min(mask.r, mask.g), mask.b);
+        let albedo_max = max(max(albedo.r, albedo.g), albedo.b);
+        let albedo_chroma = (albedo_max - min(min(albedo.r, albedo.g), albedo.b)) / max(albedo_max, 0.04);
+        amount *= smoothstep(object.metal.w, object.metal.w + 0.16, reflectance)
+            * smoothstep(0.10, 0.24, mask.a)
+            * (1.0 - smoothstep(0.045, 0.20, spec_chroma))
+            * (1.0 - smoothstep(0.14, 0.33, albedo_chroma));
+    }
+    // Fade tiny lobes before their extra probe taps alias at long distance.
+    amount *= 1.0 - smoothstep(7.0, 15.0, f.depth);
+    let gn = normalize(f.normal);
+    let t = tangent.xyz - gn * dot(gn, tangent.xyz);
+    if (amount <= 0.001 || dot(t, t) < 1e-12) { return vec4<f32>(0.0); }
+    let u = normalize(t);
+    let v = cross(gn, u) * sign(tangent.w);
+    let axis = u * object.metal.x + v * object.metal.y;
+    let projected = axis - n * dot(n, axis);
+    if (dot(projected, projected) < 1e-12) { return vec4<f32>(0.0); }
+    return vec4<f32>(normalize(projected), amount);
+}
+
+// An anisotropic Phong distribution compatible with the existing authored exponent.
+// Reciprocal stretch keeps sqrt((nu + 1)(nv + 1)) unchanged. Masking removes
+// the specular contribution as the light or view slips under the surface.
+fn metal_glint(n: vec3<f32>, view: vec3<f32>, light: vec3<f32>, exponent: f32, grain: vec4<f32>) -> f32 {
+    if (grain.w == 0.0) {
+        return pow(max(dot(n, normalize(view + light)), 0.0), exponent);
+    }
+    let nl = dot(n, light);
+    let nv = dot(n, view);
+    let sum = view + light;
+    if (min(nl, nv) <= 0.0 || dot(sum, sum) < 1e-12) { return 0.0; }
+    let h = normalize(sum);
+    let nh = clamp(dot(n, h), 0.0, 1.0);
+    let u = dot(h, grain.xyz);
+    let v = dot(h, cross(n, grain.xyz));
+    let stretch = 1.0 + 1.7 * grain.w;
+    let p = (exponent + 1.0) * ((u * u) / stretch + (v * v) * stretch)
+        / max(u * u + v * v, 1e-12) - 1.0;
+    let visibility = smoothstep(0.0, 0.23, nl) * smoothstep(0.0, 0.23, nv);
+    return pow(nh, max(p, 0.01)) * visibility;
+}
+
+fn metal_probe(f: VertexOut, ray: vec3<f32>, probe: u32, n: vec3<f32>, lobe: SpecularLobe, grain: vec4<f32>) -> vec3<f32> {
+    let centre = sample_probe(f.world, ray, probe, lobe.lod);
+    if (grain.w == 0.0) { return centre; }
+    // The source cubemap is filtered isotropically. Two additional samples
+    // along the broad axis approximate an elliptical footprint.
+    let spread = grain.w * 1.4 * inverseSqrt(lobe.exponent + 2.0);
+    let offset = spread * grain.xyz;
+    let a = normalize(ray + offset);
+    let b = normalize(ray - offset);
+    let above = smoothstep(0.0, 0.12, dot(n, ray));
+    let wa = smoothstep(0.0, 0.12, dot(n, a)) * 0.25;
+    let wb = smoothstep(0.0, 0.12, dot(n, b)) * 0.25;
+    return above * (centre * (1.0 - wa - wb)
+        + sample_probe(f.world, a, probe, lobe.lod) * wa
+        + sample_probe(f.world, b, probe, lobe.lod) * wb);
+}
+
 // The specular term of a character, as `ch1notnt.psh` forms it (decoded from its bytecode, see NOTES).
 // The mask's RGB is the intensity and its alpha the exponent, 1 + 255 A. The lights are the sun's colour
 // and the point lights (`char_sun`, `point_pos`), each times (N.H)^p where N.L is positive, summed three
 // times over (`mad r4, r4, 3, r7`). The vertex stage falloff scales the sum (see below; was read wrongly in pass 4): 1.5 smoothstep(0.4, 1,
 // 1 - N.V) of the geometric normal (`char1.vsh`), so the grazing parts shine more. The reflection of
 // `smpCubemap0` is not added (the MAO names no cube map).
-fn character_specular(f: VertexOut, n: vec3<f32>, mask: vec4<f32>) -> vec3<f32> {
-    let view = normalize(camera.view_dir.xyz);
+fn character_specular(
+    f: VertexOut, n: vec3<f32>, mask: vec4<f32>, grain: vec4<f32>, sun: vec3<f32>, sun_color: vec3<f32>,
+) -> vec3<f32> {
+    var view = normalize(camera.view_dir.xyz);
+    var sun_visibility = 1.0;
+    if (grain.w > 0.0) {
+        view = normalize(camera.eye.xyz - f.world);
+        sun_visibility = material_sun_visibility(f.world);
+    }
     let lobe = specular_lobe(mask, n, object.probe.y);
     let exponent = lobe.exponent;
     var light = vec3<f32>(0.0);
-    let sun = normalize(camera.sun_to.xyz);
     if (dot(n, sun) >= 0.0) {
-        light += camera.char_sun.rgb * pow(max(dot(n, normalize(view + sun)), 0.0), exponent);
+        light += sun_color * sun_visibility * metal_glint(n, view, sun, exponent, grain);
     }
     for (var k = 0u; k < light_slots(); k++) {
         let at = light_at(k);
@@ -795,7 +873,8 @@ fn character_specular(f: VertexOut, n: vec3<f32>, mask: vec4<f32>) -> vec3<f32> 
             continue;
         }
         let c = cos(1.5707964 * d / r);
-        light += camera.point_color[i].rgb * (c * c) * local_visibility(i, f.world) * pow(max(dot(n, normalize(view + l)), 0.0), exponent);
+        let visibility = local_visibility(i, f.world);
+        light += camera.point_color[i].rgb * (c * c) * visibility * metal_glint(n, view, l, exponent, grain);
     }
     // The probe's cube map, read along the reflection of the view in the shading normal at the level
     // the mask's alpha (the glossiness) picks, times `mml_fSpecularReflectionMult` (`ch1.psh`: `texldl
@@ -821,12 +900,12 @@ fn character_specular(f: VertexOut, n: vec3<f32>, mask: vec4<f32>) -> vec3<f32> 
         let r = reflect(-to_eye, n);
         let primary = probe_index - 1u;
         if (object.probe_blend[primary / 4u][primary % 4u] == 1.0) {
-            cube = sample_probe(f.world, r, primary, lobe.lod);
+            cube = metal_probe(f, r, primary, n, lobe, grain);
         } else {
             for (var i = 0u; i < 24u; i++) {
                 let weight = object.probe_blend[i / 4u][i % 4u];
                 if (weight > 0.0) {
-                    cube += sample_probe(f.world, r, i, lobe.lod) * weight;
+                    cube += metal_probe(f, r, i, n, lobe, grain) * weight;
                 }
             }
         }
@@ -843,7 +922,7 @@ struct RoomLights {
     shine: vec3<f32>,
 }
 
-fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f32) -> RoomLights {
+fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f32, grain: vec4<f32>) -> RoomLights {
     let eye = camera.eye.xyz - f.world;
     let has_spec = dot(eye, eye) >= 1e-12 && f.room_falloff != 0.0 && object.probe.y != 0.0
         && any(mask.rgb != vec3<f32>(0.0));
@@ -855,7 +934,7 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
         view = normalize(eye);
         let sun = normalize(camera.sun_to.xyz);
         if (dot(n, sun) >= 0.0) {
-            sun_glint = camera.sun_color.rgb * pow(max(dot(n, normalize(view + sun)), 0.0), exponent);
+            sun_glint = camera.sun_color.rgb * metal_glint(n, view, sun, exponent, grain);
         }
     }
     var best = array<vec3<f32>, MAX_STATIC_LIGHTS>();
@@ -888,13 +967,17 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
             let visibility = local_visibility(i, f.world);
             var glint = vec3<f32>(0.0);
             if (has_spec && dot(n, l) >= 0.0) {
+                var glint_vis = visibility;
+                if (grain.w > 0.0 && object.probe.w > 0.5 && object.flags.x < 0.5) {
+                    glint_vis = material_local_visibility(i, f.world);
+                }
                 glint = camera.point_color[i].rgb * (POINT_LIGHT_GAIN * attenuation * attenuation)
-                    * pow(max(dot(n, normalize(view + l)), 0.0), exponent);
+                    * metal_glint(n, view, l, exponent, grain) * glint_vis;
             }
             if ((u32(camera.point_color[i].w + 0.5) & 2u) != 0u) {
                 if (indexed) {
                     stat += light * visibility;
-                    stat_glint += glint * visibility;
+                    stat_glint += glint;
                 } else {
                     var weakest = 0u;
                     for (var j = 1u; j < MAX_STATIC_LIGHTS; j++) {
@@ -903,13 +986,13 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
                     if (size > best_sizes[weakest]) {
                         best_sizes[weakest] = size;
                         best[weakest] = light * visibility;
-                        best_glints[weakest] = glint * visibility;
+                        best_glints[weakest] = glint;
                     }
                 }
             } else if (indexed || size > dynamic_size) {
                 dynamic_size = size;
                 dynamic_light = light * visibility;
-                dynamic_glint = glint * visibility;
+                dynamic_glint = glint;
             }
         }
     }
@@ -925,11 +1008,16 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
         var cube = vec3<f32>(0.0);
         let probe_index = u32(object.probe.x + 0.5);
         if (probe_index > 0u && object.probe.z != 0.0) {
-            cube = sample_probe(f.world, reflect(-view, n), probe_index - 1u, lobe.lod)
+            cube = metal_probe(f, reflect(-view, n), probe_index - 1u, n, lobe, grain)
                 * object.probe.z;
         }
+        var masked_glint = (sun_glint + stat_glint) * s * max(lm_alpha, 0.2);
+        if (grain.w > 0.0) {
+            masked_glint = sun_glint * (min(s, material_sun_visibility(f.world)) * lm_alpha)
+                + stat_glint * (s * max(lm_alpha, 0.2));
+        }
         shine = mask.rgb * object.probe.y * f.room_falloff
-            * (3.0 * ((sun_glint + stat_glint) * s * max(lm_alpha, 0.2) + dynamic_glint) * lobe.peak + cube);
+            * (3.0 * (masked_glint + dynamic_glint) * lobe.peak + cube);
     }
     return RoomLights(diffuse, shine);
 }
@@ -1049,6 +1137,7 @@ fn terrain_blend(f: VertexOut, dx: vec2<f32>, dy: vec2<f32>, detail: bool) -> Te
         }
     }
     for (var i = 0; i < 3; i++) {
+        if (weights[i] <= 0.0) { continue; }
         let k = tiles[i];
         let scale = object.terrain[k / 4u][k % 4u];
         let cell = vec2<f32>(f32(k / 4u), f32(k % 4u));
@@ -1329,6 +1418,60 @@ fn sample_surface(
     return textureSample(map, tex_sampler, uv);
 }
 
+// The fabric term interpolates toward a brighter fiber reflectance, so each
+// light's reflected energy stays bounded by its incident irradiance.
+fn fabric_reflectance(f: VertexOut, color: vec3<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+    if (object.cloth_sheen.x <= 0.0 || f.depth >= 22.0) {
+        return vec3<f32>(0.0);
+    }
+    let albedo = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    var strength = object.cloth_sheen.x * (1.0 - smoothstep(12.0, 22.0, f.depth));
+    if (object.cloth_sheen.z > 0.5) {
+        let skin = textureSampleGrad(mask_a2_tex, tex_sampler, f.uv0, dx, dy).a;
+        strength *= 1.0 - smoothstep(0.05, 0.78, skin);
+    }
+    return strength * (sqrt(albedo) - albedo);
+}
+
+// Charlie's sine distribution favors low half vectors. Use the bounded
+// Ashikhmin visibility approximation in the legacy diffuse-light units.
+// See Conty Estevez and Kulla, Production Friendly Microfacet Sheen BRDF (2017).
+fn fabric_sun_weight(normal: vec3<f32>, view: vec3<f32>, light: vec3<f32>, nv: f32, nl: f32) -> f32 {
+    let sum = light + view;
+    if (nl <= 0.0 || dot(sum, sum) <= 1e-8) {
+        return 0.0;
+    }
+    let nh = clamp(dot(normal, normalize(sum)), 0.0, 1.0);
+    let inv_rough = object.cloth_sheen.y;
+    let distribution = (2.0 + inv_rough) * 0.5 * pow(max(1.0 - nh * nh, 0.0), 0.5 * inv_rough);
+    let visibility = 0.25 / max(nv + nl - nv * nl, 0.08);
+    return min(distribution * visibility, 1.0);
+}
+
+fn fabric_lighting(
+    f: VertexOut, n: vec3<f32>, reflectance: vec3<f32>, diffuse: vec3<f32>,
+    sun: vec3<f32>, sun_direction: vec3<f32>,
+) -> vec3<f32> {
+    if (!any(reflectance > vec3<f32>(0.0)) || dot(f.normal, f.normal) < 1e-10) {
+        return vec3<f32>(0.0);
+    }
+    // A mapped normal can perturb the lobe, but cannot light a surface from
+    // behind or give a brightly lit rim on a back face.
+    let geometric = normalize(f.normal);
+    let normal = normalize(mix(geometric, n, 0.35));
+    let eye = camera.eye.xyz - f.world;
+    let view = eye * inverseSqrt(max(dot(eye, eye), 1e-8));
+    let nv = clamp(dot(geometric, view), 0.0, 1.0);
+    let grazing = (1.0 - nv) * (1.0 - nv) * smoothstep(0.0, 0.055, nv);
+    var weighted = max(diffuse, vec3<f32>(0.0)) * (0.56 * grazing);
+    if (dot(geometric, sun_direction) > 0.0 && any(sun > vec3<f32>(0.0))) {
+        let nl = max(dot(normal, sun_direction), 0.0);
+        let direct = fabric_sun_weight(normal, view, sun_direction, nv, nl);
+        weighted += sun * (grazing * direct * material_sun_visibility(f.world));
+    }
+    return reflectance * weighted;
+}
+
 // All geometry passes interpret coverage with the same material reference.
 fn coverage(alpha: f32, uv: vec2<f32>) -> f32 {
     // Hair0 and Hair0_Pass1 both sample the same packed DDS blue channel;
@@ -1369,6 +1512,239 @@ fn baked_normal_response(world: vec3<f32>, normal: vec3<f32>, baked: vec3<f32>) 
     return 1.0 + 0.85 * dot(normal, direction);
 }
 
+// Project vertical precipitation past the highest solid surface. Reconstruct the roof plane
+// inside the sampled cell so an exposed sloping surface does not shelter itself.
+fn rain_exposure(world: vec3<f32>) -> f32 {
+    let p = (world.xy - camera.ground_wetness.xy) * camera.ground_wetness.z;
+    let cell = vec2<i32>(floor(p));
+    let size = vec2<i32>(textureDimensions(rain_shelter));
+    if (any(cell < vec2<i32>(0)) || any(cell >= size)) {
+        return 0.0;
+    }
+    let roof = textureLoad(rain_shelter, cell, 0);
+    let height = roof.x + dot(roof.yz, fract(p) - 0.5);
+    return select(1.0 - smoothstep(0.10, 0.25, height - world.z), 1.0, roof.w == 0.0);
+}
+
+fn ground_water(f: VertexOut, surface: u32) -> f32 {
+    if (camera.ground_wetness.w <= 0.002 || surface != 0u || object.tflags.z > 0.5
+        || object.flags.z > 0.5 || f.normal.z <= 0.05) {
+        return 0.0;
+    }
+    let upward = normalize(f.normal).z;
+    return camera.ground_wetness.w * smoothstep(0.05, 0.70, upward) * rain_exposure(f.world);
+}
+
+fn water_fresnel(cosine: f32) -> f32 {
+    // Air to water (IOR 1.333) gives a normal-incidence reflectance near two percent.
+    return dielectric_fresnel(cosine, 0.0204);
+}
+
+// Isotropic GGX with correlated Smith visibility, multiplied by the light's incidence cosine.
+fn dielectric_glint(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32, f0: f32) -> f32 {
+    let nl = dot(n, l);
+    let nv = dot(n, v);
+    if (nl <= 0.0 || nv <= 0.0 || dot(v + l, v + l) <= 1e-8) {
+        return 0.0;
+    }
+    let h = normalize(v + l);
+    let nh = max(dot(n, h), 0.0);
+    let alpha = roughness * roughness;
+    let alpha2 = alpha * alpha;
+    let d = nh * nh * (alpha2 - 1.0) + 1.0;
+    let distribution = alpha2 / (3.14159265 * d * d);
+    let gv = nl * sqrt(nv * nv * (1.0 - alpha2) + alpha2);
+    let gl = nv * sqrt(nl * nl * (1.0 - alpha2) + alpha2);
+    return distribution * (0.5 / max(gv + gl, 1e-5)) * dielectric_fresnel(dot(v, h), f0) * nl;
+}
+
+fn dielectric_fresnel(cosine: f32, f0: f32) -> f32 {
+    let edge = 1.0 - clamp(cosine, 0.0, 1.0);
+    let e2 = edge * edge;
+    return f0 + (1.0 - f0) * e2 * e2 * edge;
+}
+
+fn wet_radiance(f: VertexOut, n: vec3<f32>, v: vec3<f32>, roughness: f32, sun_mask: f32) -> vec3<f32> {
+    var shine = vec3<f32>(0.0);
+    let sun = camera.sun_to.xyz;
+    if (sun_mask > 0.0 && dot(sun, sun) > 1e-10 && any(camera.sun_color.rgb > vec3<f32>(0.0))) {
+        let amount = dielectric_glint(n, v, normalize(sun), roughness, 0.0204);
+        if (amount > 0.0) {
+            shine += camera.sun_color.rgb * (amount * sun_mask * material_sun_visibility(f.world));
+        }
+    }
+    // A bounded scenery draw is already assigned the lights that can reach it.
+    if (object.lights.x != 0xffffffffu && !(object.flags.y > 1.5 && camera.shadow_params.z > 0.5)) {
+        for (var k = 0u; k < 4u; k++) {
+            let at = light_at(k);
+            if (at < 0 || !light_applies(u32(at))) { continue; }
+            let i = u32(at);
+            let to = camera.point_pos[i].xyz - f.world;
+            let radius = camera.point_pos[i].w;
+            let d2 = dot(to, to);
+            if (d2 >= radius * radius || d2 < 1e-6) { continue; }
+            let distance = sqrt(d2);
+            let amount = dielectric_glint(n, v, to / distance, roughness, 0.0204);
+            if (amount > 0.0) {
+                let falloff = cos(1.5707964 * distance / radius);
+                shine += camera.point_color[i].rgb * (amount * falloff * falloff
+                    * POINT_LIGHT_GAIN * material_local_visibility(i, f.world));
+            }
+        }
+    }
+    let probe = u32(object.probe.x + 0.5);
+    if (probe > 0u && object.probe.z > 0.0) {
+        // Indirect glossy reflection from the area's authored environment, distinct from direct glints.
+        shine += sample_probe(f.world, reflect(-v, n), probe - 1u, 2.0 + 4.0 * roughness)
+            * (object.probe.z * water_fresnel(dot(n, v)));
+    }
+    return shine;
+}
+
+fn wet_surface(f: VertexOut, n: vec3<f32>, diffuse: vec3<f32>, specular: vec3<f32>,
+               water: f32, recess: f32, sun_mask: f32) -> vec3<f32> {
+    if (water <= 0.002 || dot(n, n) < 1e-8) {
+        return diffuse + specular;
+    }
+    let to_eye = camera.eye.xyz - f.world;
+    if (dot(to_eye, to_eye) < 1e-8) {
+        return diffuse + specular;
+    }
+    let v = normalize(to_eye);
+    // Pores darken as they fill. Depressions already sampled by the relief pass retain more
+    // coherent film while the exposed grain has a rougher, thinner water layer.
+    let pooled = clamp((1.0 - recess) * 4.17, 0.0, 1.0);
+    let film = water * (0.48 + 0.42 * pooled);
+    let normal = normalize(mix(n, normalize(f.normal), 0.45 * film));
+    let roughness = mix(0.43, 0.20, film);
+    let transmitted = 1.0 - film * water_fresnel(dot(normal, v));
+    let absorption = 1.0 - water * select(0.21, 0.34, object.flags.y > 1.5);
+    return transmitted * (diffuse * absorption + specular * (1.0 - film * 0.65))
+        + film * wet_radiance(f, normal, v, roughness, sun_mask);
+}
+
+fn character_ambient(n: vec3<f32>) -> vec3<f32> {
+    let n4 = vec4<f32>(n, 1.0);
+    var sh = array<mat4x4<f32>, 3>(camera.probe[0], camera.probe[1], camera.probe[2]);
+    let probe_index = u32(object.probe.x + 0.5);
+    if (probe_index > 0u) {
+        let at = (probe_index - 1u) * 3u;
+        sh = array<mat4x4<f32>, 3>(camera.probe_sh[at], camera.probe_sh[at + 1u], camera.probe_sh[at + 2u]);
+        let primary = probe_index - 1u;
+        if (object.probe_blend[primary / 4u][primary % 4u] != 1.0) {
+            sh = object.probe_blended_sh;
+        }
+    }
+    return vec3<f32>(dot(n4, sh[0] * n4), dot(n4, sh[1] * n4), dot(n4, sh[2] * n4));
+}
+
+fn skin_coverage(f: VertexOut, dx: vec2<f32>, dy: vec2<f32>) -> f32 {
+    let mode = (object.ids.w >> 2u) & 3u;
+    if (mode == 0u || f.depth >= 13.0 || dot(f.normal, f.normal) < 1e-10) {
+        return 0.0;
+    }
+    let fade = 1.0 - smoothstep(6.0, 13.0, f.depth);
+    if (mode == 2u) {
+        let mask = textureSampleGrad(mask_a2_tex, tex_sampler, f.uv0, dx, dy).a;
+        return fade * smoothstep(0.09, 0.76, mask);
+    }
+    return fade;
+}
+
+struct SkinLight {
+    color: vec3<f32>,
+    normal: vec3<f32>,
+    geometric: vec3<f32>,
+    view: vec3<f32>,
+    roughness: f32,
+    gloss: f32,
+}
+
+// A small, UV-locked pore field for close-ups. The footprint fade starts
+// before the cavities get smaller than a pixel, so they do not shimmer.
+fn skin_pores(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+    let scale = 150.0;
+    let footprint = max(length(dx), length(dy)) * scale;
+    if (footprint >= 0.32) { return vec3<f32>(0.0); }
+    let p = uv * scale;
+    let tile = floor(p);
+    var seed = fract(vec3<f32>(tile.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973));
+    seed += dot(seed, seed.yzx + 33.33);
+    let offset = fract((seed.xx + seed.yz) * seed.zy) * 0.42 + 0.29;
+    let radial = fract(p) - offset;
+    let radius = mix(0.105, 0.205, fract(seed.x * seed.y));
+    let shape = clamp(1.0 - dot(radial, radial) / (radius * radius), 0.0, 1.0);
+    let weight = 1.0 - smoothstep(0.08, 0.32, footprint);
+    return weight * vec3<f32>(-0.085 * shape * radial / radius, shape * shape);
+}
+
+fn direct_skin(skin: SkinLight, l: vec3<f32>) -> vec3<f32> {
+    let cosine = dot(skin.geometric, l);
+    // Red wavelengths travel farther before being absorbed. The squared
+    // normalizer keeps the integral of each wrapped cosine equal to Lambert.
+    let wrap = vec3<f32>(0.53, 0.26, 0.12);
+    let span = 1.0 + wrap;
+    let scattered = max(cosine + wrap, vec3<f32>(0.0)) / (span * span);
+    let lambert = max(dot(skin.normal, l), 0.0);
+    let diffuse = mix(vec3<f32>(lambert), scattered, 0.58);
+    let reflected = dielectric_fresnel(max(dot(skin.geometric, skin.view), 0.0), 0.028);
+    var sheen = 0.0;
+    if (cosine > 0.0 && dot(skin.geometric, skin.view) > 0.0) {
+        sheen = skin.gloss * dielectric_glint(skin.normal, skin.view, l, skin.roughness, 0.028);
+    }
+    return skin.color * diffuse * (1.0 - skin.gloss * reflected) + vec3<f32>(sheen);
+}
+
+fn skin_lighting(f: VertexOut, n: vec3<f32>, color: vec3<f32>, mask: vec4<f32>, indirect: f32,
+                 pores: vec3<f32>) -> vec3<f32> {
+    let geom = normalize(f.normal);
+    let eye = camera.eye.xyz - f.world;
+    let view = eye * inverseSqrt(max(dot(eye, eye), 1e-8));
+    let gloss = mix(0.23, 0.58, clamp(max(mask.r, max(mask.g, mask.b)), 0.0, 1.0));
+    let roughness = mix(0.78, 0.58, mask.a) + 0.07 * pores.z;
+    let skin = SkinLight(color * (1.0 - 0.10 * pores.z), n, geom, view, roughness, gloss);
+    let has_probe = camera.char_sun.w > 0.5;
+    var ambient = camera.ambient.rgb;
+    if (has_probe) {
+        ambient += character_ambient(normalize(mix(geom, n, 0.55)));
+    }
+    var sun_direction = camera.sun_to.xyz;
+    var sun = select(camera.sun_color.rgb, camera.char_sun.rgb, has_probe);
+    if (!has_probe && camera.point_count.x == 0.0
+        && !any(sun > vec3<f32>(0.0)) && !any(ambient > vec3<f32>(0.0))) {
+        // Standalone model previews use the same key and fill as the legacy preview.
+        sun_direction = normalize(vec3<f32>(0.35, -0.45, 0.82));
+        sun = vec3<f32>(0.6);
+        ambient = vec3<f32>(0.4);
+    }
+    if (camera.point_count.y > 0.5 && object.tflags.z > 0.5) {
+        ambient = vec3<f32>(0.0);
+    }
+    let reflected = dielectric_fresnel(max(dot(geom, view), 0.0), 0.028);
+    var lit = skin.color * max(ambient, vec3<f32>(0.0)) * (indirect * (1.0 - gloss * reflected));
+    if (any(sun > vec3<f32>(0.0)) && dot(sun_direction, sun_direction) > 1e-8) {
+        lit += sun * material_sun_visibility(f.world) * direct_skin(skin, normalize(sun_direction));
+    }
+    // The existing draw light slots bound this loop for gameplay characters.
+    for (var k = 0u; k < light_slots(); k++) {
+        let at = light_at(k);
+        if (at < 0 || !light_applies(u32(at))) { continue; }
+        let i = u32(at);
+        let to = camera.point_pos[i].xyz - f.world;
+        let radius = camera.point_pos[i].w;
+        let d2 = dot(to, to);
+        if (d2 >= radius * radius || d2 <= 1e-6) { continue; }
+        let distance = sqrt(d2);
+        let falloff = cos(1.5707964 * distance / radius);
+        let incoming = direct_skin(skin, to / distance);
+        if (any(incoming > vec3<f32>(0.0))) {
+            lit += camera.point_color[i].rgb * (falloff * falloff * POINT_LIGHT_GAIN
+                * material_local_visibility(i, f.world)) * incoming;
+        }
+    }
+    return lit;
+}
+
 @fragment
 fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
     let surface = object.ids.y & 255u;
@@ -1378,10 +1754,11 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
     let is_terrain = object.tflags.x > 0.5;
     let authored_relief = !is_terrain && object.tflags.w > 0.0 && object.tflags.w != 1024.0
         && object.water[6].z < 0.0 && surface != 11u && surface != 12u && surface != SURFACE_WATER;
-    var tangent = f.tangent;
-    if (authored_relief) {
-        tangent = relief_tangent(f, duv_dx, duv_dy);
+    var detail_tangent = f.tangent;
+    if (authored_relief || object.metal.z > 0.0) {
+        detail_tangent = relief_tangent(f, duv_dx, duv_dy);
     }
+    let tangent = select(f.tangent, detail_tangent, authored_relief);
     // The CPU computes a smoothed one-ring concavity in inverse model metres, stored in the
     // unused lightmap coordinate of face meshes. Interpolation avoids triangle-edge discontinuities.
     var face_indirect = 1.0;
@@ -1455,6 +1832,7 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         }
     }
     var color = decode(texel.rgb) * cavity;
+    let fabric = fabric_reflectance(f, color, duv_dx, duv_dy);
     if ((surface == 11u || surface == 12u) && (object.ids.w & 1u) != 0u) {
         // hair0.psh: the packed green channel interpolates DiffuseB and
         // DiffuseR; tiled tint noise adds DiffuseG. It does not use packed RGB
@@ -1468,6 +1846,7 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             + object.water[6].rgb * (1.0 - hair_packed.g);
     }
     var lit = highlight(color);
+    let ground_rain = ground_water(f, surface);
     // The normal of a dynamically lit draw, for its remote material's fresnel (`remote_material`)
     var remote_normal = vec3<f32>(0.0);
     if (object.flags.y > 0.5) {
@@ -1494,8 +1873,11 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         // from the sun (the terminator, 10 N.L), scales the sun term, and the baked RGB is darkened by
         // K of the shadow only. The baked mask already holds the sun's shade, so the shadow is not
         // applied to the ambient.
-        let visibility = sun_visibility(f.world);
         let indoor = camera.shadow_params.x > 1.5;
+        var visibility = 1.0;
+        if (indoor || ndl > 0.0) {
+            visibility = sun_visibility(f.world);
+        }
         // Approximate local indirect occlusion on the baked component near the focus.
         var s = max(visibility, 1.0 - clamp(10.0 * ndl, 0.0, 1.0));
         var baked_visibility = s;
@@ -1539,7 +1921,8 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             // unmasked dynamic light. A light behind the shading normal contributes nothing.
             if ((object.ids.w & 1u) != 0u) {
                 let spec = sample_surface(specular_tex, uv_main, duv_dx, duv_dy, authored_relief);
-                let room = room_lights(f, n, spec, s, lm.a);
+                let grain = metal_grain(f, n, detail_tangent, spec, texel.rgb);
+                let room = room_lights(f, n, spec, s, lm.a, grain);
                 dyn_light = room.diffuse;
                 shine = room.shine;
             } else {
@@ -1598,8 +1981,8 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         // its previous baked-only behavior.
         let direct_contact = select(1.0, 1.0 - 0.2 * contact, camera.local_shadow_soft.z > 0.5 && camera.local_shadow_soft.z < 1.5)
             * select(1.0, baked_visibility, camera.shadow_params.x > 2.5);
-        let irradiance = (baked * baked_response * camera.lightmap.x * w + indirect_ambient)
-            * baked_contact + (sun + dyn_light) * direct_contact;
+        let indirect_light = (baked * baked_response * camera.lightmap.x * w + indirect_ambient) * baked_contact;
+        let irradiance = indirect_light + (sun + dyn_light) * direct_contact;
         if (is_terrain) {
             // The sun's specular, as `terrain1.psh`: (N.H)^p where N.L is positive, times the sun colour
             // and 3, times the blended specular colour and the palette alpha, and by 0.25 + 0.75 s
@@ -1628,7 +2011,19 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             shine = (camera.sun_color.rgb * (3.0 * glint) + cube) * terrain.spec.rgb * terrain.albedo.a
                 * ((0.25 + 0.75 * s * lm.a) * fade);
         }
-        lit = highlight(color * irradiance * select(1.0, terrain.cavity, is_terrain) + shine);
+        var fabric_local = dyn_light;
+        if (object.probe.w > 0.5 && object.flags.x < 0.5 && any(fabric > vec3<f32>(0.0))
+            && (camera.local_shadow_info.x >= 0.0 || camera.local_shadow_info.y >= 0.0)) {
+            // Retail can exempt a lightmapped mesh from runtime shadow reception.
+            // The new fabric layer still takes the physical local visibility.
+            let points = point_lights_split_visibility(f.world, n, false, MAX_STATIC_LIGHTS, true);
+            fabric_local = points.stat * (lm.a * s) + points.dynamic_light;
+        }
+        let fabric_light = fabric_lighting(f, n, fabric, indirect_light + fabric_local * direct_contact,
+            camera.sun_color.rgb * (sun_mask * ndl * direct_contact), camera.sun_to.xyz);
+        let baked_cavity = select(1.0, terrain.cavity, is_terrain);
+        lit = highlight(wet_surface(f, n, color * irradiance * baked_cavity, shine + fabric_light,
+            ground_rain, min(cavity, baked_cavity), sun_mask));
     } else if (object.flags.z == 5.0) {
         // Short blades still receive sky fill in the shade. Shadow the direct term
         // independently so their tips stay visible over the baked terrain below.
@@ -1655,40 +2050,40 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         }
         remote_normal = n;
         let is_hair = surface == 11u || surface == 12u;
-        if (camera.char_sun.w > 0.5) {
+        let skin = skin_coverage(f, duv_dx, duv_dy);
+        var skin_color = vec3<f32>(0.0);
+        if (skin > 0.0) {
+            var mask = vec4<f32>(0.55, 0.55, 0.55, 0.4);
+            if ((object.ids.w & 1u) != 0u) {
+                mask = sample_surface(specular_tex, uv_main, duv_dx, duv_dy, authored_relief);
+            }
+            let pores = skin_pores(uv_main, duv_dx, duv_dy);
+            let skin_normal = mapped_normal_xy(n, detail_tangent, pores.xy);
+            skin_color = highlight(skin_lighting(f, skin_normal, color, mask, face_indirect, pores));
+        }
+        if (skin >= 1.0) {
+            lit = skin_color;
+        } else if (camera.char_sun.w > 0.5) {
             // A dynamic object, as `ch1.psh` lights it: the diffuse times the light probe's ambient
             // (`char1.vsh`: the world normal through the three quadratic forms) plus the sun of
             // dynamic objects times N.L, plus the point lights. `ch1.psh` samples no shadow map
             // (NOTES, "Lighting model"), so the sun is not shadowed here; the characters still cast
             // into the sun's maps, which the rooms read.
-            let n4 = vec4<f32>(n, 1.0);
-            // The probe nearest the draw (`object.probe.x`, chosen on the CPU), else the area's average.
-            var sh = array<mat4x4<f32>, 3>(camera.probe[0], camera.probe[1], camera.probe[2]);
-            let probe_index = u32(object.probe.x + 0.5);
-            if (probe_index > 0u) {
-                let at = (probe_index - 1u) * 3u;
-                sh = array<mat4x4<f32>, 3>(camera.probe_sh[at], camera.probe_sh[at + 1u], camera.probe_sh[at + 2u]);
-                let primary = probe_index - 1u;
-                if (object.probe_blend[primary / 4u][primary % 4u] != 1.0) {
-                    sh = object.probe_blended_sh;
-                }
-            }
-            let ambient = vec3<f32>(
-                dot(n4, sh[0] * n4),
-                dot(n4, sh[1] * n4),
-                dot(n4, sh[2] * n4),
-            );
+            let ambient = character_ambient(n);
             let sun_ndl = dot(n, camera.sun_to.xyz);
             let sun = camera.char_sun.rgb * select(max(sun_ndl, 0.0), max(0.75 * sun_ndl + 0.25, 0.0), is_hair);
             var spec = vec3<f32>(0.0);
             if ((object.ids.w & 1u) == 1u && surface != 11u && surface != 12u) {
-                let texel = sample_surface(specular_tex, uv_main, duv_dx, duv_dy, authored_relief);
-                spec = character_specular(f, n, texel);
+                let mask = sample_surface(specular_tex, uv_main, duv_dx, duv_dy, authored_relief);
+                let grain = metal_grain(f, n, detail_tangent, mask, texel.rgb);
+                spec = character_specular(f, n, mask, grain, normalize(camera.sun_to.xyz), camera.char_sun.rgb);
             }
-            var diffuse_light = (ambient + camera.ambient.rgb) * face_indirect + sun;
+            var indirect_light = (ambient + camera.ambient.rgb) * face_indirect;
+            var diffuse_light = indirect_light + sun;
             // Diagnostic isolation: leave direct sun, point lights and specular reflections intact.
             if (camera.point_count.y > 0.5 && object.tflags.z > 0.5) {
                 diffuse_light = sun;
+                indirect_light = vec3<f32>(0.0);
             }
             if ((surface == SURFACE_SKIN || surface == SURFACE_SKIN_WRINKLE) && camera.fog_params.w > 0.5 && camera.point_count.w > 0.5 && (camera.point_count.w > 1.5 || f.depth < 4.0)) {
                 // Artistic, local wrap/backlighting approximation, not a blur or a simulation of tissue.
@@ -1704,9 +2099,12 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             } else if (is_hair) {
                 diffuse_light += hair_static_lights(f.world, n);
             } else {
-                diffuse_light += point_lights(f.world, n, false);
+                let local_light = point_lights(f.world, n, false);
+                diffuse_light += local_light;
+                indirect_light += local_light;
             }
-            lit = highlight(color * diffuse_light + spec);
+            let fabric_light = fabric_lighting(f, n, fabric, indirect_light, sun, camera.sun_to.xyz);
+            lit = highlight(wet_surface(f, n, color * diffuse_light, spec + fabric_light, ground_rain, cavity, 1.0));
         } else {
             // No probe (a model on its own, or an area with none). Z-up world. Light from above and
             // a little to the side. abs() shades both sides alike, so a flipped normal does not
@@ -1727,7 +2125,29 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
                 let wrap = max((ndl + 0.4) / 1.4, 0.0) - max(ndl, 0.0);
                 light += near * vec3<f32>(0.18, 0.07, 0.04) * wrap;
             }
-            lit = highlight(color * light);
+            var spec = vec3<f32>(0.0);
+            if (object.metal.z > 0.0 && (object.ids.w & 1u) != 0u) {
+                let mask = sample_surface(specular_tex, uv_main, duv_dx, duv_dy, authored_relief);
+                let grain = metal_grain(f, n, detail_tangent, mask, texel.rgb);
+                if (grain.w > 0.0) {
+                    let sun_dir = camera.sun_to.xyz * inverseSqrt(max(dot(camera.sun_to.xyz, camera.sun_to.xyz), 1e-8));
+                    spec = character_specular(f, n, mask, grain, sun_dir, camera.sun_color.rgb);
+                }
+            }
+            var fabric_light = vec3<f32>(0.0);
+            if (any(fabric > vec3<f32>(0.0))) {
+                // Use real incoming light on the front hemisphere of the cloth.
+                // The model preview's arbitrary fill and two-sided light are
+                // part of the retail-style response above, not the sheen.
+                let fabric_local = point_lights(f.world, n, false);
+                let cloth_sun = camera.sun_color.rgb * max(dot(n, camera.sun_to.xyz), 0.0);
+                fabric_light = fabric_lighting(f, n, fabric, fabric_local + camera.ambient.rgb,
+                    cloth_sun, camera.sun_to.xyz);
+            }
+            lit = highlight(wet_surface(f, n, color * light, spec + fabric_light, ground_rain, cavity, 1.0));
+        }
+        if (skin > 0.0 && skin < 1.0) {
+            lit = mix(lit, skin_color, skin);
         }
     }
 
@@ -2068,6 +2488,12 @@ fn point_lights_split(p: vec3<f32>, n: vec3<f32>, two_sided: bool, statics: u32)
 }
 
 fn point_lights_shadowed_split(p: vec3<f32>, n: vec3<f32>, two_sided: bool, statics: u32) -> PointLight {
+    return point_lights_split_visibility(p, n, two_sided, statics, false);
+}
+
+fn point_lights_split_visibility(
+    p: vec3<f32>, n: vec3<f32>, two_sided: bool, statics: u32, fabric: bool,
+) -> PointLight {
     if (dot(n, n) < 1e-12) {
         return PointLight(vec3<f32>(0.0), vec3<f32>(0.0));
     }
@@ -2101,7 +2527,7 @@ fn point_lights_shadowed_split(p: vec3<f32>, n: vec3<f32>, two_sided: bool, stat
         let size = light.r + light.g + light.b;
         if ((u32(camera.point_color[i].w + 0.5) & 2u) == 0u) {
             if (size > dynamic_size) {
-                dynamic_light = light * local_visibility(i, p);
+                dynamic_light = light * point_visibility(i, p, fabric);
                 dynamic_size = size;
             }
             continue;
@@ -2114,7 +2540,7 @@ fn point_lights_shadowed_split(p: vec3<f32>, n: vec3<f32>, two_sided: bool, stat
             }
         }
         if (size > best_size[weakest]) {
-            best[weakest] = light * local_visibility(i, p);
+            best[weakest] = light * point_visibility(i, p, fabric);
             best_size[weakest] = size;
         }
     }
@@ -2125,17 +2551,33 @@ fn point_lights_shadowed_split(p: vec3<f32>, n: vec3<f32>, two_sided: bool, stat
     return PointLight(sum * POINT_LIGHT_GAIN, dynamic_light * POINT_LIGHT_GAIN);
 }
 
-// Project every offset ray independently so samples can cross cube-face boundaries.
-fn local_projection(slot: u32, light: vec3<f32>, ray: vec3<f32>) -> vec4<f32> {
+fn point_visibility(i: u32, world: vec3<f32>, fabric: bool) -> f32 {
+    if (fabric) {
+        return material_local_visibility(i, world);
+    }
+    return local_visibility(i, world);
+}
+
+// Closed form of the six unit-aspect, 90-degree shadow cameras. The caster
+// views use the same directions, up vectors and 0.05 m near plane in gpu.rs.
+// Keep face selection per tap so filters are continuous across face boundaries.
+fn local_projection(slot: u32, ray: vec3<f32>, depth_scale: f32) -> vec4<f32> {
     let a = abs(ray);
-    var face = 0u;
-    if (a.x >= a.y && a.x >= a.z) { face = select(1u, 0u, ray.x >= 0.0); }
-    else if (a.y >= a.z) { face = select(3u, 2u, ray.y >= 0.0); }
-    else { face = select(5u, 4u, ray.z >= 0.0); }
-    let layer = slot * 6u + face;
-    let clip = camera.local_shadow_vp[layer] * vec4<f32>(light + ray, 1.0);
-    let p = clip.xyz / clip.w;
-    return vec4<f32>(0.5 + 0.5 * p.x, 0.5 - 0.5 * p.y, p.z, f32(layer));
+    var face: u32;
+    var xy: vec2<f32>;
+    if (a.x >= a.y && a.x >= a.z) {
+        face = select(1u, 0u, ray.x >= 0.0);
+        xy = vec2<f32>(select(ray.z, -ray.z, ray.x >= 0.0), ray.y);
+    } else if (a.y >= a.z) {
+        face = select(3u, 2u, ray.y >= 0.0);
+        xy = vec2<f32>(ray.x, select(ray.z, -ray.z, ray.y >= 0.0));
+    } else {
+        face = select(5u, 4u, ray.z >= 0.0);
+        xy = vec2<f32>(select(-ray.x, ray.x, ray.z >= 0.0), ray.y);
+    }
+    let inverse = 1.0 / max(max(a.x, a.y), max(a.z, 1e-6));
+    return vec4<f32>(xy * (0.5 * inverse) + 0.5,
+        depth_scale * (1.0 - 0.05 * inverse), f32(slot * 6u + face));
 }
 
 // Fixed disk in world-oriented ray space: no screen-space randomization or temporal shimmer.
@@ -2171,16 +2613,23 @@ fn local_visibility(i: u32, world: vec3<f32>) -> f32 {
     // Character shaders do not receive retail sun maps, but this optional point-light
     // enhancement can shade them. Other surfaces retain their authored receiver flag.
     if (object.probe.w > 0.5 && object.flags.x < 0.5) { return 1.0; }
+    return material_local_visibility(i, world);
+}
+
+fn material_local_visibility(i: u32, world: vec3<f32>) -> f32 {
     var slot = 2u;
     if ((camera.local_shadow_info.x >= 0.0 && i == u32(camera.local_shadow_info.x)) ||
         (camera.local_shadow_info.z >= 0.0 && i == u32(camera.local_shadow_info.z))) { slot = 0u; }
     else if ((camera.local_shadow_info.y >= 0.0 && i == u32(camera.local_shadow_info.y)) ||
         (camera.local_shadow_info.w >= 0.0 && i == u32(camera.local_shadow_info.w))) { slot = 1u; }
     if (slot == 2u) { return 1.0; }
-    let light = camera.point_pos[i].xyz;
-    let ray = world - light;
+    let light = camera.point_pos[u32(camera.local_shadow_info[slot])];
+    let ray = world - light.xyz;
     let distance_to_light = length(ray);
-    let centre = local_projection(slot, light, ray);
+    let far = light.w;
+    let near = 0.05;
+    let depth_scale = far / (far - near);
+    let centre = local_projection(slot, ray, depth_scale);
     if (centre.z < 0.0 || centre.z > 1.0) { return 1.0; }
     if (camera.local_shadow_soft.x <= 0.0) {
         return textureSampleCompareLevel(local_shadow_maps, shadow_sampler, centre.xy, u32(centre.w), centre.z - 0.0015);
@@ -2189,8 +2638,6 @@ fn local_visibility(i: u32, world: vec3<f32>) -> f32 {
     let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), abs(axis.z) > 0.99999);
     let tangent = normalize(cross(up, axis));
     let bitangent = cross(axis, tangent);
-    let far = camera.point_pos[i].w;
-    let near = 0.05;
     // Search in an angular disk, bounded to avoid fetching distant unrelated geometry.
     let search = min(camera.local_shadow_soft.x / max(distance_to_light, 0.05) * 2.0, 0.15);
     var blocker_ratio = 0.0;
@@ -2199,7 +2646,7 @@ fn local_visibility(i: u32, world: vec3<f32>) -> f32 {
     for (var j = 0u; j < 8u; j++) {
         let o = select(vec2<f32>(0.0), LOCAL_DISK[j * 3u], j > 0u) * search;
         let sample_ray = ray + (tangent * o.x + bitangent * o.y) * distance_to_light;
-        let q = local_projection(slot, light, sample_ray);
+        let q = local_projection(slot, sample_ray, depth_scale);
         let pixel = clamp(vec2<i32>(q.xy * vec2<f32>(dimensions)), vec2<i32>(0), dimensions - vec2<i32>(1));
         let depth = textureLoad(local_shadow_maps, pixel, i32(q.w), 0);
         if (depth < q.z - 0.0015) {
@@ -2216,14 +2663,14 @@ fn local_visibility(i: u32, world: vec3<f32>) -> f32 {
     if (camera.local_shadow_soft.y > 0.5) {
         for (var j = 0u; j < 24u; j++) {
             let o = LOCAL_DISK[j] * angular;
-            let q = local_projection(slot, light, ray + (tangent * o.x + bitangent * o.y) * distance_to_light);
+            let q = local_projection(slot, ray + (tangent * o.x + bitangent * o.y) * distance_to_light, depth_scale);
             visibility += textureSampleCompareLevel(local_shadow_maps, shadow_sampler, q.xy, u32(q.w), q.z - 0.0015);
         }
         return visibility / 24.0;
     }
     for (var j = 0u; j < 16u; j++) {
         let o = LOCAL_DISK[j * 3u / 2u] * angular;
-        let q = local_projection(slot, light, ray + (tangent * o.x + bitangent * o.y) * distance_to_light);
+        let q = local_projection(slot, ray + (tangent * o.x + bitangent * o.y) * distance_to_light, depth_scale);
         visibility += textureSampleCompareLevel(local_shadow_maps, shadow_sampler, q.xy, u32(q.w), q.z - 0.0015);
     }
     return visibility / 16.0;
@@ -2280,6 +2727,20 @@ fn sun_visibility(world: vec3<f32>) -> f32 {
     if (camera.shadow_params.x < 0.5 || object.probe.w > 0.5) {
         return 1.0;
     }
+    return directional_shadow_visibility(world);
+}
+
+// Added material lobes receive outdoor sun shadows even on meshes whose retail
+// shader deliberately skips them. Indoors the map projects actors onto the floor
+// from a local fixture; it does not describe sky visibility.
+fn material_sun_visibility(world: vec3<f32>) -> f32 {
+    if (camera.shadow_params.x != 1.0) {
+        return 1.0;
+    }
+    return directional_shadow_visibility(world);
+}
+
+fn directional_shadow_visibility(world: vec3<f32>) -> f32 {
     let d = dot(camera.split.xyz, world) + camera.split.w;
     let layer = select(0u, 1u, d > 0.0);
     let width = camera.shadow_params.w;

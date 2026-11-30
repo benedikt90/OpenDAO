@@ -102,6 +102,8 @@ pub struct Layers {
     pub lights: Vec<PointLightSource>,
     /// The shared outdoor air velocity and its animation time.
     pub wind: Option<(Vec2, f32)>,
+    /// The dampness of outdoor surfaces, including a drying tail after rain.
+    pub ground_wetness: Option<f32>,
     /// The point the lights are chosen from when there are more than the shader takes: the
     /// camera's eye. None: the centre of the scene's bounds.
     pub eye: Option<Vec3>,
@@ -436,6 +438,13 @@ impl Emitter {
     /// Advance by `dt` seconds with the emitter at `transform`.
     pub fn update(&mut self, dt: f32, transform: Mat4) {
         self.update_with_wind(dt, transform, Vec2::ZERO);
+    }
+
+    /// Stop authored raindrops at the terrain or the first overhead shelter they reach.
+    pub fn clip_rain(&mut self, roof: &crate::wetness::RoofMap) {
+        if self.params.material.eq_ignore_ascii_case("fx_rain01") {
+            self.particles.retain(|drop| !roof.covers(drop.position));
+        }
     }
 
     /// Advance with an area air velocity in metres per second. The existing particle velocity,
@@ -2220,6 +2229,7 @@ mod tests {
         };
         let layers = |count: usize| Layers {
             wind: None,
+            ground_wetness: None,
             batches: vec![ParticleBatch {
                 texture,
                 blend: ParticleBlend::Alpha,

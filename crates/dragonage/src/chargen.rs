@@ -986,12 +986,22 @@ impl World {
         Some((area.clone(), waypoint.clone()))
     }
 
-    /// Give `id` the blueprint `resref` for its creature record: the record is read from the
-    /// blueprint again on next use, so the creation starts from the origin's blueprint.
+    /// Replace the draft's blueprint. Dispose of its old item objects before dropping the
+    /// creature record. The shared inventory of a draft PC also belongs to that selection.
     pub fn set_creature_blueprint(&mut self, id: ObjectId, resref: &str) {
-        if let Some(object) = self.object_mut(id) {
-            object.resref = resref.to_string();
+        if !self.contains(id) {
+            return;
         }
+        let mut items = self.inventory_of(id)
+            .map(|inventory| inventory.all().collect::<Vec<_>>())
+            .unwrap_or_default();
+        if self.hero().is_none() && self.is_player_character(id) {
+            items.extend(self.backpack().all());
+        }
+        for item in items {
+            self.destroy_object(item);
+        }
+        self.object_mut(id).unwrap().resref = resref.to_owned();
         self.rules.creatures.remove(&id);
     }
 
@@ -1263,6 +1273,22 @@ pub fn appearance_of_race(races: &Table, race: u32) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn changing_the_draft_origin_clears_its_private_and_shared_gear() {
+        let mut world = crate::world::test_world();
+        let hero = world.create_fake_pc();
+        let owned = world.create_item(hero, "old_draft_item", "", 1).unwrap();
+        let shared = world.create_item(hero, "old_draft_key", "", 1).unwrap();
+        world.object_mut(shared).unwrap().overrides.plot = Some(true);
+        assert!(world.put_in_backpack(shared));
+
+        world.set_creature_blueprint(hero, "default_mage");
+        assert!(!world.contains(owned));
+        assert!(!world.contains(shared));
+        assert!(world.backpack().carried.is_empty());
+        assert_eq!(world.object(hero).unwrap().resref, "default_mage");
+    }
+
     #[test]
     fn a_talent_requires_the_base_attribute_even_with_a_modifier() {
         use crate::rules::tables::STRENGTH;

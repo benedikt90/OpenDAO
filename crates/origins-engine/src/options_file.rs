@@ -27,6 +27,10 @@ const ENHANCED_WATER: &str = "VideoOptions.EnhancedWater";
 const LIVE_WATER_REFLECTIONS: &str = "VideoOptions.LiveWaterReflections";
 const TERRAIN_RELIEF: &str = "VideoOptions.TerrainRelief";
 const MATERIAL_RELIEF: &str = "VideoOptions.MaterialRelief";
+const WEATHER_WETNESS: &str = "VideoOptions.WeatherWetness";
+const CLOTH_SHEEN: &str = "VideoOptions.ClothSheen";
+const BRUSHED_METAL: &str = "VideoOptions.BrushedMetal";
+const SKIN_SHADING: &str = "VideoOptions.SkinShading";
 const AMBIENT_WIND: &str = "VideoOptions.AmbientWind";
 const MATERIAL_REFLECTIONS: &str = "VideoOptions.MaterialReflections";
 
@@ -94,7 +98,22 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
         .filter_map(|line| {
             let (key, value) = line.split_once('=')?;
             let key = key.trim();
-            (matches!(key, DYNAMIC_REVERB | MATERIAL_REFLECTIONS | AMBIENT_WIND | AMBIENT_DETAIL | ENHANCED_WATER | LIVE_WATER_REFLECTIONS | TERRAIN_RELIEF | MATERIAL_RELIEF) || gui_options::is_option(key))
+            let engine_setting = matches!(
+                key,
+                DYNAMIC_REVERB
+                    | MATERIAL_REFLECTIONS
+                    | AMBIENT_WIND
+                    | AMBIENT_DETAIL
+                    | ENHANCED_WATER
+                    | LIVE_WATER_REFLECTIONS
+                    | TERRAIN_RELIEF
+                    | MATERIAL_RELIEF
+                    | WEATHER_WETNESS
+                    | CLOTH_SHEEN
+                    | BRUSHED_METAL
+                    | SKIN_SHADING
+            );
+            (engine_setting || gui_options::is_option(key))
                 .then(|| (key.to_string(), value.trim().to_string()))
         })
         .collect()
@@ -247,6 +266,10 @@ pub fn apply_render_options() {
     );
     viewer::terrain::set_relief_enabled(flag(TERRAIN_RELIEF, false) && !force_low_settings());
     viewer::assets::set_material_relief_enabled(flag(MATERIAL_RELIEF, false) && !force_low_settings());
+    viewer::wetness::set_enabled(flag(WEATHER_WETNESS, false) && !force_low_settings());
+    viewer::cloth::set_enabled(flag(CLOTH_SHEEN, false) && !force_low_settings());
+    viewer::metal::set_enabled(flag(BRUSHED_METAL, false) && !force_low_settings());
+    viewer::assets::set_skin_shading_enabled(flag(SKIN_SHADING, false) && !force_low_settings());
     viewer::shadow::set_enabled(flag("VideoOptions.EnableShadows", true) && !force_low_settings());
     viewer::gpu::set_texture_filtering(
         value("VideoOptions.AnisotropicFilteringLevel").map_or(0, |n| n.round().max(0.0) as u32),
@@ -761,7 +784,22 @@ mod tests {
 
     #[test]
     fn a_changed_option_is_written_and_read_back() {
-        let config = "volume_music = 0.5\nGameOptions.DifficultyLevel = 1\nAudioOptions.DynamicReverb = 1\nVideoOptions.MaterialReflections = 1\nVideoOptions.AmbientWind = 1\nVideoOptions.AmbientDetail = 1\nVideoOptions.EnhancedWater = 1\nVideoOptions.LiveWaterReflections = 1\nVideoOptions.TerrainRelief = 1\nVideoOptions.MaterialRelief = 1\n";
+        let config = concat!(
+            "volume_music = 0.5\n",
+            "GameOptions.DifficultyLevel = 1\n",
+            "AudioOptions.DynamicReverb = 1\n",
+            "VideoOptions.MaterialReflections = 1\n",
+            "VideoOptions.AmbientWind = 1\n",
+            "VideoOptions.AmbientDetail = 1\n",
+            "VideoOptions.EnhancedWater = 1\n",
+            "VideoOptions.LiveWaterReflections = 1\n",
+            "VideoOptions.TerrainRelief = 1\n",
+            "VideoOptions.MaterialRelief = 1\n",
+            "VideoOptions.WeatherWetness = 1\n",
+            "VideoOptions.ClothSheen = 1\n",
+            "VideoOptions.BrushedMetal = 1\n",
+            "VideoOptions.SkinShading = 1\n",
+        );
         let text = with_option(config, "GameOptions.DifficultyLevel", "2");
         let text = with_option(&text, "AudioOptions.MusicVolume", "4");
         // The new value is read back, the old line is replaced and not duplicated
@@ -777,6 +815,10 @@ mod tests {
                 (LIVE_WATER_REFLECTIONS.to_string(), "1".to_string()),
                 (TERRAIN_RELIEF.to_string(), "1".to_string()),
                 (MATERIAL_RELIEF.to_string(), "1".to_string()),
+                (WEATHER_WETNESS.to_string(), "1".to_string()),
+                (CLOTH_SHEEN.to_string(), "1".to_string()),
+                (BRUSHED_METAL.to_string(), "1".to_string()),
+                (SKIN_SHADING.to_string(), "1".to_string()),
                 ("AudioOptions.MusicVolume".to_string(), "4".to_string()),
             ]
         );

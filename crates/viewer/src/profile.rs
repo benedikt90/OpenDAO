@@ -2,7 +2,7 @@
 //! atomic load. Phases are named by the code that times them, and [`report`] prints the total
 //! and the per-frame time of each.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -158,6 +158,19 @@ pub fn set_gpu(main: f64, shadow: Option<f64>, local: Option<f64>) {
 static LOGGING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 /// Whether the stats are shown in the window's title (toggled by F3).
 static SHOWN: AtomicBool = AtomicBool::new(false);
+static FRAME_DRAWS: AtomicU32 = AtomicU32::new(0);
+static FRAME_SKINNED: AtomicU32 = AtomicU32::new(0);
+
+pub fn count_frame_draws(draws: u32, skinned: u32) {
+    if shown() {
+        FRAME_DRAWS.fetch_add(draws, Ordering::Relaxed);
+        FRAME_SKINNED.fetch_add(skinned, Ordering::Relaxed);
+    }
+}
+
+pub fn frame_draws() -> (u32, u32) {
+    (FRAME_DRAWS.load(Ordering::Relaxed), FRAME_SKINNED.load(Ordering::Relaxed))
+}
 
 /// Whether the stats print to stderr. Turns the phase times on, which print with them.
 pub fn logging() -> bool {
@@ -175,12 +188,15 @@ pub fn shown() -> bool {
     SHOWN.load(Ordering::Relaxed)
 }
 
-/// Show or hide the stats (the window's F3). Shown, the phase times are collected too. Returns
-/// the new state.
+/// Show or hide the stats (the window's F3). The panel is independent of phase profiling.
 pub fn toggle_shown() -> bool {
     let on = !shown();
-    if on {
-        enable();
+    if on && !logging() && times_file().is_none() {
+        let mut frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        frames.last_begin = None;
+        frames.period_start = None;
+        frames.intervals.clear();
+        frames.cpu.clear();
     }
     SHOWN.store(on, Ordering::Relaxed);
     on
@@ -191,6 +207,10 @@ pub fn frame_begin() -> Instant {
     let now = Instant::now();
     if !recording() {
         return now;
+    }
+    if shown() {
+        FRAME_DRAWS.store(0, Ordering::Relaxed);
+        FRAME_SKINNED.store(0, Ordering::Relaxed);
     }
     let mut frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(last) = frames.last_begin {

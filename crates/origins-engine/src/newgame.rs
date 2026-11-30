@@ -1187,19 +1187,19 @@ impl NewGame {
             let voice = self.choices.voice.clone();
             self.world().set_voice_set(hero_id, &voice);
         }
-        // The class's script gives its starting gear and abilities (the mage's staff and robe, the Wizard's
-        // abilities); the origin's ability follows (the script gives it too, the grant is idempotent)
-        let class = self.choices.class;
-        self.world().run_class_script(hero_id, class);
-        if let Some(o) = origin.as_ref() {
-            self.world().grant_ability(hero_id, o.ability);
-        }
         let name = self.choices.name.clone();
         if let Some(object) = self.world().object_mut(hero_id) {
             object.name = name;
         }
         match self.hero(origin.as_ref()) {
             Ok(hero) => {
+                // Grant gear only after the character is ready. The wizard
+                // script creates its staff and robe each time it runs.
+                let class = self.choices.class;
+                self.world().run_class_script(hero_id, class);
+                if let Some(o) = origin.as_ref() {
+                    self.world().grant_ability(hero_id, o.ability);
+                }
                 portrait::set_paperdoll(None);
                 portrait::set_hero(hero.clone());
                 let world = self.world.take()?;

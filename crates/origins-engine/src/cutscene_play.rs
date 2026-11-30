@@ -734,6 +734,7 @@ impl CutscenePlay {
                 out.push(cue);
                 continue;
             }
+            let first = out.len();
             for (track_index, track) in actor.tracks.iter().enumerate() {
                 let Action::Animation(anim) = &track.action else {
                     continue;
@@ -750,6 +751,18 @@ impl CutscenePlay {
                     clip_time: sample.clip_time,
                     speed: anim.speed,
                     remaining: (track.stop < UNBOUNDED).then_some((track.stop - t).max(0.0)),
+                    ..cue
+                });
+            }
+            // An environmental rain emitter can be moved and turned without an animation
+            // track. Its authored model keeps emitting while the actor is visible.
+            if first == out.len()
+                && viewer::wetness::enabled()
+                && viewer::wetness::rain_rate(&actor.model) > 0.0
+                && !actor.tracks.iter().any(|track| matches!(track.action, Action::Animation(_)))
+            {
+                out.push(CutsceneModelCue {
+                    remaining: Some((self.cut.duration - t).max(0.0)),
                     ..cue
                 });
             }
@@ -4940,6 +4953,49 @@ mod tests {
         assert_eq!(play.prop_bow_nock(1, |_| true), None);
         assert!(!play.model_actor_visible(1));
         assert!(!play.model_actor_visible(3));
+    }
+
+    #[test]
+    fn wetness_uses_nonanimated_rain_at_its_cutscene_position_and_lifetime() {
+        let rm = Arc::new(ResMan::new(HashAlgo::Djb2));
+        let mut world = World::new(rm.clone());
+        let rain = Actor {
+            origin_ori: Quat::IDENTITY.to_array(),
+            model: "fxe_rain_heavy_p".into(),
+            model_scale: 1.4,
+            tracks: vec![
+                track(Action::MoveSpline, 0.0, UNBOUNDED, vec![held(1.0), held(2.0), held(3.0)]),
+                track(Action::MoveSpline, 1.0, UNBOUNDED, vec![held(3.0), held(2.0), held(3.0)]),
+                track(Action::ChangeVisibility { visible: false }, 2.0, UNBOUNDED, Vec::new()),
+            ],
+            ..Default::default()
+        };
+        world.start_cutscene("rain", ObjectId::INVALID, Cutscene {
+            duration: 5.0,
+            actors: vec![rain],
+            ..Default::default()
+        });
+        let mut play = CutscenePlay::begin(&mut world, &rm, &[], 0, None).unwrap();
+        let was_enabled = viewer::wetness::enabled();
+        viewer::wetness::set_enabled(true);
+        let sample = |play: &CutscenePlay| {
+            play.model_cues()
+                .into_iter()
+                .map(|cue| (cue.position, cue.track, cue.remaining, cue.scale))
+                .collect::<Vec<_>>()
+        };
+        play.time = 0.5;
+        let early = sample(&play);
+        play.time = 1.5;
+        let moved = sample(&play);
+        play.time = 2.0;
+        let hidden = sample(&play);
+        viewer::wetness::set_enabled(was_enabled);
+        assert_eq!(early.len(), 1);
+        assert_eq!(moved.len(), 1);
+        assert!(hidden.is_empty());
+        assert_eq!(early[0].0, [1.0, 2.0, 3.0]);
+        assert_eq!(moved[0], ([3.0, 2.0, 3.0], None, Some(3.5), 1.4));
     }
 
     #[test]

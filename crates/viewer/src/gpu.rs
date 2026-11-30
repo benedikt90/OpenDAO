@@ -834,6 +834,10 @@ struct ObjectUniform {
     /// Second probe index (one-based) and its weight for character lighting.
     probe_blend: [[f32; 4]; MAX_PROBES / 4],
     probe_blended_sh: [[[f32; 4]; 4]; 3],
+    /// Directional highlight profile of an authored metal atlas.
+    metal: [f32; 4],
+    /// Microfiber sheen strength, inverse roughness, and presence of a skin mask.
+    cloth_sheen: [f32; 4],
 }
 
 /// A decal the engine blends into a creature's own materials (an effect's remote material, root
@@ -900,7 +904,6 @@ struct CameraUniform {
     shadow_params: [f32; 4],
     /// Indoor focus position and local occlusion radius, zero for the sun path.
     interior_shadow_light: [f32; 4],
-    local_shadow_vp: [[[f32; 4]; 4]; 12],
     local_shadow_info: [f32; 4],
     /// x: effective emitter radius in metres, independent of attenuation; y: high sample count.
     local_shadow_soft: [f32; 4],
@@ -946,6 +949,8 @@ struct CameraUniform {
     water_reflection_vp: [[f32; 4]; 4],
     /// x: water plane height, y: coverage fade, zw: fraction of the reflection target in use.
     water_reflection: [f32; 4],
+    /// xy: shelter atlas origin, z: inverse cell size, w: current ground wetness.
+    ground_wetness: [f32; 4],
 }
 
 /// `ORIGINS_NO_TERRAIN_LIGHT=1`: terrain takes no point lights (the state before pass 296), for comparing.
@@ -1096,7 +1101,6 @@ impl CameraUniform {
                 .and_then(|f| f.interior_light)
                 .unwrap_or(glam::Vec4::ZERO)
                 .to_array(),
-            local_shadow_vp: [Mat4::IDENTITY.to_cols_array_2d(); 12],
             local_shadow_info: [-1.0; 4],
             local_shadow_soft: [
                 if std::env::var("ORIGINS_LOCAL_SHADOW_HARD").as_deref() == Ok("1") {
@@ -1147,6 +1151,7 @@ impl CameraUniform {
             water_wind: [0.0; 4],
             water_reflection_vp: Mat4::IDENTITY.to_cols_array_2d(),
             water_reflection: [0.0; 4],
+            ground_wetness: [0.0; 4],
         }
     }
 }
@@ -1220,6 +1225,7 @@ pub struct Renderer {
     mirror_layout: Option<wgpu::BindGroupLayout>,
     live_water_reflections: bool,
     water_target: RefCell<Option<WaterTarget>>,
+    visible: RefCell<VisibleDraws>,
     empty_reflection: wgpu::TextureView,
     /// The pipelines of the main view when it is multisampled, and its sample count.
     multi: Option<(u32, PipelineSet)>,
@@ -1259,6 +1265,7 @@ pub struct Renderer {
     highlight_shoulder: Option<bool>,
     interior_exposure: bool,
     skin_scatter: Cell<bool>,
+    skin_shading: bool,
     dialogue_lighting: Cell<bool>,
     diagnostic_no_dialogue_scatter: Cell<bool>,
     /// The format of the targets the pipelines write to.
@@ -1356,6 +1363,7 @@ pub struct GpuScene {
     water_occlusion: RefCell<Option<WaterOcclusion>>,
     wind: Option<crate::wind::Wind>,
     water_wind: Option<crate::wind::Wind>,
+    ground_wetness: Option<[f32; 4]>,
     probe_positions: Vec<Vec3>,
     probe_rooms: [[[f32; 4]; 3]; MAX_PROBES],
     probe_sh: Vec<[Mat4; 3]>,
@@ -1695,14 +1703,17 @@ pub(crate) struct GpuDraw {
     specular_map: bool,
     /// Whether the draw has an emissive mask (`object.ids.w` bit 1, second mask slot).
     emissive_map: bool,
+    skin: u32,
     /// The aspect of the draw's relief map, 0 for none (`object.tflags.w`).
     relief: f32,
+    metal: [f32; 4],
     /// The eye constants as uploaded (see [`Draw::eye`]), zero for other draws.
     eye: [f32; 4],
     /// The character falloff constants as uploaded (see [`Draw::falloff`]).
     falloff: [f32; 4],
     /// The reflection constants as uploaded (see [`Draw::reflection`]).
     reflection: [f32; 2],
+    cloth_sheen: [f32; 4],
     /// Whether the draw casts into the sun's shadow maps (see [`Draw::cast_shadow`]).
     pub(crate) cast_shadow: bool,
     /// Whether the draw skips the sun's shadow maps, as uploaded (see [`Draw::receive_shadow`]).
@@ -1840,6 +1851,7 @@ impl GpuDraw {
                 normal: self.normal_map,
                 specular: self.specular_map,
                 emissive: self.emissive_map,
+                skin: self.skin,
                 terrain: self.terrain,
                 remote: state.remote,
                 light_tag: state.light_tag,
@@ -1853,6 +1865,8 @@ impl GpuDraw {
                 reflection: self.reflection,
                 no_receive_shadow: self.no_receive_shadow,
                 relief: self.relief,
+                metal: self.metal,
+                cloth_sheen: self.cloth_sheen,
             },
         );
         gpu.queue.write_buffer(
@@ -2071,8 +2085,7 @@ impl Renderer {
             ],
         });
 
-        // Group 2 is the scene's own: the skin palette, and the cube maps of its light probes (the
-        // `smpCubemap0` of the character shaders) with their sampler.
+        // Group 2 is the scene's own: the skin palette, light-probe cube maps, and rain shelter.
         let palette_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("palette"),
             entries: &[
@@ -2100,6 +2113,16 @@ impl Renderer {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -2490,6 +2513,7 @@ impl Renderer {
             mirror_layout,
             live_water_reflections: LIVE_WATER_REFLECTIONS.load(std::sync::atomic::Ordering::Relaxed),
             water_target: RefCell::new(None),
+            visible: RefCell::new(VisibleDraws::default()),
             empty_reflection,
             multi,
             build_pipelines: build,
@@ -2528,6 +2552,7 @@ impl Renderer {
                 std::env::var("ORIGINS_SKIN_SCATTER")
                     .is_ok_and(|v| v.parse::<f32>().is_ok_and(|v| v > 0.5)),
             ),
+            skin_shading: crate::assets::skin_shading_enabled(),
             dialogue_lighting: Cell::new(false),
             diagnostic_no_dialogue_scatter: Cell::new(
                 std::env::var("ORIGINS_DIAGNOSTIC_NO_DIALOGUE_SCATTER").as_deref() == Ok("1"),
@@ -2833,6 +2858,8 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let (cube_texture, cube_view) = upload_probe_cubes(gpu, &scene.probes);
+        let roof_texture = scene.wet_roof.as_ref().map(|roof| roof.upload(gpu));
+        let roof_view = roof_texture.as_ref().map(|tex| tex.create_view(&Default::default()));
         let palette_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("palette"),
             layout: &self.palette_layout,
@@ -2849,9 +2876,16 @@ impl Renderer {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&self.cube_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(
+                        roof_view.as_ref().unwrap_or(&self.empty_reflection),
+                    ),
+                },
             ],
         });
         textures.push(cube_texture);
+        textures.extend(roof_texture);
         // Unused slots keep the identity, so a short palette never reads garbage.
         let mut initial = vec![Mat4::IDENTITY; palette_len];
         initial[..scene.palette.len()].copy_from_slice(&scene.palette);
@@ -2989,6 +3023,22 @@ impl Renderer {
             } else {
                 draw.relief.map_or(0.0, |(_, aspect)| aspect.max(1e-3))
             };
+            let metal = crate::metal::settings(scene, draw);
+            let fabric = scene
+                .cloth_sheen
+                .get(&draw.material)
+                .filter(|_| !draw.terrain && crate::cloth::compatible(draw.surface));
+            let cloth_sheen = fabric.map_or([0.0; 4], |sheen| sheen.uniform());
+            let skin_mask = if self.skin_shading && draw.lit && draw.lightmap.is_none() {
+                scene.equipment_skin_masks.get(&draw.material).copied()
+            } else {
+                None
+            };
+            let skin = if skin_mask.is_some() {
+                2
+            } else {
+                u32::from(self.skin_shading && matches!(draw.surface, Surface::Skin | Surface::SkinWrinkle))
+            };
             let uniform = object_uniform(
                 draw.transform,
                 flags,
@@ -2999,6 +3049,7 @@ impl Renderer {
                     normal: draw.normal.is_some(),
                     specular: draw.specular.is_some(),
                     emissive: draw.emissive.is_some(),
+                    skin,
                     terrain: draw.terrain_blend.as_ref().map(|t| t.params),
                     remote: None,
                     light_tag: 0,
@@ -3012,6 +3063,8 @@ impl Renderer {
                     reflection: draw.reflection,
                     no_receive_shadow: !draw.receive_shadow,
                     relief,
+                    metal,
+                    cloth_sheen,
                 },
             );
             let uniform_offset = index * stride;
@@ -3031,11 +3084,11 @@ impl Renderer {
             let normal = draw.normal.unwrap_or(draw.diffuse);
             let specular = draw.specular.unwrap_or(draw.diffuse);
             let masks = draw.terrain_blend.as_ref().map_or(
-                // A draw that is not terrain keeps its relief map in the first mask slot, its emissive mask in the second.
+                // The last slot is the original skin mask, shared by cloth and skin shading.
                 [
                     depth_map.or(draw.relief.map(|(map, _)| map)).unwrap_or(WHITE_TEXTURE),
                     draw.emissive.unwrap_or(WHITE_TEXTURE),
-                    WHITE_TEXTURE,
+                    skin_mask.or_else(|| fabric.and_then(|sheen| sheen.skin_mask)).unwrap_or(WHITE_TEXTURE),
                 ],
                 |t| [t.mask_v, t.mask_a, t.mask_a2],
             );
@@ -3143,10 +3196,13 @@ impl Renderer {
                 normal_map: draw.normal.is_some(),
                 specular_map: draw.specular.is_some(),
                 emissive_map: draw.emissive.is_some(),
+                skin,
                 relief,
+                metal,
                 eye: draw.eye,
                 falloff: draw.falloff,
                 reflection: draw.reflection,
+                cloth_sheen,
                 cast_shadow: draw.cast_shadow,
                 no_receive_shadow: !draw.receive_shadow,
                 probe_selection: Cell::new(None),
@@ -3240,6 +3296,9 @@ impl Renderer {
             water_planes,
             wind: scene.wind,
             water_wind: scene.water_wind,
+            ground_wetness: scene.wet_roof.as_ref().map(|roof| {
+                [roof.origin.x, roof.origin.y, roof.inverse_cell, scene.ambient_rain]
+            }),
             probe_positions: scene
                 .probes
                 .iter()
@@ -3799,9 +3858,6 @@ impl Renderer {
                 let matrices = std::array::from_fn(|i| {
                     projection * Mat4::look_to_rh(l.position, directions[i], ups[i])
                 });
-                for i in 0..6 {
-                    camera.local_shadow_vp[slot * 6 + i] = matrices[i].to_cols_array_2d();
-                }
                 camera.local_shadow_info[slot] = index as f32;
                 if let Some((sibling, _)) = points.iter().enumerate().find(|(i, other)| {
                     *i != index
@@ -3840,6 +3896,10 @@ impl Renderer {
         }
         if let Some(wind) = scene.wind.or(scene.water_wind) {
             camera.wind_space = wind.spatial_params();
+        }
+        if let Some(mut rain) = scene.ground_wetness {
+            rain[3] = crate::wetness::diagnostic_amount().or(layers.ground_wetness).unwrap_or(rain[3]);
+            camera.ground_wetness = rain;
         }
         camera.sky_up[3] = f32::from(self.foliage_backlight.get());
         camera.fog_params[3] = f32::from(self.cinematic_lighting.get());
@@ -4218,7 +4278,8 @@ impl Renderer {
         let width = view.size.0 as f32;
         let height = view.size.1 as f32;
         let posed = scene.posed.borrow();
-        let lists = visible_draws(scene, &Frustum::new(vp), &vp, &posed, kind);
+        let mut lists = self.visible.borrow_mut();
+        visible_draws(&mut lists, scene, &Frustum::new(vp), &vp, &posed, kind);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(if water { "water reflection" } else { "mirror capture" }),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4238,7 +4299,8 @@ impl Renderer {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: self.timing.as_ref().filter(|_| water).map(GpuTiming::water_reflection),
+            timestamp_writes: self.timing.as_ref()
+                .filter(|_| water && gpu_timing_wanted()).map(GpuTiming::water_reflection),
             occlusion_query_set: None,
         });
         pass.set_viewport(0.0, 0.0, width, height, 0.0, 1.0);
@@ -4270,6 +4332,7 @@ impl Renderer {
         clear: Option<wgpu::Color>,
     ) {
         profile::time("draw submission", || {
+            let timing = self.timing.as_ref().filter(|_| gpu_timing_wanted());
             scene.update_terrain_lod(&view_proj);
             let layers = self.layers.borrow();
             let frustum = Frustum::new(view_proj);
@@ -4397,7 +4460,7 @@ impl Renderer {
                             &mut shadow_encoder,
                             scene,
                             fit,
-                            self.timing.as_ref(),
+                            timing,
                         );
                     });
                 }
@@ -4411,7 +4474,7 @@ impl Renderer {
                                 matrices,
                                 slot,
                                 count,
-                                self.timing.as_ref(),
+                                timing,
                             );
                         });
                     }
@@ -4424,7 +4487,6 @@ impl Renderer {
                 }
             }
 
-            let lists = visible_draws(scene, &frustum, &view_proj, &posed, ViewKind::Main);
             let decals = self.effect_textures.groups.borrow();
             let mut targets = self.mirror_targets.borrow_mut();
             if let Some(layout) = &self.mirror_layout {
@@ -4450,7 +4512,7 @@ impl Renderer {
                 });
                 // Metal may return command-buffer timestamps for multiple passes. Keep the
                 // capture and the main pass separate when measuring.
-                if gpu_timing_wanted() && self.timing.is_some() {
+                if timing.is_some() {
                     gpu.queue.submit(Some(encoder.finish()));
                     encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("viewer after timed water reflection"),
@@ -4490,6 +4552,8 @@ impl Renderer {
             }
             profile::count("mirror captures", reflected.len() as u32);
             {
+                let mut lists = self.visible.borrow_mut();
+                visible_draws(&mut lists, scene, &frustum, &view_proj, &posed, ViewKind::Main);
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("viewer"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4514,7 +4578,7 @@ impl Renderer {
                         }),
                         stencil_ops: None,
                     }),
-                    timestamp_writes: self.timing.as_ref().map(GpuTiming::main),
+                    timestamp_writes: timing.map(GpuTiming::main),
                     occlusion_query_set: water_occlusion.as_ref().filter(|_| !query_planes.is_empty()).map(|o| &o.queries),
                 });
                 pass.set_bind_group(0, main_camera_group, &[]);
@@ -4553,6 +4617,7 @@ impl Renderer {
                 profile::count("main draws", stats.draws);
                 profile::count("main tree LOD triangles", stats.tree_triangles);
                 profile::count("main skinned draws", stats.skinned);
+                profile::count_frame_draws(stats.draws, stats.skinned);
                 // The particles last: blended over the scene, depth-read but not written.
                 for batch in &particles {
                     if matches!(batch.blend, particles::ParticleBlend::Distortion(_)) {
@@ -4573,7 +4638,7 @@ impl Renderer {
             }
             let mut refraction_start = None;
             if let Some(r) = frame {
-                if gpu_timing_wanted() && self.timing.is_some() {
+                if timing.is_some() {
                     // Metal can report a command buffer's time for multiple passes.
                     // Submit the main draw separately when measuring refraction.
                     gpu.queue.submit(Some(encoder.finish()));
@@ -4591,7 +4656,7 @@ impl Renderer {
                     depth,
                     final_target,
                     &particles,
-                    self.timing.as_ref(),
+                    timing,
                 );
             }
             profile::add("main pass encode", pass_started.elapsed());
@@ -4606,7 +4671,7 @@ impl Renderer {
                 profile::add("refraction synchronized", start.elapsed());
             }
             // The GPU times, when profiling: reading them waits for the GPU (see `GpuTiming::read`)
-            if let (true, Some(timing)) = (gpu_timing_wanted(), self.timing.as_ref()) {
+            if let Some(timing) = timing {
                 if let Some([main, shadow, refraction_ms, local_ms, water_ms]) =
                     timing.read_all(gpu, fit.is_some())
                 {
@@ -4865,13 +4930,15 @@ enum ViewKind {
 }
 
 fn visible_draws(
+    lists: &mut VisibleDraws,
     scene: &GpuScene,
     frustum: &Frustum,
     view_proj: &Mat4,
     posed: &PoseBounds,
     kind: ViewKind,
-) -> VisibleDraws {
-    let mut lists = VisibleDraws::default();
+) {
+    lists.opaque.clear();
+    lists.translucent.clear();
     let cover_eye = scene.wind.filter(|wind| wind.traveling()).map(|_| eye_of(view_proj));
     for (index, draw) in scene.draws.iter().enumerate() {
         match kind {
@@ -4911,9 +4978,9 @@ fn visible_draws(
         }
     }
     // Front-to-back opaque draws let the depth test reject shaded fragments.
-    lists.opaque.sort_by(|a, b| a.0.total_cmp(&b.0));
-    lists.translucent.sort_by(|a, b| b.0.total_cmp(&a.0));
-    lists
+    // The index preserves the previous stable order for equal depths.
+    lists.opaque.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    lists.translucent.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 }
 
 #[derive(Default)]
@@ -5266,6 +5333,8 @@ struct DrawMaps {
     normal: bool,
     specular: bool,
     emissive: bool,
+    /// 1 for a face, 2 for the skin pixels of an equipment atlas.
+    skin: u32,
     terrain: Option<TerrainParams>,
     remote: Option<RemoteMaterial>,
     /// The draw's object tag, and whether it is of the "character" category (a skinned draw): both
@@ -5287,6 +5356,8 @@ struct DrawMaps {
     no_receive_shadow: bool,
     /// The relief map's aspect (`mml_fReliefAspect`), 0 for a draw with no relief map.
     relief: f32,
+    metal: [f32; 4],
+    cloth_sheen: [f32; 4],
 }
 
 fn object_uniform(
@@ -5305,7 +5376,7 @@ fn object_uniform(
             id,
             surface,
             u32::from(maps.normal),
-            u32::from(maps.specular) | u32::from(maps.emissive) << 1,
+            u32::from(maps.specular) | u32::from(maps.emissive) << 1 | maps.skin << 2,
         ],
         water,
         tflags: [
@@ -5326,6 +5397,8 @@ fn object_uniform(
         lights: maps.lights,
         probe_blend: maps.probe_blend,
         probe_blended_sh: maps.probe_blended_sh,
+        metal: maps.metal,
+        cloth_sheen: maps.cloth_sheen,
         remote: maps.remote.map_or([[0.0; 4]; 2], |r| {
             [
                 r.tint,
@@ -5861,6 +5934,117 @@ mod tests {
             .filter(|(a, b)| a[0].saturating_sub(b[0]) > 4)
             .count();
         assert!(darker > 100, "only {darker} pixels with recess shading");
+    }
+
+    #[test]
+    fn cloth_sheen_respects_authored_skin_and_occludes_direct_sun() {
+        let Ok(gpu) = headless() else { return };
+        let mut scene = triangle_scene(true);
+        let texel = |rgba: [u8; 4]| Texture {
+            name: "test-fabric".into(),
+            width: 1,
+            height: 1,
+            rgba: rgba.to_vec(),
+            compressed: None,
+        };
+        let diffuse = scene.textures.len();
+        scene.textures.extend([
+            texel([100, 100, 100, 255]),
+            texel([0, 0, 0, 255]),
+            texel([0, 0, 0, 0]),
+        ]);
+        let quad = |centre: Vec3, extent: f32| {
+            [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+                .into_iter()
+                .map(|[x, y]| Vertex {
+                    position: [centre.x + extent * x, centre.y + extent * y, centre.z],
+                    normal: [0.0, 0.0, 1.0],
+                    ..Vertex::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let draw = &mut scene.draws[0];
+        draw.vertices = quad(Vec3::ZERO, 4.0);
+        draw.indices = vec![0, 1, 2, 0, 2, 3];
+        draw.diffuse = diffuse;
+        draw.lightmap = Some(diffuse + 1);
+        draw.cast_shadow = false;
+        // The new lobe must be shadowed even if the retail receiver is exempt.
+        draw.receive_shadow = false;
+        let sun = Vec3::new(-0.8, 0.0, 0.6);
+        let mut blocker = draw.clone();
+        blocker.material = "blocker".into();
+        blocker.vertices = quad(sun / sun.z, 0.8);
+        blocker.cast_shadow = false;
+        scene.draws.push(blocker);
+        scene.bounds = crate::scene::bounds_of(scene.draws.iter());
+        scene.lighting = Lighting {
+            sun_to: sun,
+            sun_color: Vec3::ONE,
+            ..Lighting::default()
+        };
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 12.0, 5.0, 4.0);
+        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let capture = |scene: &Scene| {
+            let uploaded = renderer.upload(&gpu, scene);
+            renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 64, 64)
+                .unwrap()
+                .get_pixel(32, 32)
+                .0
+        };
+
+        let plain = capture(&scene);
+        let fabric = crate::cloth::Textile::Brocade.sheen(Some(diffuse + 2)).unwrap();
+        scene.cloth_sheen.insert("test".into(), fabric);
+        let direct_sheen = capture(&scene);
+        assert!(
+            direct_sheen[0] > plain[0],
+            "visible sun must produce sheen: {direct_sheen:?} vs {plain:?}"
+        );
+
+        scene.textures[diffuse + 2].rgba[3] = 255;
+        assert_eq!(
+            plain, capture(&scene),
+            "skin pixels should keep their original response"
+        );
+
+        scene.textures[diffuse + 2].rgba[3] = 0;
+        scene.draws[1].cast_shadow = true;
+        assert_eq!(
+            plain, capture(&scene),
+            "an unlit region should receive no direct sheen"
+        );
+    }
+
+    #[test]
+    fn wetness_darkens_exposed_ground_and_leaves_roofed_ground_unchanged() {
+        let Ok(gpu) = headless() else { return };
+        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let mut scene = triangle_scene(true);
+        let draw = &mut scene.draws[0];
+        draw.transform = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        draw.lightmap = Some(WHITE_TEXTURE);
+        for vertex in &mut draw.vertices {
+            vertex.normal = [-1.0, 0.0, 0.0];
+        }
+        scene.lighting.sun_color = Vec3::ZERO;
+        crate::wetness::prepare(&mut scene, Some(([-2.0, -2.0], [2.0, 2.0])));
+        let camera = Camera::orbit(Vec3::ZERO, 20.0, 60.0, 2.5, 1.0);
+        let capture = |scene: &Scene| {
+            let uploaded = renderer.upload(&gpu, scene);
+            renderer.render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 96, 96).unwrap()
+        };
+        let dry = capture(&scene);
+        scene.ambient_rain = 1.0;
+        let rained = capture(&scene);
+        let darker = dry.pixels().zip(rained.pixels())
+            .filter(|(a, b)| a[0].saturating_sub(b[0]) > 8)
+            .count();
+        assert!(darker > 100, "only {darker} wet pixels");
+        let roof = std::sync::Arc::get_mut(scene.wet_roof.as_mut().unwrap()).unwrap();
+        roof.cells.fill([2.0, 0.0, 0.0, 1.0]);
+        assert_eq!(capture(&scene), dry, "the entire floor is now sheltered");
     }
 
     #[test]
@@ -7233,6 +7417,73 @@ mod tests {
     }
 
     #[test]
+    fn brushed_metal_follows_the_grain_and_removes_shadowed_glints() {
+        let Ok(gpu) = headless() else {
+            eprintln!("brushed metal test skipped: no headless GPU");
+            return;
+        };
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        renderer.shadows.enabled = true;
+        let mut scene = probe_scene(&[], [255, 255, 255, 72]);
+        let atlas = scene.draws[0].diffuse;
+        let mask = scene.draws[0].specular.unwrap();
+        scene.textures[atlas].name = "w_lsw_ls01a_0d".into();
+        scene.textures[mask].name = "w_lsw_ls01a_0s".into();
+        let sun = Vec3::new(-1.0, -0.35, 0.10).normalize();
+        scene.lighting.sun_to = sun;
+        scene.lighting.sun_color = Vec3::splat(0.45);
+        scene.lighting.char_sun_color = scene.lighting.sun_color;
+
+        // Rotate only the tangent; the reflected light must move even though the
+        // silhouette, camera, normal and position of the light all stay fixed.
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 4.0, 1.0);
+        let capture = |scene: &Scene| {
+            let uploaded = renderer.upload(&gpu, scene);
+            renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 65, 65)
+                .unwrap()
+                .get_pixel(32, 32)[0]
+        };
+        let set_tangent = |scene: &mut Scene, tangent| {
+            for v in &mut scene.draws[0].vertices {
+                v.tangent = tangent;
+            }
+        };
+        crate::metal::set_enabled(true);
+        set_tangent(&mut scene, [0.0, -1.0, 0.0, 1.0]);
+        let wide = capture(&scene);
+        set_tangent(&mut scene, [0.0, 0.0, 1.0, 1.0]);
+        let narrow = capture(&scene);
+        for (vertex, uv) in scene.draws[0]
+            .vertices
+            .iter_mut()
+            .zip([[0.0, 1.0], [1.0, 1.0], [0.5, 0.0]])
+        {
+            vertex.uv0 = uv;
+            vertex.tangent = [0.0; 4];
+        }
+        let reconstructed = capture(&scene);
+
+        // Put the caster on the light's ray without covering the view's centre.
+        let mut caster = scene.draws[0].clone();
+        caster.transform = Mat4::from_translation(sun) * Mat4::from_scale(Vec3::splat(0.14));
+        caster.lit = false;
+        scene.draws.push(caster);
+        set_tangent(&mut scene, [0.0, -1.0, 0.0, 1.0]);
+        let blocked = capture(&scene);
+        crate::metal::set_enabled(false);
+        assert!(
+            wide > narrow.saturating_add(8),
+            "{wide} on the broad axis, {narrow} on the narrow axis"
+        );
+        assert!(
+            reconstructed.abs_diff(wide) < 5,
+            "{reconstructed} with a reconstructed tangent, {wide} with an authored tangent"
+        );
+        assert!(blocked < wide / 3, "{blocked} behind blocker, {wide} in sun");
+    }
+
+    #[test]
     fn a_local_probe_projects_its_cube_from_the_original_capture_position() {
         let Ok(gpu) = headless() else {
             eprintln!("probe projection test skipped: no headless GPU");
@@ -8283,6 +8534,55 @@ mod tests {
     }
 
     #[test]
+    fn skin_shading_uses_the_equipment_mask_and_softens_only_lit_skin() {
+        let Ok(gpu) = headless() else { return };
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        renderer.skin_shading = true;
+        let mut scene = triangle_scene(true);
+        scene.draws[0].lit = true;
+        for vertex in &mut scene.draws[0].vertices {
+            vertex.normal = [-1.0, 0.0, 0.0];
+        }
+        scene.lighting.probe = Some([Mat4::ZERO; 3]);
+        scene.lighting.sun_to = Vec3::new(0.13, 0.0, 1.0).normalize();
+        scene.lighting.char_sun_color = Vec3::splat(0.8);
+        let mask = scene.textures.len();
+        scene.textures.push(Texture {
+            name: "mixed equipment skin mask".into(),
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 0],
+            compressed: None,
+        });
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
+        let capture = |renderer: &Renderer, scene: &Scene| {
+            let uploaded = renderer.upload(&gpu, scene);
+            renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 64, 64)
+                .unwrap()
+                .get_pixel(32, 32)
+                .0
+        };
+        let garment = capture(&renderer, &scene);
+        scene.equipment_skin_masks.insert("test".into(), mask);
+        assert_eq!(capture(&renderer, &scene), garment);
+        scene.textures[mask].rgba[3] = 255;
+        let skin = capture(&renderer, &scene);
+        assert!(
+            skin[0].saturating_sub(garment[0]) > 6 && skin[0] > skin[1],
+            "{skin:?}, {garment:?}"
+        );
+        scene.draws[0].surface = Surface::SkinWrinkle;
+        scene.equipment_skin_masks.clear();
+        assert_eq!(capture(&renderer, &scene), skin);
+        scene.lighting.char_sun_color = Vec3::ZERO;
+        assert_eq!(capture(&renderer, &scene), garment, "skin emits no light in darkness");
+        renderer.skin_shading = false;
+        scene.lighting.char_sun_color = Vec3::splat(0.8);
+        assert_eq!(capture(&renderer, &scene), garment);
+    }
+
+    #[test]
     fn empty_scene_renders_background() {
         let Some(image) = render(&Scene::new(fallback_textures(), Vec::new())) else {
             return;
@@ -9177,6 +9477,7 @@ mod tests {
                 normal: true,
                 specular: true,
                 emissive: false,
+                skin: 0,
                 terrain: None,
                 remote: None,
                 light_tag: 0,
@@ -9190,9 +9491,12 @@ mod tests {
                 probe_blended_sh: [[[0.0; 4]; 4]; 3],
                 no_receive_shadow: false,
                 relief: 0.0,
+                metal: [1.0, 0.0, 0.62, 0.25],
+                cloth_sheen: [0.0; 4],
             },
         );
         assert_eq!(both.ids, [7, 0, 1, 1]);
+        assert_eq!(both.metal, [1.0, 0.0, 0.62, 0.25]);
         assert_eq!(both.probe[3], 0.0, "a receiver samples the sun's maps");
         let unshadowed = object_uniform(
             Mat4::IDENTITY,
