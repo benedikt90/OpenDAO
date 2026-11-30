@@ -932,9 +932,11 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
     var sun_glint = vec3<f32>(0.0);
     if (has_spec) {
         view = normalize(eye);
-        let sun = normalize(camera.sun_to.xyz);
-        if (dot(n, sun) >= 0.0) {
-            sun_glint = camera.sun_color.rgb * metal_glint(n, view, sun, exponent, grain);
+        if (any(camera.sun_color.rgb != vec3<f32>(0.0))) {
+            let sun = normalize(camera.sun_to.xyz);
+            if (dot(n, sun) >= 0.0) {
+                sun_glint = camera.sun_color.rgb * metal_glint(n, view, sun, exponent, grain);
+            }
         }
     }
     var best = array<vec3<f32>, MAX_STATIC_LIGHTS>();
@@ -958,7 +960,8 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
             if (d2 >= radius * radius) { continue; }
             let d = sqrt(d2);
             let l = to / max(d, 0.001);
-            let ndl = max(dot(nn, l), 0.0);
+            let ndl = dot(nn, l);
+            if (ndl <= 0.0) { continue; }
             let attenuation = cos(1.5707964 * d / radius);
             let light = camera.point_color[i].rgb * (ndl * attenuation * attenuation);
             let size = light.r + light.g + light.b;
@@ -966,13 +969,15 @@ fn room_lights(f: VertexOut, n: vec3<f32>, mask: vec4<f32>, s: f32, lm_alpha: f3
             if (size <= 0.0) { continue; }
             let visibility = local_visibility(i, f.world);
             var glint = vec3<f32>(0.0);
-            if (has_spec && dot(n, l) >= 0.0) {
+            if (has_spec) {
                 var glint_vis = visibility;
                 if (grain.w > 0.0 && object.probe.w > 0.5 && object.flags.x < 0.5) {
                     glint_vis = material_local_visibility(i, f.world);
                 }
-                glint = camera.point_color[i].rgb * (POINT_LIGHT_GAIN * attenuation * attenuation)
-                    * metal_glint(n, view, l, exponent, grain) * glint_vis;
+                if (glint_vis > 0.0) {
+                    glint = camera.point_color[i].rgb * (POINT_LIGHT_GAIN * attenuation * attenuation)
+                        * metal_glint(n, view, l, exponent, grain) * glint_vis;
+                }
             }
             if ((u32(camera.point_color[i].w + 0.5) & 2u) != 0u) {
                 if (indexed) {
@@ -1745,6 +1750,43 @@ fn skin_lighting(f: VertexOut, n: vec3<f32>, color: vec3<f32>, mask: vec4<f32>, 
     return lit;
 }
 
+struct BakedActorShadows {
+    reach: f32,
+    contact: f32,
+}
+
+// Both approximations have bounded support on horizontal receivers. Reject other heights
+// before evaluating either footprint, and share the walk over actors where both are in use.
+fn baked_actor_shadows(f: VertexOut, projected: bool) -> BakedActorShadows {
+    let casts = projected && f.normal.z > 0.7 && object.probe.w <= 0.5;
+    let contacts = camera.local_shadow_soft.z > 0.5 && abs(f.normal.z) > 0.7
+        && (object.probe.w < 0.5 || camera.local_shadow_soft.z < 1.5);
+    var result = BakedActorShadows(0.0, 0.0);
+    if (!casts && !contacts) { return result; }
+    for (var i = 0u; i < 16u; i++) {
+        let foot = camera.actor_contacts[i];
+        if (foot.w <= 0.0) { break; }
+        let height = abs(f.world.z - foot.z);
+        if (height >= 0.18) { continue; }
+        let offset = f.world.xy - foot.xy;
+        if (casts) {
+            let projected = 1.6 * camera.actor_shadow_projection[i].xy;
+            let radius = max(1.0, foot.w * 2.5);
+            let fraction = clamp(dot(offset, projected) / max(dot(projected, projected), 1e-4), 0.0, 1.0);
+            let horizontal = length(offset - fraction * projected);
+            let floor = 1.0 - smoothstep(0.04, 0.18, height);
+            result.reach = max(result.reach, floor * (1.0 - smoothstep(radius * 0.65, radius, horizontal)));
+        }
+        if (contacts && height < 0.10) {
+            let radial = length(offset);
+            let shape = (1.0 - smoothstep(foot.w * 0.35, foot.w, radial))
+                * (1.0 - smoothstep(0.025, 0.10, height));
+            result.contact = max(result.contact, shape);
+        }
+    }
+    return result;
+}
+
 @fragment
 fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
     let surface = object.ids.y & 255u;
@@ -1780,7 +1822,8 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
     if (surface == SURFACE_WATER) {
         return water(f);
     }
-    if (object.flags.z == 5.0) {
+    // Preserve early depth rejection on the solid pipeline. Only ground-cover cards can fade here.
+    if (ALPHA_TEST && object.flags.z == 5.0) {
         let distance = length(f.world - camera.eye.xyz);
         let off = smoothstep(23.0, 36.0, distance);
         // Use the same ordered coverage as vegetation cards, with a far fade for short grass.
@@ -1874,36 +1917,32 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         // K of the shadow only. The baked mask already holds the sun's shade, so the shadow is not
         // applied to the ambient.
         let indoor = camera.shadow_params.x > 1.5;
+        let projected = camera.shadow_params.x > 2.5;
+        let actor = baked_actor_shadows(f, projected);
+        let contact = actor.contact;
         var visibility = 1.0;
-        if (indoor || ndl > 0.0) {
-            visibility = sun_visibility(f.world);
-        }
-        // Approximate local indirect occlusion on the baked component near the focus.
-        var s = max(visibility, 1.0 - clamp(10.0 * ndl, 0.0, 1.0));
-        var baked_visibility = s;
-        if (camera.shadow_params.x > 2.5) {
-            var reach = 0.0;
-            if (f.normal.z > 0.7) {
-                for (var i = 0u; i < 16u; i++) {
-                    let actor = camera.actor_contacts[i];
-                    if (actor.w <= 0.0) { break; }
-                    let offset = f.world.xy - actor.xy;
-                    let projected = 1.6 * camera.actor_shadow_projection[i].xy;
-                    let fraction = clamp(dot(offset, projected) / max(dot(projected, projected), 1e-4), 0.0, 1.0);
-                    let horizontal = length(offset - fraction * projected);
-                    let radius = max(1.0, actor.w * 2.5);
-                    let floor = 1.0 - smoothstep(0.04, 0.18, abs(f.world.z - actor.z));
-                    reach = max(reach, floor * (1.0 - smoothstep(radius * 0.65, radius, horizontal)));
-                }
+        var s = 1.0;
+        var baked_visibility = 1.0;
+        if (!indoor) {
+            if (ndl > 0.0) {
+                visibility = sun_visibility(f.world);
             }
-            baked_visibility = mix(1.0, visibility, 0.8 * reach);
-            s = 1.0;
-        } else if (indoor) {
+            s = max(visibility, 1.0 - clamp(10.0 * ndl, 0.0, 1.0));
+            baked_visibility = s;
+        } else if (projected) {
+            // Outside both footprints the shadow map cannot affect lighting.
+            if (actor.reach > 0.0 || contact > 0.0) {
+                visibility = sun_visibility(f.world);
+                baked_visibility = mix(1.0, visibility, 0.8 * actor.reach);
+            }
+        } else {
             let distance_to_focus = distance(f.world, camera.interior_shadow_light.xyz);
             let reach = 1.0 - smoothstep(camera.interior_shadow_light.w * 0.6,
                                           camera.interior_shadow_light.w, distance_to_focus);
-            baked_visibility = mix(1.0, visibility, 0.6 * reach);
-            s = 1.0;
+            if (reach > 0.0) {
+                visibility = sun_visibility(f.world);
+                baked_visibility = mix(1.0, visibility, 0.6 * reach);
+            }
         }
         let w = 1.0 - camera.shadow_params.y * (1.0 - baked_visibility);
         // `terrain1.psh` multiplies the sun and static-light sum by the atlas alpha twice (pass 646: `mul r2.xyz, r2, r3.w`
@@ -1938,15 +1977,19 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             dyn_light = f.vertex_static * (sun_mask * s) + f.vertex_dynamic;
             // Keep terrain's authored per-vertex light interpolation; only remove the selected
             // light's interpolated share where its own point-light map finds a blocker.
-            if (camera.local_shadow_info.x >= 0.0) {
+            if (camera.local_shadow_info.x >= 0.0 && any(f.terrain_local0 != vec3<f32>(0.0))) {
                 let i = u32(camera.local_shadow_info.x);
                 let scale = select(1.0, sun_mask * s, (u32(camera.point_color[i].w + 0.5) & 2u) != 0u);
-                dyn_light -= f.terrain_local0 * scale * (1.0 - local_visibility(i, f.world));
+                if (scale != 0.0) {
+                    dyn_light -= f.terrain_local0 * scale * (1.0 - local_visibility(i, f.world));
+                }
             }
-            if (camera.local_shadow_info.y >= 0.0) {
+            if (camera.local_shadow_info.y >= 0.0 && any(f.terrain_local1 != vec3<f32>(0.0))) {
                 let i = u32(camera.local_shadow_info.y);
                 let scale = select(1.0, sun_mask * s, (u32(camera.point_color[i].w + 0.5) & 2u) != 0u);
-                dyn_light -= f.terrain_local1 * scale * (1.0 - local_visibility(i, f.world));
+                if (scale != 0.0) {
+                    dyn_light -= f.terrain_local1 * scale * (1.0 - local_visibility(i, f.world));
+                }
             }
         }
         let baked = decode(lm.rgb);
@@ -1954,22 +1997,6 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         if (camera.lightmap.y > 0.5 && (is_terrain || object.ids.z == 1u)) {
             let tangent_detail = n - normalize(f.normal + vec3<f32>(0.0, 0.0, 1e-12));
             baked_response = clamp(baked_normal_response(f.world, tangent_detail, baked), 0.55, 1.45);
-        }
-        // Bounded contact approximation for actors over baked-lit horizontal receivers. It
-        // modulates the baked and ambient components, leaving direct-light shadows independent.
-        var contact = 0.0;
-        if (camera.local_shadow_soft.z > 0.5 && camera.actor_contacts[0].w > 0.0 && (object.probe.w < 0.5 || camera.local_shadow_soft.z < 1.5) && abs(f.normal.z) > 0.7) {
-            for (var i = 0u; i < 16u; i++) {
-                let foot = camera.actor_contacts[i];
-                if (foot.w <= 0.0) { break; }
-                {
-                    let height = abs(f.world.z - foot.z);
-                    let radial = length(f.world.xy - foot.xy);
-                    let shape = (1.0 - smoothstep(foot.w * 0.35, foot.w, radial))
-                        * (1.0 - smoothstep(0.025, 0.10, height));
-                    contact = max(contact, shape);
-                }
-            }
         }
         // The posed projection supplies the broad silhouette; keep the footprint only as
         // a small contact cue where the feet meet the floor.
