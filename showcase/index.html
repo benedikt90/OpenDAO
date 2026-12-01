@@ -1,12 +1,141 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>OpenDAO renderer comparison</title>
-<style>body{font:16px system-ui,sans-serif;max-width:1800px;margin:2rem auto;padding:0 1rem;background:#17191d;color:#eee}a{color:#a9cef6}h1{margin-bottom:.3em}p{line-height:1.5}.row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}.row figure{margin:0}.row img{width:100%;height:auto;display:block}.row figcaption{padding:.5em 0;color:#ddd}section{margin:3rem 0}small{color:#bbb}@media(max-width:700px){.row{grid-template-columns:1fr}}</style>
-<h1>Original and Rust renderer — working revision</h1><p>Eight scenes captured at 2560 × 1440. The original ran through Wine; Rust off and on use the same executable, replay and base settings. <a href="README.md">Read the scene notes, settings and limitations</a> · <a href="SHA256SUMS">Image checksums</a> · <a href="performance/index.html">Frame timings</a>.</p>
-<section><h2>Gnawed Noble Tavern</h2><p>Intervened save; matched world camera. <a href="compare.html?scene=indoor-tavern">Toggle Rust off/on at full size</a>.</p><div class="row"><figure><a href="indoor-tavern/original.jpg"><img src="indoor-tavern/original.jpg" alt="Gnawed Noble Tavern: Original · Wine" loading="lazy"></a><figcaption>Original · Wine</figcaption></figure><figure><a href="indoor-tavern/rust-off.png"><img src="indoor-tavern/rust-off.png" alt="Gnawed Noble Tavern: Rust · enhancements off" loading="lazy"></a><figcaption>Rust · enhancements off</figcaption></figure><figure><a href="indoor-tavern/rust-on.png"><img src="indoor-tavern/rust-on.png" alt="Gnawed Noble Tavern: Rust · enhancements on" loading="lazy"></a><figcaption>Rust · enhancements on</figcaption></figure></div></section>
-<section><h2>Orzammar palace</h2><p>Matched world camera; different actor shadows and brightness. <a href="compare.html?scene=indoor-palace">Toggle Rust off/on at full size</a>.</p><div class="row"><figure><a href="indoor-palace/original.jpg"><img src="indoor-palace/original.jpg" alt="Orzammar palace: Original · Wine" loading="lazy"></a><figcaption>Original · Wine</figcaption></figure><figure><a href="indoor-palace/rust-off.png"><img src="indoor-palace/rust-off.png" alt="Orzammar palace: Rust · enhancements off" loading="lazy"></a><figcaption>Rust · enhancements off</figcaption></figure><figure><a href="indoor-palace/rust-on.png"><img src="indoor-palace/rust-on.png" alt="Orzammar palace: Rust · enhancements on" loading="lazy"></a><figcaption>Rust · enhancements on</figcaption></figure></div></section>
-<section><h2>Dalish camp</h2><p>Matched world camera; characters and animation phases differ. <a href="compare.html?scene=outdoor-dalish">Toggle Rust off/on at full size</a>.</p><div class="row"><figure><a href="outdoor-dalish/original.jpg"><img src="outdoor-dalish/original.jpg" alt="Dalish camp: Original · Wine" loading="lazy"></a><figcaption>Original · Wine</figcaption></figure><figure><a href="outdoor-dalish/rust-off.png"><img src="outdoor-dalish/rust-off.png" alt="Dalish camp: Rust · enhancements off" loading="lazy"></a><figcaption>Rust · enhancements off</figcaption></figure><figure><a href="outdoor-dalish/rust-on.png"><img src="outdoor-dalish/rust-on.png" alt="Dalish camp: Rust · enhancements on" loading="lazy"></a><figcaption>Rust · enhancements on</figcaption></figure></div></section>
-<section><h2>Flemeth’s hut</h2><p>After combat: the dragon is grounded in both views; the surrounding scene still differs. <a href="compare.html?scene=outdoor-flemeth">Toggle Rust off/on at full size</a>.</p><div class="row"><figure><a href="outdoor-flemeth/original.jpg"><img src="outdoor-flemeth/original.jpg" alt="Flemeth’s hut: Original · Wine" loading="lazy"></a><figcaption>Original · Wine</figcaption></figure><figure><a href="outdoor-flemeth/rust-off.png"><img src="outdoor-flemeth/rust-off.png" alt="Flemeth’s hut: Rust · enhancements off" loading="lazy"></a><figcaption>Rust · enhancements off</figcaption></figure><figure><a href="outdoor-flemeth/rust-on.png"><img src="outdoor-flemeth/rust-on.png" alt="Flemeth’s hut: Rust · enhancements on" loading="lazy"></a><figcaption>Rust · enhancements on</figcaption></figure></div></section>
-<section><h2>Eamon’s dialogue</h2><p>Same reply choices; the conversation cameras, actor positions and interface scaling differ. <a href="compare.html?scene=dialogue-eamon">Toggle Rust off/on at full size</a>.</p><div class="row"><figure><a href="dialogue-eamon/original.jpg"><img src="dialogue-eamon/original.jpg" alt="Eamon’s dialogue: Original · Wine" loading="lazy"></a><figcaption>Original · Wine</figcaption></figure><figure><a href="dialogue-eamon/rust-off.png"><img src="dialogue-eamon/rust-off.png" alt="Eamon’s dialogue: Rust · enhancements off" loading="lazy"></a><figcaption>Rust · enhancements off</figcaption></figure><figure><a href="dialogue-eamon/rust-on.png"><img src="dialogue-eamon/rust-on.png" alt="Eamon’s dialogue: Rust · enhancements on" loading="lazy"></a><figcaption>Rust · enhancements on</figcaption></figure></div></section>
-<section><h2>Loghain at camp</h2><p>Ordinary follower interaction; framing and interface scaling differ. <a href="compare.html?scene=dialogue-loghain">Toggle Rust off/on at full size</a>.</p><div class="row"><figure><a href="dialogue-loghain/original.jpg"><img src="dialogue-loghain/original.jpg" alt="Loghain at camp: Original · Wine" loading="lazy"></a><figcaption>Original · Wine</figcaption></figure><figure><a href="dialogue-loghain/rust-off.png"><img src="dialogue-loghain/rust-off.png" alt="Loghain at camp: Rust · enhancements off" loading="lazy"></a><figcaption>Rust · enhancements off</figcaption></figure><figure><a href="dialogue-loghain/rust-on.png"><img src="dialogue-loghain/rust-on.png" alt="Loghain at camp: Rust · enhancements on" loading="lazy"></a><figcaption>Rust · enhancements on</figcaption></figure></div></section>
-<section><h2>Caladrius confrontation</h2><p>Normal door and dialogue path, then combat in the warehouse; Caladrius is active but not clearly identifiable in this frame. <a href="compare.html?scene=combat-slavers">Toggle Rust off/on at full size</a>.</p><div class="row"><figure><a href="combat-slavers/original.jpg"><img src="combat-slavers/original.jpg" alt="Caladrius confrontation: Original · Wine" loading="lazy"></a><figcaption>Original · Wine</figcaption></figure><figure><a href="combat-slavers/rust-off.png"><img src="combat-slavers/rust-off.png" alt="Caladrius confrontation: Rust · enhancements off" loading="lazy"></a><figcaption>Rust · enhancements off</figcaption></figure><figure><a href="combat-slavers/rust-on.png"><img src="combat-slavers/rust-on.png" alt="Caladrius confrontation: Rust · enhancements on" loading="lazy"></a><figcaption>Rust · enhancements on</figcaption></figure></div></section>
-<section><h2>Staged dock encounter</h2><p>Synthetic grafted enemy in an intervened save. Camera was measured after the original frame; spell and combat timing differ. <a href="compare.html?scene=combat-docks-staged">Toggle Rust off/on at full size</a>.</p><div class="row"><figure><a href="combat-docks-staged/original.jpg"><img src="combat-docks-staged/original.jpg" alt="Staged dock encounter: Original · Wine" loading="lazy"></a><figcaption>Original · Wine</figcaption></figure><figure><a href="combat-docks-staged/rust-off.png"><img src="combat-docks-staged/rust-off.png" alt="Staged dock encounter: Rust · enhancements off" loading="lazy"></a><figcaption>Rust · enhancements off</figcaption></figure><figure><a href="combat-docks-staged/rust-on.png"><img src="combat-docks-staged/rust-on.png" alt="Staged dock encounter: Rust · enhancements on" loading="lazy"></a><figcaption>Rust · enhancements on</figcaption></figure></div></section>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenDAO showcase</title>
+<style>
+:root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #17191d; color: #f4f0e9; }
+body { max-width: 1440px; margin: auto; padding: 2rem clamp(1rem, 4vw, 3rem) 3rem; }
+a { color: #a9cef6; }
+h1 { font-size: clamp(2rem, 6vw, 3.5rem); margin: 1.6rem 0 .4rem; }
+h2 { font-size: clamp(1.4rem, 3.5vw, 2rem); margin: 0 0 .5rem; }
+h3 { margin: .6rem 0 .35rem; }
+nav, p, figcaption { line-height: 1.5; }
+p { max-width: 78ch; margin: .4rem 0 1rem; color: #dfdbd2; }
+nav { display: flex; flex-wrap: wrap; gap: .65rem 1.2rem; }
+section { margin-top: 2.6rem; border-top: 1px solid #48494a; padding-top: 1.5rem; }
+figure { margin: 0; min-width: 0; }
+figcaption { margin-top: .45rem; }
+img, video { display: block; width: 100%; height: auto; border-radius: .3rem; background: #222426; }
+.pair, .tiles { display: grid; gap: 1rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.audio { display: grid; gap: 1rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+audio { width: 100%; margin-top: .3rem; }
+.audio label { display: block; }
+@media (max-width: 650px) { .pair, .tiles, .audio { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+<nav aria-label="Showcase links"><a href="../README.md">OpenDAO README</a>
+<a href="wine.html#archive">Wine comparison archive</a><a href="performance/index.html">Frame timings</a>
+<a href="current/README.md">Capture notes</a></nav>
+<h1>OpenDAO showcase</h1>
+<p>Current in-game captures and matched comparisons. Open an image to inspect it at full size.</p>
+<nav aria-label="On this page"><a href="#shallows">Water</a><a href="#ground-cover">Outdoor detail</a>
+<a href="#relief">Materials</a><a href="#acoustics">Room acoustics</a><a href="#gameplay">Gameplay</a></nav>
+</header>
+<main>
+<section id="shallows">
+<h2>Depth-aware shallows</h2>
+<p>Redcliffe’s lakebed shows through near the bank, then fades into deeper water. Wind-driven ripples cross the surface. Only EnhancedWater changes in this pair.</p>
+<div class="pair">
+<figure><a href="current/shallows-off.jpg"><img src="current/shallows-off.jpg" alt="Depth-aware shallows — Enhanced water off" loading="lazy"></a><figcaption>Enhanced water off</figcaption></figure>
+<figure><a href="current/shallows-on.jpg"><img src="current/shallows-on.jpg" alt="Depth-aware shallows — Enhanced water on" loading="lazy"></a><figcaption>Enhanced water on</figcaption></figure>
+</div>
+</section>
+<section id="harbor">
+<h2>Live boat reflections</h2>
+<p>The ship in the background and the nearby hull appear in the water. Both views use enhanced water. Only LiveWaterReflections changes.</p>
+<div class="pair">
+<figure><a href="current/harbor-off.jpg"><img src="current/harbor-off.jpg" alt="Live boat reflections — Live reflections off" loading="lazy"></a><figcaption>Live reflections off</figcaption></figure>
+<figure><a href="current/harbor-on.jpg"><img src="current/harbor-on.jpg" alt="Live boat reflections — Live reflections on" loading="lazy"></a><figcaption>Live reflections on</figcaption></figure>
+</div>
+</section>
+<section id="ground-cover">
+<h2>Ground cover beside the road</h2>
+<p>Lothering’s roadside gains grass and ferns along suitable ground. The central travel route is kept clear. Placement considers terrain, slope, and shelter.</p>
+<div class="pair">
+<figure><a href="current/ground-cover-off.jpg"><img src="current/ground-cover-off.jpg" alt="Ground cover beside the road — Ambient detail off" loading="lazy"></a><figcaption>Ambient detail off</figcaption></figure>
+<figure><a href="current/ground-cover-on.jpg"><img src="current/ground-cover-on.jpg" alt="Ground cover beside the road — Ambient detail on" loading="lazy"></a><figcaption>Ambient detail on</figcaption></figure>
+</div>
+</section>
+<section id="wind">
+<h2>Shared outdoor wind</h2>
+<p>Matched Dalish camp replays. Watch the canopy and low vegetation. Gusts also move exposed leaves, ambient smoke, and ground mist. With AmbientDetail enabled, the same system drives procedural vegetation and loose leaves. Habitat, weather, and shelter govern where those effects and insects appear.</p>
+<div class="pair">
+<figure><video controls muted playsinline preload="none" poster="current/wind-off.jpg" aria-label="Ambient wind off"><source src="current/wind-off.mp4" type="video/mp4"></video><figcaption>Ambient wind off</figcaption></figure>
+<figure><video controls muted playsinline preload="none" poster="current/wind-on.jpg" aria-label="Ambient wind on"><source src="current/wind-on.mp4" type="video/mp4"></video><figcaption>Ambient wind on</figcaption></figure>
+</div>
+</section>
+<section id="relief">
+<h2>Relief on Lothering cobblestones</h2>
+<p>Look across the joints at a shallow angle. TerrainRelief adds apparent depth to the road surface. MaterialRelief supports other eligible opaque materials with authored height maps. Both flags are toggled here.</p>
+<div class="pair">
+<figure><a href="current/relief-off.jpg"><img src="current/relief-off.jpg" alt="Relief on Lothering cobblestones — Relief off" loading="lazy"></a><figcaption>Relief off</figcaption></figure>
+<figure><a href="current/relief-on.jpg"><img src="current/relief-on.jpg" alt="Relief on Lothering cobblestones — Relief on" loading="lazy"></a><figcaption>Relief on</figcaption></figure>
+</div>
+</section>
+<section id="wetness">
+<h2>Wet stone under a light</h2>
+<p>A forced-rain diagnostic isolates wetness on the same road. The engine uses authored rain during play and checks shelter before wetting surfaces. The diagnostic makes the material response easy to see.</p>
+<div class="pair">
+<figure><a href="current/wetness-off.jpg"><img src="current/wetness-off.jpg" alt="Wet stone under a light — Dry reference" loading="lazy"></a><figcaption>Dry reference</figcaption></figure>
+<figure><a href="current/wetness-on.jpg"><img src="current/wetness-on.jpg" alt="Wet stone under a light — Forced rain diagnostic" loading="lazy"></a><figcaption>Forced rain diagnostic</figcaption></figure>
+</div>
+</section>
+<section id="mirror">
+<h2>The Eluvian’s reflection</h2>
+<p>A fixed view in the Dalish ruins shows the far arch reflected in the glass. Only MaterialReflections changes. The same option also adjusts material highlights and projection of indoor reflection probes.</p>
+<div class="pair">
+<figure><a href="current/mirror-off.jpg"><img src="current/mirror-off.jpg" alt="The Eluvian’s reflection — Material reflections off" loading="lazy"></a><figcaption>Material reflections off</figcaption></figure>
+<figure><a href="current/mirror-on.jpg"><img src="current/mirror-on.jpg" alt="The Eluvian’s reflection — Material reflections on" loading="lazy"></a><figcaption>Material reflections on</figcaption></figure>
+</div>
+</section>
+<section id="skin">
+<h2>Character skin in close-up</h2>
+<p>SkinShading changes the way light spreads through skin and adds a fine surface response. Look at the cheeks and forehead at full image size.</p>
+<div class="pair">
+<figure><a href="current/skin-off.jpg"><img src="current/skin-off.jpg" alt="Character skin in close-up — Skin shading off" loading="lazy"></a><figcaption>Skin shading off</figcaption></figure>
+<figure><a href="current/skin-on.jpg"><img src="current/skin-on.jpg" alt="Character skin in close-up — Skin shading on" loading="lazy"></a><figcaption>Skin shading on</figcaption></figure>
+</div>
+</section>
+<section id="cloth">
+<h2>Cloth sheen</h2>
+<p>A grazing sheen for eligible fabric, modulated by the material mask and lighting. Earlier controlled rendering of a shipped model.</p>
+<div class="pair">
+<figure><a href="current/cloth-off.png"><img src="current/cloth-off.png" alt="Cloth sheen — Shading off" loading="lazy"></a><figcaption>Shading off</figcaption></figure>
+<figure><a href="current/cloth-on.png"><img src="current/cloth-on.png" alt="Cloth sheen — Shading on" loading="lazy"></a><figcaption>Shading on</figcaption></figure>
+</div>
+</section>
+<section id="metal">
+<h2>Brushed metal</h2>
+<p>Direction-dependent highlights on eligible metal surfaces. Material masks protect areas such as the grip. Earlier controlled rendering of a shipped model.</p>
+<div class="pair">
+<figure><a href="current/metal-off.png"><img src="current/metal-off.png" alt="Brushed metal — Shading off" loading="lazy"></a><figcaption>Shading off</figcaption></figure>
+<figure><a href="current/metal-on.png"><img src="current/metal-on.png" alt="Brushed metal — Shading on" loading="lazy"></a><figcaption>Shading on</figcaption></figure>
+</div>
+</section>
+<section id="acoustics">
+<h2>Room acoustics</h2>
+<p>Listen to the same footstep replay with the game’s authored preset and with dynamic room acoustics. The optional mode uses room dimensions and nearby surface materials to change the early reflections and decay. Music is disabled in these clips.</p>
+<div class="audio">
+<div><h3>Dust Town home</h3><label>Authored room preset<audio controls preload="none" src="current/home-off.mp3" aria-label="Dust Town home — Authored room preset"></audio></label>
+<label>Dynamic room acoustics<audio controls preload="none" src="current/home-on.mp3" aria-label="Dust Town home — Dynamic room acoustics"></audio></label></div>
+<div><h3>Circle Tower</h3><label>Authored room preset<audio controls preload="none" src="current/tower-off.mp3" aria-label="Circle Tower — Authored room preset"></audio></label>
+<label>Dynamic room acoustics<audio controls preload="none" src="current/tower-on.mp3" aria-label="Circle Tower — Dynamic room acoustics"></audio></label></div>
+</div>
+</section>
+<section id="gameplay">
+<h2>Scenes from the current build</h2>
+<p>Interior, outdoor, dialogue, and performance overlay captures.</p>
+<div class="tiles">
+<figure><a href="current/tavern.jpg"><img src="current/tavern.jpg" alt="Gnawed Noble Tavern" loading="lazy"></a><figcaption>Gnawed Noble Tavern. Updated interior lighting and posed character shadows.</figcaption></figure>
+<figure><a href="current/dalish.jpg"><img src="current/dalish.jpg" alt="Dalish camp" loading="lazy"></a><figcaption>Dalish camp. Updated outdoor lighting, foliage, and ground cover.</figcaption></figure>
+<figure><a href="current/eamon.jpg"><img src="current/eamon.jpg" alt="Eamon’s dialogue" loading="lazy"></a><figcaption>Eamon’s dialogue. A fresh capture of the conversation, with its authored camera and replies.</figcaption></figure>
+<figure><a href="current/stats.jpg"><img src="current/stats.jpg" alt="In-game performance overlay" loading="lazy"></a><figcaption>In-game performance overlay. Press F3 to toggle the overlay. It reports frame rate, frame time, and CPU frame time and scene draw counts.</figcaption></figure>
+</div>
+</section>
+</main>
+</body>
 </html>

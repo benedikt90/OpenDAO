@@ -1,6 +1,10 @@
-# Renderer comparison showcase
+# OpenDAO showcase
 
-Open [the gallery](index.html) in a browser. Eight scenes compare the original game running through Wine with the Rust renderer's enhancements off and on. Each image was captured at 2560 × 1440; click it for full resolution. The gallery also provides an off/on toggle. A separately captured `rust-on-repeat.png` is included for each scene as a repeat control. [Image checksums](SHA256SUMS) cover all 32 images.
+The [current gallery](index.html) shows fresh gameplay captures, material and outdoor comparisons, wind in motion, and examples of room acoustics. [Capture notes and cases](current/README.md)
+
+## Earlier renderer comparison
+
+Open [the archived 2K gallery](wine.html#archive) in a browser. Eight scenes compare the original game running through Wine with the Rust renderer's enhancements off and on. Each image was captured at 2560 × 1440; click it for full resolution. The gallery also provides an off/on toggle. A separately captured `rust-on-repeat.png` is included for each scene as a repeat control. [Image checksums](SHA256SUMS) cover all 32 images.
 
 These captures document an earlier working revision. This package contains source code and does not distribute an executable. The Rust captures used executable SHA-256 `0cd2d8d13e1ccbef668c011c71eb71c4035ccf60e8e4377db0515886e1f3b969`. The original was GOG `DAOrigins.exe` through Wine on Apple M1 Max. The original Wine run retained the highest texture and detail options, 16× anisotropy, trilinear filtering, shadows, frame-buffer effects and requested 4× antialiasing; the actual original multisample state was not independently measured. The Rust runs requested 8× MSAA and used 4×, with 16× anisotropy and shared graphics settings. Off/on changes multiple optional enhancements together; it is not a single-effect test.
 
