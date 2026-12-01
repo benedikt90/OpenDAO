@@ -68,7 +68,7 @@ pub const DEFAULTS: &[(&str, f64)] = &[
     // Index into SCREEN_RESOLUTIONS: 1024 x 768, the window's size
     ("ScreenResIndex", 1.0),
     // The exe's fresh-profile defaults (the registration `0x5e7dd0`, pass 796): UseVSync 0, Gamma 0.5, TexturePack 1,
-    // EnableFrameBufferEffects 1, GraphicsDetailLevel 3, ForceLowSettings 0. The Whisky user's saved ini holds 0 / 0 / 1
+    // EnableFrameBufferEffects 1, GraphicsDetailLevel 3, ForceLowSettings 0. A retail install's saved ini holds 0 / 0 / 1
     // for the pack, the effects and the detail; a saved value (the ini, the config file) wins here as it does in the exe.
     // The full screen default is NOT the exe's (1): a fresh profile starts windowed on this Mac.
     ("VideoOptions.UseVSync", 0.0),

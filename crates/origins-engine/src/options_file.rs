@@ -235,7 +235,7 @@ pub fn saved_difficulty() -> Option<i32> {
         .map(|n| n.round() as i32)
 }
 
-/// The graphics detail level: the exe's fresh-profile default is 3 (registration `0x5e7dd0`; the Whisky user's saved ini
+/// The graphics detail level: the exe's fresh-profile default is 3 (registration `0x5e7dd0`; a retail install's saved ini
 /// holds 1 and wins). `ForceLowSettings` forces the lowest level, 1 (GUESSED: the exe's reader of the switch is at
 /// `0x5e18d5` and its effect was read as "low settings", not decoded further).
 pub fn saved_graphics_detail() -> i32 {
