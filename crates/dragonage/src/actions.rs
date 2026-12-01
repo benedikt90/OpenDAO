@@ -687,6 +687,28 @@ impl World {
         true
     }
 
+    /// A manual ability supersedes an approach and any waiting orders. A swing or cast
+    /// that has already started keeps its resolution and the new ability follows it.
+    pub(crate) fn add_player_ability_command(&mut self, owner: ObjectId, command: &Handle) {
+        let (interrupt, release_melee) = self.running_command(owner).map_or((false, false), |head| {
+            let head = head.borrow();
+            if head.is_static {
+                return (false, false);
+            }
+            match head.body {
+                Body::Attack { .. } => (!head.run.swung, !head.run.swung),
+                Body::Ability(_) => (head.run.phase == 0, false),
+                Body::Walk { .. } | Body::Use { .. } => (true, false),
+                _ => (false, false),
+            }
+        });
+        self.clear_commands(owner, interrupt);
+        if release_melee {
+            self.melee_release(owner);
+        }
+        self.add_command(owner, command, true, true, None);
+    }
+
     /// The save already started this command and delivered COMMAND_PENDING.
     pub(crate) fn restore_running_command(&mut self, owner: ObjectId, command: &Handle) {
         self.actions
@@ -1017,7 +1039,10 @@ impl World {
     /// The lock mask of `id`: the OR of the `Flags` of its effects (`rules::effects::LOCK_MOVE`), and move and attack
     /// while a knockback's one-shot plays (the table's knockback flags are 3, the port's stagger is its own timer).
     pub fn lock_mask(&self, id: ObjectId) -> i32 {
-        let staggered = if self.actions.staggered.contains_key(&id) {
+        let staggered = if self.actions.staggered.contains_key(&id)
+            || self.activity_animation(id).is_some()
+            || self.creature_dormant(id)
+        {
             crate::rules::effects::LOCK_MOVE | crate::rules::effects::LOCK_ATTACK
         } else {
             0
@@ -1027,6 +1052,16 @@ impl World {
             .get(&id)
             .map_or(0, |c| c.effects.lock_mask(&self.rules.tables))
             | staggered
+    }
+
+    /// Whether a creature is present as a player target. Downed targets remain
+    /// eligible for actions such as revival or looting, subject to the action's own rules.
+    pub fn creature_can_be_targeted(&self, id: ObjectId) -> bool {
+        self.object(id).is_some_and(|o| {
+            o.object_type & object_type::CREATURE != 0 && o.active && !o.static_creature
+        }) && !self.creature_dormant(id)
+            && !self.is_cutscene_hidden(id)
+            && self.creature_alpha(id) > 0.0
     }
 
     /// How opaque `id` is drawn: 0 while a transparency effect (type 10) hides it, 1 otherwise (`EffectSet::alpha`).
@@ -1071,7 +1106,13 @@ impl World {
             if self.is_dead(id) {
                 continue;
             }
-            if let Some(pose) = creature.effects.pose(&self.rules.tables) {
+            let pose = if self.creature_dormant(id) {
+                let kind = crate::rules::effects::SIMULATE_DEATH;
+                Some((kind, self.effect_pose_animation(kind)))
+            } else {
+                creature.effects.pose(&self.rules.tables)
+            };
+            if let Some(pose) = pose {
                 now.insert(id, pose);
             }
         }
@@ -1086,6 +1127,11 @@ impl World {
         };
         for (id, pose @ (kind, _)) in sorted(&before) {
             if now.get(&id) != Some(&pose) {
+                if kind == crate::rules::effects::SIMULATE_DEATH && !self.is_down(id) {
+                    // The matching humanoid recovery is anim_base 263 (diegetup).
+                    // The same clock that drives the rising pose holds its commands.
+                    self.start_activity_animation(id, 263, 0);
+                }
                 self.push_anim_event(crate::animation::AnimEvent::Recovered { who: id, kind });
             }
         }
@@ -1250,6 +1296,21 @@ impl World {
                     Walk::Moving => Step::Running,
                     Walk::Failed { used } => Step::Finished { used, result: 0 },
                     Walk::Arrived { used } => {
+                        let corpse = self.object(*target).is_some_and(|o| {
+                            o.object_type & object_type::CREATURE != 0 && self.is_dead(*target)
+                        });
+                        if corpse {
+                            let bag = (self.is_lootable(*target) && self.party_members().contains(&owner))
+                                .then(|| self.spawn_body_bag(*target, false))
+                                .flatten();
+                            if let Some(bag) = bag {
+                                self.game.requests.push(crate::game_state::Request {
+                                    routine: "OpenInventory",
+                                    args: vec![Variable::Object(owner), Variable::Object(bag), Variable::Int(0)],
+                                });
+                            }
+                            return Step::Finished { used, result: i32::from(bag.is_some()) };
+                        }
                         self.stock_on_first_use(*target);
                         // The script supplies the interaction in command integer 0.
                         // A pointer click has no explicit action and uses the current state.
@@ -4271,6 +4332,29 @@ mod tests {
             (f[0] + 0.5).abs() < 1e-4 && (f[1] + 0.866_025).abs() < 1e-4,
             "{f:?}"
         );
+    }
+
+    #[test]
+    fn player_ability_replaces_the_running_approach_but_keeps_a_committed_swing() {
+        for swung in [false, true] {
+            let mut world = crate::world::test_world();
+            let owner = world.create_fake_pc();
+            let enemy = world.create_fake_pc();
+            world.set_party(vec![owner]);
+            let attack = new_command(CommandType::Attack, Body::Attack { target: enemy });
+            world.add_command(owner, &attack, true, false, None);
+            attack.borrow_mut().status = Status::Running;
+            attack.borrow_mut().run.swung = swung;
+            let pending = new_command(CommandType::Attack, Body::Attack { target: enemy });
+            world.add_command(owner, &pending, true, false, None);
+
+            world.use_ability_at(owner, 10601, [4.0, 0.0, 0.0]).unwrap();
+            let queue = world.command_queue(owner);
+            assert_eq!(queue.len(), 1 + usize::from(swung));
+            assert_eq!(status_of(&pending), Status::Cancelled);
+            assert_eq!(status_of(&attack), if swung { Status::Running } else { Status::Cancelled });
+            assert!(matches!(queue.last().unwrap().borrow().body, Body::Ability(_)));
+        }
     }
 
     #[test]

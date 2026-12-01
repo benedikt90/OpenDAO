@@ -184,7 +184,8 @@ pub(super) fn ambient_palette(
         (&anim.clip, idle_t, 1.0),
         (&playing.clip, playing.time, playing.weight),
     ];
-    let root = stationary_root_pose(
+    let root_pose = if playing.presentation_root { death_root_pose } else { stationary_root_pose };
+    let root = root_pose(
         &anim.skeleton,
         &anim.clip,
         &playing.clip,
@@ -1006,7 +1007,7 @@ impl Play {
                 continue;
             }
             let (object, trees) = (tracked.object, tracked.trees.clone());
-            let dead = self.world.is_dead(object);
+            let dead = self.world.is_dead(object) || self.world.creature_dormant(object);
             let saved_pose = self
                 .world
                 .object(object)
@@ -1348,6 +1349,22 @@ impl Play {
         let mut playing_of: HashMap<usize, crate::ambient_play::Playing> = HashMap::default();
         profile::time("pose ambient", || {
             for tracked in &self.tracked {
+                if let Some((id, time)) = self.world.activity_animation(tracked.object) {
+                    if let Some(found) = self.anim.find_body_state(&tracked.trees, id) {
+                        for &p in &tracked.poses {
+                            // Start at the authored first frame, often below the floor or
+                            // above the room. Blending into it from idle would show a pop.
+                            playing_of.insert(p, crate::ambient_play::Playing {
+                                clip: Arc::clone(&found.clip),
+                                time: time.min(found.clip.duration),
+                                weight: 1.0,
+                                presentation_root: true,
+                            });
+                            special_of.remove(&p);
+                        }
+                    }
+                    continue;
+                }
                 if !matches!(tracked.kind, InstanceKind::Creature(_)) || tracked.loco.blend > 1e-3 {
                     continue;
                 }
@@ -1373,7 +1390,33 @@ impl Play {
         let held_cut = self.talk.as_ref().and_then(|talk| talk.held_cut.as_ref())
             .filter(|_| self.cutscene.is_none());
         for tracked in &self.tracked {
+            if matches!(tracked.kind, InstanceKind::Placeable(_)) {
+                let visible = self.world.object(tracked.object).is_some_and(|object| object.active)
+                    && !self.world.is_cutscene_hidden(tracked.object)
+                    && !held_cut.is_some_and(|cut| cut.actor_hidden(tracked.object));
+                // A script can swap co-located variants by changing Active. Apply it to rigid
+                // placeables as well, even when they have no animation palette to update.
+                if !visible || tracked.poses.is_empty() {
+                    for &(draw, _) in &tracked.draws {
+                        live.set_hidden(draw, !visible);
+                    }
+                    continue;
+                }
+            }
+            let is_creature = matches!(tracked.kind, InstanceKind::Creature(_) | InstanceKind::Follower(_));
+            let visible = self.world.object(tracked.object).is_some_and(|object| {
+                !is_creature || object.active || self.world.activity_animation(tracked.object).is_some()
+            })
+                && !self.world.is_cutscene_hidden(tracked.object)
+                && !held_cut.is_some_and(|cut| cut.actor_hidden(tracked.object))
+                // A zero-opacity creature must also disappear from the depth and shadow passes.
+                && self.world.creature_alpha(tracked.object) > 0.0;
             if tracked.poses.is_empty() {
+                if is_creature {
+                    for &(draw, _) in &tracked.draws {
+                        live.set_hidden(draw, !visible);
+                    }
+                }
                 continue;
             }
             let Some(model) = tracked.last else {
@@ -1396,14 +1439,6 @@ impl Play {
             // outside the camera can still cast into a light's view. Keep its pose current too.
             let in_view = tracked.kind == InstanceKind::Hero
                 || view.frustum.intersects_sphere(centre, radius);
-            let visible = self.world.object(tracked.object).is_some_and(|object| {
-                !matches!(tracked.kind, InstanceKind::Creature(_) | InstanceKind::Follower(_)) || object.active
-            })
-                && !self.world.is_cutscene_hidden(tracked.object)
-                && !held_cut.is_some_and(|cut| cut.actor_hidden(tracked.object))
-                // A transparency effect (type 10) at alpha 0 hides the models (the summon scripts' 0.75 s); partial alpha
-                // is not blended: the creature draw has no alpha pass, so only the invisible end is shown (GUESSED)
-                && self.world.creature_alpha(tracked.object) > 0.0;
             static CAMERA_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let camera_only = *CAMERA_ONLY.get_or_init(|| std::env::var("ORIGINS_POSE_CAMERA_ONLY").as_deref() == Ok("1"));
             let needed = visible && (in_view || (!camera_only && shadow_regions.as_ref()
@@ -1966,8 +2001,13 @@ impl Play {
         }
         if loco.blend > 1e-3 {
             let (clip, t) = self.locomotion_clip(tracked);
-            root = locomotion_root_pose(&anim.skeleton, &clip, t, loco.blend).or(root);
-            layers.push((Some(clip), t, loco.blend));
+            let plan = layer_plan(&mut self.layer_plans, anim, &clip);
+            // A creature without a movement state can borrow a shared gait only if its rig
+            // matches. Shared node names alone can otherwise twist an unrelated creature.
+            if plan.rig_compatible() {
+                root = locomotion_root_pose(&anim.skeleton, &clip, t, loco.blend).or(root);
+                layers.push((Some(clip), t, loco.blend));
+            }
         }
         if let Some((talk, (clip, speed))) = self.talk.as_ref().and_then(|talk| {
             talk.stage_poses.get(&tracked.object).map(|pose| (talk, pose))
@@ -2685,6 +2725,7 @@ mod tests {
                     clip: Arc::clone(&ambient),
                     time: wrap(t, 1.0),
                     weight: 0.5,
+                    presentation_root: false,
                 },
             });
         }
@@ -2728,6 +2769,7 @@ mod tests {
             clip: Arc::clone(&ambient),
             time: 0.5,
             weight: 1.0,
+            presentation_root: false,
         };
         let plan = SkinPlan::new(&anim.skeleton, &ambient);
         let palette = ambient_palette(&anim, &plan, 0.0, &playing, &mut Vec::new());

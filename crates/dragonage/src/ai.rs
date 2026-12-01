@@ -870,7 +870,7 @@ impl World {
     /// Whether `from` stands hostile toward `to` and `to` is alive (the test the game's click
     /// uses to attack rather than talk).
     pub fn is_hostile_to(&mut self, from: ObjectId, to: ObjectId) -> bool {
-        !self.is_down(to) && self.hostility(from, to) == Some(HOSTILE)
+        !self.is_down(to) && !self.creature_dormant(to) && self.hostility(from, to) == Some(HOSTILE)
     }
 
     /// The stored value of a pair of groups, as `GetGroupHostility` answers it (0x64b9a0): 1 for a
@@ -1384,7 +1384,9 @@ impl World {
             .iter()
             .filter_map(|&id| {
                 let object = self.object(id)?;
-                (object.object_type & object_type::CREATURE != 0 && !object.static_creature)
+                (object.object_type & object_type::CREATURE != 0
+                    && !object.static_creature
+                    && !self.creature_dormant(id))
                     .then_some((id, object.position))
             })
             .collect();

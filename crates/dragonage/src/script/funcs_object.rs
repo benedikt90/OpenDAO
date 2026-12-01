@@ -306,7 +306,15 @@ fn set_object_active(world: &mut World, ctx: &mut FunctionContext<'_>) -> Result
             .unwrap_or_default();
         eprintln!("[spawn] SetObjectActive {id:?} {resref} -> {active}");
     }
+    let changed = world.object(id).is_some_and(|o| o.active != active);
+    let animation = ctx.params.get(2).map_or(Ok(0), Variable::as_int)?;
+    let vfx = ctx.params.get(3).map_or(Ok(0), Variable::as_int)?;
     set_active(world, id, active);
+    if changed {
+        // Handler 0x6618b0 starts the supplied animation on a transition and uses its
+        // duration to hold the actor's commands. A repeated request plays nothing.
+        world.start_activity_animation(id, animation, vfx);
+    }
     if active {
         world.stage_pool_member(id, ctx.caller);
     }
@@ -776,6 +784,40 @@ mod tests {
         world.leave_area();
         assert_eq!(world.object(companion).unwrap().area, None);
         assert!(world.pool_members().contains(&companion));
+    }
+
+    #[test]
+    fn an_activity_transition_can_play_a_visual_without_an_animation() {
+        let (mut world, ids) = world_with(vec![(object_type::CREATURE, "enemy", [0.0; 3])]);
+        let enemy = ids[0];
+        let mut env = nwscript::VariableContainer::default();
+        let mut ctx = FunctionContext {
+            params: vec![
+                Variable::Object(enemy),
+                Variable::Int(0),
+                Variable::Int(0),
+                Variable::Int(1125),
+            ],
+            params_specified: 4,
+            ret: Variable::Void,
+            caller: ObjectId::INVALID,
+            triggerer: ObjectId::INVALID,
+            env: &mut env,
+        };
+        for active in [false, true] {
+            ctx.params[1] = Variable::Int(i32::from(active));
+            set_object_active(&mut world, &mut ctx).unwrap();
+            assert_eq!(world.object(enemy).unwrap().active, active);
+            assert_eq!(world.activity_animation(enemy), None);
+
+            let visuals = world.take_visual_requests();
+            assert_eq!(visuals.len(), 1);
+            assert_eq!(visuals[0].target, enemy);
+            assert_eq!(visuals[0].vfx, 1125);
+
+            set_object_active(&mut world, &mut ctx).unwrap();
+            assert!(world.take_visual_requests().is_empty());
+        }
     }
 
     /// SetPosition on a creature with the flag (the default) goes through the engine's placement (0x6554b0 and the

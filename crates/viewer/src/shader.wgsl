@@ -2305,6 +2305,15 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
 // where the surface faces the eye. The view direction is the camera's, not per fragment.
 fn remote_material(lit: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     let decal = textureSample(decal_tex, decal_sampler, uv);
+    if (object.remote[1].w == 2.0) {
+        // The stock L8 volume's slices were packed into RGBA. Interpolate
+        // the density in the same coordinates at every view angle.
+        let levels = array<f32, 5>(0.0, decal.r, decal.g, decal.b, decal.a);
+        let z = clamp(object.remote[1].x, 0.0, 1.0) * 4.0;
+        let layer = min(u32(z), 3u);
+        let stain = mix(levels[layer], levels[layer + 1u], z - f32(layer));
+        return lit * mix(vec3<f32>(1.0), object.remote[0].rgb, stain * object.remote[0].a);
+    }
     let falloff = max(object.remote[1].y, 1e-4);
     let invert = object.remote[1].z;
     var facing = 0.0;

@@ -3,7 +3,7 @@ struct Camera { view_proj: mat4x4<f32> }
 struct Object { model: mat4x4<f32> }
 struct Reflection {
     view_proj: mat4x4<f32>,
-    // xy: fraction of the capture texture used by the cropped viewport. z: coverage fade.
+    // xy: fraction of the texture used by the cropped viewport. z: coverage fade. w: tinted glass.
     viewport: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -39,6 +39,9 @@ fn fs_mirror(f: Vertex) -> @location(0) vec4<f32> {
     // The atlas carries the dark surround and tarnish. Retain those markings over the capture.
     let silver = (1.0 - smoothstep(0.075, 0.18, bright - dark)) * smoothstep(0.07, 0.31, bright);
     let scene = textureSample(reflection, linear_sampler, uv).rgb;
-    return vec4<f32>(scene * mix(vec3<f32>(0.78), vec3<f32>(0.96), glass),
-                     0.92 * silver * capture.viewport.z);
+    let tinted = capture.viewport.w > 0.5;
+    let attenuation = select(mix(vec3<f32>(0.78), vec3<f32>(0.96), glass),
+                             mix(vec3<f32>(0.22), vec3<f32>(1.0), glass), tinted);
+    let weight = select(0.92 * silver, 0.65, tinted);
+    return vec4<f32>(scene * attenuation, weight * capture.viewport.z);
 }

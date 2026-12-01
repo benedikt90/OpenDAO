@@ -1993,25 +1993,25 @@ impl World {
     /// `creature_core` sets its gore level and returns before `rules_core`, so no script kills it. The real saves hold
     /// such bodies dead with the death effect and no health entry (pass 130), the state of a dead-on-load record; the
     /// exe's native reader of the variable (`0x4e85c0`'s list) is not traced, so the death is the load's, with no events.
-    fn spawn_events(&mut self, spawned: &[ObjectId]) {
-        for &oid in spawned {
-            self.fire(oid, EventType::SPAWN, ObjectId::INVALID);
-            let creature = self
-                .object(oid)
-                .is_some_and(|o| o.object_type & object_type::CREATURE != 0);
-            let spawns_dead = self.object(oid).is_some_and(|o| {
-                matches!(
-                    o.vars.get_in(
-                        crate::script::funcs_object::slot::INT,
-                        "CREATURE_SPAWN_DEAD"
-                    ),
-                    Some(Variable::Int(1))
-                )
-            });
-            if creature && spawns_dead {
-                self.script.state.mark_dead(oid, true);
-                self.rules
-                    .restore_current(oid, crate::rules::tables::HEALTH, 0.0);
+    /// Mode 2 instead carries the simulated death effect (1045), which encounter scripts remove
+    /// after clearing the variable. These actors never run a real death or body-bag sequence.
+    pub(crate) fn spawn_events(&mut self, spawned: &[ObjectId]) {
+        for &id in spawned {
+            self.fire(id, EventType::SPAWN, ObjectId::INVALID);
+            match self.spawn_death_mode(id) {
+                1 => {
+                    self.script.state.mark_dead(id, true);
+                    self.rules.restore_current(id, crate::rules::tables::HEALTH, 0.0);
+                }
+                2 => {
+                    use crate::rules::effects::{DurationType, EffectSpec, SIMULATE_DEATH};
+                    if !self.rules.creature_has_effect(id, SIMULATE_DEATH) {
+                        self.apply_effect(id, EffectSpec::new(
+                            SIMULATE_DEATH, DurationType::Permanent, 0.0, ObjectId::INVALID,
+                        ));
+                    }
+                }
+                _ => {}
             }
         }
     }

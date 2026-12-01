@@ -450,7 +450,7 @@ pub fn apply(world: &mut World, view: View, command: Command) -> String {
         Command::Take { item } => match view.container {
             Some(container) if world.owner_of(item) == Some(container) => {
                 let acquirer = world.hero().unwrap_or(nwscript::ObjectId::INVALID);
-                if !take_if_room(world, item, acquirer) {
+                if !world.take_loot_if_room(item, acquirer) {
                     return format!("take {}: the backpack is full", item.0);
                 }
                 format!("took {} from the container", item.0)
@@ -474,7 +474,7 @@ pub fn apply(world: &mut World, view: View, command: Command) -> String {
                         .unwrap_or_default();
                     eprintln!("[cmd] take {item:?} from {container:?}: {resref}");
                 }
-                if !take_if_room(world, item, acquirer) {
+                if !world.take_loot_if_room(item, acquirer) {
                     return "take all: the backpack is full".into();
                 }
             }
@@ -519,25 +519,6 @@ fn is_companion(world: &World, id: ObjectId) -> bool {
     world.party_members().contains(&id)
         || world.in_camp_followers().contains(&id)
         || world.pool_members().contains(&id)
-}
-
-/// The player's take of `item` from a container or a body: into the backpack when it has room, else the item stays and the
-/// module hears INVENTORY_FULL (85), which `module_core` answers with the tutorial popup. Money never needs room (it adds to
-/// the gold). The room is the backpack's items against [`World::backpack_capacity`]. Pass 751, GUESSED: the original's capacity rule (the
-/// exe's sender 0x631059) was not traced; the count is of items, a stack counting one.
-fn take_if_room(world: &mut World, item: ObjectId, acquirer: ObjectId) -> bool {
-    let money = world
-        .rules
-        .items
-        .get(&item)
-        .is_some_and(|record| record.base_item == World::CURRENCY_BASE_ITEM);
-    let capacity = world.backpack_capacity();
-    if !money && capacity >= 0 && world.rules.backpack.carried.len() >= capacity as usize {
-        world.inventory_full();
-        return false;
-    }
-    world.take_into_backpack(item, acquirer);
-    true
 }
 
 /// A list of items: `<name>.<n>` is the item's id, and its fields follow as `<name>.<n>.<field>`.

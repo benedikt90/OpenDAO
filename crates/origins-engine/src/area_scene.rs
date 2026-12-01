@@ -301,25 +301,22 @@ pub(crate) fn build_instances_with_props<'a>(
     let mut sheets = Sheets::new(rm);
     let mut warnings = Vec::new();
 
-    // The environment's own layout (`<environment>.rml`) holds the scenery of the whole area: the
-    // water, the terrain-wide mountains and cliffs, and the distant castle. The ARL does not list it.
-    // `room(environment)` also resolves `<environment>_0`. Some ARLs list that
-    // exact layout as a room, in which case the room loop loads it with its own
-    // handle. Do not load the same resource twice through the environment path.
-    let near_layout = format!("{}_0", area.environment);
-    let separately_listed = area.rooms.iter().any(|room| room.file.eq_ignore_ascii_case(&near_layout));
-    match builder.room_excluding_layout(&area.environment, separately_listed.then_some(near_layout.as_str())) {
+    // The environment can hold terrain-wide scenery as well as layouts the ARL also lists as rooms.
+    let rooms = area.rooms.iter().filter(|room| !room.file.is_empty());
+    let (environment, layouts) = render::model_dragonage::area_room_layouts(
+        rm,
+        &area.environment,
+        rooms.clone().map(|room| room.file.as_str()),
+    );
+    match builder.room_with_layouts(&area.environment, environment) {
         Ok(_) => {}
         Err(e) => warnings.push(format!("environment {}: {e:#}", area.environment)),
     }
 
     let mut room_handles = Vec::new();
-    for room in &area.rooms {
-        if room.file.is_empty() {
-            continue;
-        }
+    for (room, layout) in rooms.zip(layouts) {
         let first = builder.placement_count();
-        let result = builder.room(&room.file);
+        let result = builder.room_with_layouts(&room.file, layout);
         // A chunked environment lists its open terrain tiles here. They share the area's
         // lighting across tile boundaries, so only the authored room layouts use room fog.
         if let Some(id) = i32::try_from(room.id).ok().filter(|_| !area.chunked) {
@@ -990,26 +987,29 @@ mod local_light_room_survey {
 
     #[test]
     #[ignore = "needs DAO_PATH"]
-    fn tavern_environment_room_identities() {
+    fn environment_layout_also_listed_as_a_room_is_placed_once() {
         let game = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
         let rm = aurora::dao::index_dao(&game).unwrap();
-        let area = dragonage::area::load_environment(&rm, "den020d").unwrap();
-        eprintln!("environment {} rooms {:?}", area.environment,
-            area.rooms.iter().map(|r| (&r.file, r.id)).collect::<Vec<_>>());
-        let near = format!("{}_0", area.environment);
-        assert!(area.rooms.iter().any(|r| r.file == near));
-        let mut fallback = viewer::assets::SceneBuilder::new(&rm);
-        fallback.room(&area.environment).unwrap();
-        let fallback_count = fallback.placement_count();
-        let mut explicit = viewer::assets::SceneBuilder::new(&rm);
-        explicit.room_excluding_layout(&area.environment, Some(&near)).unwrap();
-        let env_only = explicit.placement_count();
-        explicit.room(&near).unwrap();
-        assert_eq!(explicit.placement_count(), fallback_count);
-        assert!(explicit.placement_count() > env_only);
-        let mut without_exclusion = viewer::assets::SceneBuilder::new(&rm);
-        without_exclusion.room_excluding_layout(&area.environment, None).unwrap();
-        assert_eq!(without_exclusion.placement_count(), fallback_count);
-        eprintln!("environment-only {env_only}, resolved once {fallback_count}");
+        for (name, shared) in [("den020d", "den020d_0"), ("lak511d", "lak511d_1")] {
+            let area = dragonage::area::load_environment(&rm, name).unwrap();
+            let (environment, layouts) = render::model_dragonage::area_room_layouts(
+                &rm,
+                &area.environment,
+                area.rooms.iter().map(|room| room.file.as_str()),
+            );
+            assert!(!environment.iter().any(|layout| layout.eq_ignore_ascii_case(shared)));
+            let (room, shared_room) = area.rooms.iter().zip(layouts).find(|(_, layouts)| {
+                layouts.iter().any(|layout| layout.eq_ignore_ascii_case(shared))
+            }).expect("a declared room owns the shared layout");
+
+            let mut fallback = viewer::assets::SceneBuilder::new(&rm);
+            fallback.room(&area.environment).unwrap();
+            let mut explicit = viewer::assets::SceneBuilder::new(&rm);
+            explicit.room_with_layouts(&area.environment, environment).unwrap();
+            let environment_count = explicit.placement_count();
+            explicit.room_with_layouts(&room.file, shared_room).unwrap();
+            assert_eq!(explicit.placement_count(), fallback.placement_count());
+            assert!(explicit.placement_count() > environment_count);
+        }
     }
 }

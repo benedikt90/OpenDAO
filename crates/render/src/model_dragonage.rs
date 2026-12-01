@@ -1888,6 +1888,38 @@ fn read_lightmap_atlas(model: &Struct<'_>) -> Result<Lightmaps> {
     Ok(lightmaps)
 }
 
+/// Layouts to load together for a room. The base layout adds scenery to the near
+/// layout; the distant layout replaces them only when neither is available.
+pub fn room_layouts(rm: &aurora::resman::ResMan, room: &str) -> Vec<String> {
+    const RML: u16 = 25016;
+    let mut layouts: Vec<_> = [room.to_owned(), format!("{room}_0")]
+        .into_iter()
+        .filter(|name| rm.has(name, RML))
+        .collect();
+    if layouts.is_empty() {
+        let low = format!("{room}_1");
+        if rm.has(&low, RML) {
+            layouts.push(low);
+        }
+    }
+    layouts
+}
+
+/// Resolve the environment and its named rooms once. A layout listed under a room belongs to
+/// that room so visibility and collision bookkeeping associate it with the right room ID.
+pub fn area_room_layouts<'a>(
+    rm: &aurora::resman::ResMan,
+    environment: &str,
+    rooms: impl IntoIterator<Item = &'a str>,
+) -> (Vec<String>, Vec<Vec<String>>) {
+    let rooms: Vec<_> = rooms.into_iter().map(|room| room_layouts(rm, room)).collect();
+    let mut environment = room_layouts(rm, environment);
+    environment.retain(|layout| {
+        !rooms.iter().flatten().any(|listed| listed.eq_ignore_ascii_case(layout))
+    });
+    (environment, rooms)
+}
+
 impl RoomModels {
     /// Parse a room layout (RML).
     pub fn parse(rml: &[u8]) -> Result<RoomModels> {

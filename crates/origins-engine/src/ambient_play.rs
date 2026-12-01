@@ -23,6 +23,8 @@ pub struct Playing {
     pub clip: Arc<AnimData>,
     pub time: f32,
     pub weight: f32,
+    /// Appear, disappear and rise-from-death clips own their motion relative to the idle.
+    pub presentation_root: bool,
 }
 
 /// The clips loaded so far, by ani name, and whether they fit a skeleton.
@@ -67,7 +69,12 @@ impl AmbientAnims {
         // out before the scripts can replace the head of the queue.
         let fade = BLEND_SECONDS.min((elapsed + remaining) * 0.5).max(f32::EPSILON);
         let blend = (elapsed.min(remaining) / fade).clamp(0.0, 1.0);
-        Some(Playing { clip, time, weight: blend * blend * (3.0 - 2.0 * blend) })
+        Some(Playing {
+            clip,
+            time,
+            weight: blend * blend * (3.0 - 2.0 * blend),
+            presentation_root: false,
+        })
     }
 
     /// Whether `clip` fits the skeleton of `animation`, from the cache when it was asked before.

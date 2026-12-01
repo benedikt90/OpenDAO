@@ -1303,6 +1303,10 @@ fn skin_palette_from_tracks_with<'a>(
     world: &mut Vec<Mat4>,
 ) -> Vec<Mat4> {
     let fallback_end = cutscene_body_from.unwrap_or(additive_from);
+    // Combat reactions can be authored as offsets even though the caller supplies them
+    // in the ordinary pose list. Keep them over the resolved pose like explicit overlays.
+    let authored_additive = layers.iter().take(fallback_end).skip(1).any(|(clip, _, _)| clip.additive);
+    let first_overlay = if authored_additive { 1 } else { additive_from.max(1) };
     world.clear();
     world.reserve(skeleton.nodes.len());
     for (i, node) in skeleton.nodes.iter().enumerate() {
@@ -1317,6 +1321,9 @@ fn skin_palette_from_tracks_with<'a>(
             None => node.bind,
         };
         for (layer, &(clip, t, weight)) in layers.iter().enumerate().take(fallback_end).skip(1) {
+            if clip.additive {
+                continue;
+            }
             let Some(track) = track_at(layer, i) else {
                 continue;
             };
@@ -1356,7 +1363,10 @@ fn skin_palette_from_tracks_with<'a>(
             );
         }
         if motion[i] == Motion::Bone {
-            for (layer, &(clip, t, weight)) in layers.iter().enumerate().skip(additive_from.max(1)) {
+            for (layer, &(clip, t, weight)) in layers.iter().enumerate().skip(first_overlay) {
+                if layer < additive_from && (layer >= fallback_end || !clip.additive) {
+                    continue;
+                }
                 let Some(track) = track_at(layer, i) else {
                     continue;
                 };
@@ -1643,7 +1653,7 @@ pub fn stationary_root_pose(
     weight: f32,
 ) -> Option<RootPose> {
     let root = clip.track("root")?;
-    if !root_stays_put(root) {
+    if clip.additive || !root_stays_put(root) {
         return None;
     }
     let pose = death_root_pose(skeleton, idle, clip, t, weight)?;
@@ -2411,6 +2421,29 @@ mod tests {
             skipped: Vec::new(),
             index: TrackIndex::default(),
         }
+    }
+
+    #[test]
+    fn an_authored_additive_reaction_preserves_the_base_pose() {
+        let skeleton = lid_skeleton();
+        let mut stance = lid_idle();
+        stance.tracks[0].rotations = vec![(0.0, [0.0, 0.0, 0.70710677, 0.70710677])];
+        let mut reaction = lid_idle();
+        reaction.additive = true;
+        let idle = skin_palette(&skeleton, &stance, 0.0);
+        let sample = |clip: &AnimData| {
+            skin_palette_layers_additive(
+                &skeleton,
+                &[(&stance, 0.0, 1.0), (clip, 0.0, 1.0)],
+                2,
+                None,
+            )
+        };
+        assert_eq!(sample(&reaction), idle);
+        reaction.tracks[0].positions = vec![(0.0, [0.0, 0.05, 0.0])];
+        let hit = sample(&reaction);
+        assert_eq!(&hit[1][..12], &idle[1][..12]);
+        assert!((hit[1][13] - idle[1][13] - 0.05).abs() < 1e-5);
     }
 
     #[test]

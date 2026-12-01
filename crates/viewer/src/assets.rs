@@ -27,7 +27,7 @@ use glam::{Mat4, Vec3};
 use render::anim_dragonage::{AnimData, Skeleton, SkeletonNode, Transform};
 use render::dds;
 use render::model_dragonage::{
-    Lightmaps, MaterialData, MeshData, Mmh, ModelData, ModelNode, RoomModels, Vertices,
+    room_layouts, Lightmaps, MaterialData, MeshData, Mmh, ModelData, ModelNode, RoomModels, Vertices,
 };
 use render::speedtree;
 
@@ -271,23 +271,6 @@ fn bind_fade_masks(rm: &ResMan, scene: &mut Scene) {
     let first = scene.textures.len();
     scene.textures.extend([saturation, distortion]);
     scene.fade_masks = Some([first, first + 1]);
-}
-
-/// The RML layouts of a room that are drawn: `<room>`, `<room>_0` and `<room>_1`, those that
-/// exist. `<room>_1` is the low level of detail of the same models (same ids and places, the
-/// `_1` meshes and the `lowlod` texture, its own lightmap atlas `_100`), so with a `_0` layout
-/// drawn it would lie over it and z-fight (large flat patches with the other atlas's light).
-/// The engine shows one level by distance (not decoded); this draws the near one.
-fn room_layouts(rm: &ResMan, room: &str) -> Vec<String> {
-    let mut layouts: Vec<String> = [room.to_owned(), format!("{room}_0")]
-        .into_iter()
-        .filter(|l| rm.has(l, RML))
-        .collect();
-    let low = format!("{room}_1");
-    if layouts.is_empty() && rm.has(&low, RML) {
-        layouts.push(low);
-    }
-    layouts
 }
 
 /// An experimental load-time preset. Only substitute an unambiguous terrain model whose
@@ -1145,17 +1128,8 @@ fn authored_glass_surface(material: &Material, name: &str, has_specular: bool) -
     material.surface
 }
 
-/// Least-squares periodic integration of DXT5nm slopes. The periodic Poisson system is
-/// solved by conjugate gradients; its zero-frequency component is deliberately discarded.
-/// Limit the output to 128 texels per axis to keep this optional load-time experiment bounded.
-fn height_from_normal(source: &Texture, name: &str) -> Option<Texture> {
-    let (w, h) = (
-        source.width.min(128) as usize,
-        source.height.min(128) as usize,
-    );
-    if w < 2 || h < 2 {
-        return None;
-    }
+/// Decode the lowest mip that still covers the requested sample grid.
+fn relief_source_pixels(source: &Texture, w: usize, h: usize) -> (usize, usize, std::borrow::Cow<'_, [u8]>) {
     // Use the closest authored mip that still covers the solver grid. This filters
     // fine grain before integration and avoids expanding a large BC normal to RGBA.
     let mip = source.compressed.as_ref().and_then(|chain| {
@@ -1175,7 +1149,7 @@ fn height_from_normal(source: &Texture, name: &str) -> Option<Texture> {
             .last()
             .map(|(mw, mh, data)| (mw, mh, chain.format, data))
     });
-    let (sw, sh, pixels) = match mip {
+    match mip {
         Some((mw, mh, format, data)) => (
             mw as usize,
             mh as usize,
@@ -1186,7 +1160,21 @@ fn height_from_normal(source: &Texture, name: &str) -> Option<Texture> {
             source.height as usize,
             source.pixels(),
         ),
-    };
+    }
+}
+
+/// Least-squares periodic integration of DXT5nm slopes. The periodic Poisson system is
+/// solved by conjugate gradients; its zero-frequency component is deliberately discarded.
+/// Limit the output to 128 texels per axis to bound the load-time work.
+fn height_from_normal(source: &Texture, name: &str) -> Option<Texture> {
+    let (w, h) = (
+        source.width.min(128) as usize,
+        source.height.min(128) as usize,
+    );
+    if w < 2 || h < 2 {
+        return None;
+    }
+    let (sw, sh, pixels) = relief_source_pixels(source, w, h);
     if pixels.len() < sw * sh * 4 {
         return None;
     }
@@ -1268,6 +1256,63 @@ fn height_from_normal(source: &Texture, name: &str) -> Option<Texture> {
         name: name.to_owned(),
         width: w as u32,
         height: h as u32,
+        rgba,
+        compressed: None,
+    })
+}
+
+/// Reconstruct depth one material at a time. The normal atlas stores each
+/// periodic tile in the inner three quarters of its cell, surrounded by wrap
+/// padding so filtering the resulting height palette crosses the tile seam.
+fn terrain_height_from_normal(source: &Texture, name: &str) -> Option<Texture> {
+    const CELL: usize = 64;
+    const TILE: usize = CELL * 3 / 4;
+    const PAD: usize = (CELL - TILE) / 2;
+    const WIDTH: usize = CELL * 2;
+    const HEIGHT: usize = CELL * 4;
+    let (sw, sh, pixels) = relief_source_pixels(source, WIDTH, HEIGHT);
+    if sw < 8 || sh < 16 || pixels.len() != sw * sh * 4 {
+        return None;
+    }
+
+    let mut rgba = [128, 128, 128, 255].repeat(WIDTH * HEIGHT);
+    let mut recovered = false;
+    for row in 0..4 {
+        for col in 0..2 {
+            let (left, top) = (col * CELL, row * CELL);
+            let mut normal = Vec::with_capacity(TILE * TILE * 4);
+            for y in top + PAD..top + PAD + TILE {
+                for x in left + PAD..left + PAD + TILE {
+                    let sx = (2 * x + 1) * sw / (2 * WIDTH);
+                    let sy = (2 * y + 1) * sh / (2 * HEIGHT);
+                    let index = 4 * (sy * sw + sx);
+                    normal.extend_from_slice(&pixels[index..index + 4]);
+                }
+            }
+            let tile = Texture {
+                name: source.name.clone(),
+                width: TILE as u32,
+                height: TILE as u32,
+                rgba: normal,
+                compressed: None,
+            };
+            let Some(height) = height_from_normal(&tile, name) else { continue };
+            recovered = true;
+            for y in 0..CELL {
+                let sy = (y + TILE - PAD) % TILE;
+                for x in 0..CELL {
+                    let sx = (x + TILE - PAD) % TILE;
+                    let src = 4 * (sy * TILE + sx);
+                    let dst = 4 * ((top + y) * WIDTH + left + x);
+                    rgba[dst..dst + 4].copy_from_slice(&height.rgba[src..src + 4]);
+                }
+            }
+        }
+    }
+    recovered.then_some(Texture {
+        name: name.to_owned(),
+        width: WIDTH as u32,
+        height: HEIGHT as u32,
         rgba,
         compressed: None,
     })
@@ -1675,6 +1720,31 @@ impl<'a> Loader<'a> {
         let id = texture.map(|texture| self.add_texture(texture));
         self.texture_ids.insert(key, id);
         id
+    }
+
+    /// Recover each material's tiled height from its own normal map. A flat
+    /// authored palette means there is no height information to preserve.
+    fn derived_terrain_relief(&mut self, normal: usize) -> Option<usize> {
+        let key = format!("<terrain-relief>{normal}");
+        if let Some(id) = self.texture_ids.get(&key) {
+            return *id;
+        }
+        let id = terrain_height_from_normal(&self.textures[normal], &key)
+            .map(|texture| self.add_texture(texture));
+        self.texture_ids.insert(key, id);
+        id
+    }
+
+    fn terrain_relief(&mut self, terrain: &TerrainSlots, normal: Option<usize>) -> Option<usize> {
+        let authored = terrain.palette_height.as_deref().and_then(|name| self.texture(name));
+        if let Some(id) = authored {
+            let levels = self.terrain_relief_levels.entry(id)
+                .or_insert_with(|| crate::terrain::relief_levels(&self.textures[id]));
+            if levels[2..].iter().flatten().any(|&inverse| inverse > 0.0) {
+                return Some(id);
+            }
+        }
+        normal.and_then(|normal| self.derived_terrain_relief(normal))
     }
 
     /// The baked diffuse of a terrain piece (see [`crate::terrain`]) in place of its low map
@@ -2594,7 +2664,7 @@ impl<'a> Loader<'a> {
         });
         let specular = if let Some(terrain) = terrain_relief {
             // terrain.mat uses palette constants for specular, freeing this texture binding.
-            terrain.palette_height.as_deref().and_then(|name| self.texture(name))
+            self.terrain_relief(terrain, palette_normal)
         } else if let Some((_, mask)) = material.flowing.as_ref() {
             // and its water mask in the specular slot (`smpWaterMask`).
             self.texture(mask)
@@ -3474,22 +3544,19 @@ impl<'a> SceneBuilder<'a> {
         self.placements.len()
     }
 
-    /// Place the layouts of room `room` (`<room>`, `<room>_0` and `<room>_1`, the RML files that
-    /// exist). Returns how many layouts were found, which is zero if the room has none.
+    /// Place the base and near layouts of room `room`, or the distant layout if only that one exists.
+    /// Returns the number of layouts loaded.
     pub fn room(&mut self, room: &str) -> Result<usize> {
-        self.room_excluding_layout(room, None)
+        self.room_with_layouts(room, room_layouts(self.rm, room))
     }
 
-    /// Load the room except a layout already loaded through a separately listed room.
-    /// The exclusion is by resource identity, not by model position or light values.
-    pub fn room_excluding_layout(&mut self, room: &str, excluded: Option<&str>) -> Result<usize> {
+    /// Place the room's selected primary layouts. The room name also identifies its alternate
+    /// terrain layout when terrain LOD is enabled.
+    pub fn room_with_layouts(&mut self, room: &str, resolved: Vec<String>) -> Result<usize> {
         let first = self.placements.len();
         let mut layouts = 0;
         let mut lod_loader = Loader::new(self.rm);
-        for layout in room_layouts(self.rm, room) {
-            if excluded.is_some_and(|name| layout.eq_ignore_ascii_case(name)) {
-                continue;
-            }
+        for layout in resolved {
             let bytes = self
                 .rm
                 .get(&layout, RML)
@@ -4625,6 +4692,36 @@ mod tests {
             compressed: None,
         };
         assert!(super::height_from_normal(&texture, "flat").is_none());
+    }
+
+    #[test]
+    fn terrain_relief_reconstruction_keeps_each_tile_periodic() {
+        let (width, height) = (128, 256);
+        let mut normal = super::Texture {
+            name: "normal".into(),
+            width,
+            height,
+            rgba: [128, 128, 128, 128].repeat((width * height) as usize),
+            compressed: None,
+        };
+        assert!(super::terrain_height_from_normal(&normal, "flat").is_none());
+        for y in 8..56 {
+            for x in 8..56 {
+                let phase = (x - 8) as f32 * std::f32::consts::TAU / 48.0;
+                normal.rgba[(y * width as usize + x) * 4 + 3] =
+                    (128.0 + 35.0 * phase.sin()) as u8;
+            }
+        }
+        let relief = super::terrain_height_from_normal(&normal, "relief").unwrap();
+        let levels = crate::terrain::relief_levels(&relief);
+        assert!(levels[2][0] > 0.0);
+        assert_eq!(levels[2][1], 0.0);
+        let at = |x: usize, y: usize| relief.rgba[(y * width as usize + x) * 4];
+        for y in 0..64 {
+            assert_eq!(at(7, y), at(55, y));
+            assert_eq!(at(56, y), at(8, y));
+            assert_eq!(at(80, y), 128);
+        }
     }
 
     #[test]

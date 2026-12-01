@@ -10,6 +10,7 @@ pub(crate) struct Panel {
     pub(crate) indices: Vec<u16>,
     pub(crate) plane: Vec4,
     pub(crate) bounds: Aabb,
+    pub(crate) tinted: bool,
 }
 
 impl Panel {
@@ -18,10 +19,15 @@ impl Panel {
         if draw.influences.is_some() || draw.surface != Surface::Opaque || draw.cutout {
             return None;
         }
-        let (uv_min, uv_max) = match draw.material.to_ascii_lowercase().as_str() {
+        let material = draw.material.to_ascii_lowercase();
+        let tinted = material == "plc_mirrormirror_01";
+        let (uv_min, uv_max) = match material.as_str() {
             "plc_vanity02" | "prp_vanity02" => ([0.734, 0.240], [0.935, 0.640]),
             "prp_mirror01" => ([0.388, 0.391], [0.637, 0.741]),
             "prp_tarnishmirror_0" => ([0.740, 0.480], [0.920, 0.996]),
+            // This material covers only the glass. Its separate shards share the front face in
+            // the bind pose; their backs and bevels should keep the authored material.
+            "plc_mirrormirror_01" => ([0.0, 0.0], [1.0, 1.0]),
             _ => return None,
         };
         let lo = Vec2::from_array(uv_min);
@@ -38,6 +44,9 @@ impl Panel {
             let p = vertices.map(|v| Vec3::from(v.position));
             let cross = (p[1] - p[0]).cross(p[2] - p[0]);
             if let Some(n) = cross.try_normalize() {
+                if tinted && n.y > -0.999 {
+                    continue;
+                }
                 candidates.push((tri, p, n.extend(-n.dot(p[0])), cross.length_squared()));
             }
         }
@@ -57,10 +66,12 @@ impl Panel {
                 bounds.include(p);
             }
         }
-        (indices.len() >= 6).then_some(Self {
+        let min_indices = if tinted { 3 } else { 6 };
+        (indices.len() >= min_indices).then_some(Self {
             indices,
             plane,
             bounds,
+            tinted,
         })
     }
 }
@@ -76,20 +87,41 @@ pub(crate) const MAX_SIDE: u32 = 384;
 pub(crate) const MAX_VIEWS: usize = 2;
 pub(crate) const WATER_MAX_SIDE: u32 = 768;
 
-impl View {
-    pub(crate) fn new(
-        vp: Mat4,
-        eye: Vec3,
-        transform: Mat4,
-        local_plane: Vec4,
-        bounds: Aabb,
-        size: (u32, u32),
-    ) -> Option<Self> {
+/// Screen bounds of one reflective draw. Coplanar glass pieces can use the union of
+/// their bounds to render one reflected view, even when split into individual meshes.
+pub(crate) struct ProjectedPanel {
+    plane: Vec4,
+    rect: (Vec2, Vec2),
+}
+
+impl ProjectedPanel {
+    pub(crate) fn new(vp: Mat4, transform: Mat4, local_plane: Vec4, bounds: Aabb) -> Option<Self> {
         let plane = transform.inverse().transpose() * local_plane;
+        let len = plane.truncate().length();
+        if !len.is_finite() || len <= 0.0 {
+            return None;
+        }
         let rect = projected_box(vp * transform, bounds)?;
-        Self::cropped(vp, eye, plane, rect, size, MAX_SIDE)
+        Some(Self { plane: plane / len, rect })
     }
 
+    pub(crate) fn merge(&mut self, panel: &Self) -> bool {
+        // Shards of a pane use the same plane. The tolerance absorbs float round-off
+        // from converting their individual draw transforms to world space.
+        if !self.plane.abs_diff_eq(panel.plane, 0.00005) {
+            return false;
+        }
+        self.rect.0 = self.rect.0.min(panel.rect.0);
+        self.rect.1 = self.rect.1.max(panel.rect.1);
+        true
+    }
+
+    pub(crate) fn view(&self, vp: Mat4, eye: Vec3, size: (u32, u32)) -> Option<View> {
+        View::cropped(vp, eye, self.plane, self.rect, size, MAX_SIDE)
+    }
+}
+
+impl View {
     pub(crate) fn water(vp: Mat4, eye: Vec3, bounds: Aabb, size: (u32, u32)) -> Option<Self> {
         let plane = Vec3::Z.extend(-bounds.center().z);
         let rect = projected_water(vp, bounds)?;
@@ -264,5 +296,23 @@ mod tests {
         }
         let scene = crate::assets::load_model_scene(&rm, "plc_fademirror01_0").unwrap();
         assert!(scene.draws.iter().all(|d| Panel::from_draw(d).is_none()));
+
+        let scene = crate::assets::load_model_scene(&rm, "plc_darkmirror_01_0").unwrap();
+        let mut panes = scene.draws.iter().filter_map(|draw| {
+            let panel = Panel::from_draw(draw)?;
+            assert!(panel.tinted);
+            assert!(panel.plane.truncate().abs_diff_eq(-Vec3::Y, 1e-4));
+            let projected = ProjectedPanel::new(
+                Mat4::IDENTITY,
+                draw.transform,
+                panel.plane,
+                panel.bounds,
+            )
+            .unwrap();
+            Some(projected)
+        });
+        let mut pane = panes.next().expect("intact mirror glass");
+        assert_eq!(panes.filter(|shard| pane.merge(shard)).count(), 28);
+        assert!(pane.rect.1.x - pane.rect.0.x > 1.2);
     }
 }

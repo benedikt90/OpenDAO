@@ -818,7 +818,8 @@ struct ObjectUniform {
     terrain: TerrainParams,
     /// The remote material of the draw (see [`RemoteMaterial`]): row 0 the decal's tint (rgb) and
     /// the tint's alpha, row 1 the opacity, the fresnel falloff, the invert flag and 1 when the
-    /// draw has a decal (the engine's `mml_vRMPSettings`, `ch1.psh` `b4`). Zero for no decal.
+    /// draw has a decal (the engine's `mml_vRMPSettings`, `ch1.psh` `b4`). Mode 2 stains
+    /// the draw with the gore mask. Zero for no decal.
     remote: [[f32; 4]; 2],
     /// The eye constants of an eye draw (`eye0.psh`: the cornea's exponent and intensity, then the
     /// iris's), zero for other draws (see [`Draw::eye`]).
@@ -856,6 +857,8 @@ pub struct RemoteMaterial {
     pub falloff: f32,
     /// Strongest where the surface faces the camera (true) or at its edges (false).
     pub invert: bool,
+    /// The texture packs four gore density slices instead of a visual effect's RGBA decal.
+    pub gore: bool,
 }
 
 impl RemoteMaterial {
@@ -1394,6 +1397,7 @@ struct MirrorPanel {
     draw: usize,
     plane: glam::Vec4,
     bounds: Aabb,
+    tinted: bool,
     indices: wgpu::Buffer,
     index_count: u32,
 }
@@ -3170,6 +3174,7 @@ impl Renderer {
                         draw: draws.len(),
                         plane: panel.plane,
                         bounds: panel.bounds,
+                        tinted: panel.tinted,
                         index_count: panel.indices.len() as u32,
                         indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("mirror panel"),
@@ -4260,7 +4265,7 @@ impl Renderer {
         mut camera: CameraUniform,
         decals: &[wgpu::BindGroup],
         clear: Option<wgpu::Color>,
-        kind: ViewKind,
+        kind: ViewKind<'_>,
     ) {
         let vp = view.view_proj;
         let eye = eye_of(&vp);
@@ -4345,6 +4350,7 @@ impl Renderer {
             let eye = eye_of(&view_proj);
             let mut reflected = Vec::new();
             if clear.is_some() && self.mirror_layout.is_some() && !scene.mirrors.is_empty() {
+                let mut groups: Vec<(Vec<&MirrorPanel>, mirror::ProjectedPanel)> = Vec::new();
                 for panel in &scene.mirrors {
                     let draw = &scene.draws[panel.draw];
                     let visible = if draw.local_bounds.is_some() {
@@ -4355,17 +4361,21 @@ impl Renderer {
                     if !visible {
                         continue;
                     }
-                    if let Some(view) = mirror::View::new(
-                        view_proj,
-                        eye,
-                        draw.state.get().transform,
-                        panel.plane,
-                        panel.bounds,
-                        size,
+                    if let Some(projected) = mirror::ProjectedPanel::new(
+                        view_proj, draw.state.get().transform, panel.plane, panel.bounds,
                     ) {
-                        reflected.push((panel, view));
+                        if let Some(panels) = groups.iter_mut().find_map(|(panels, bounds)| {
+                            (panels[0].tinted == panel.tinted && bounds.merge(&projected)).then_some(panels)
+                        }) {
+                            panels.push(panel);
+                        } else {
+                            groups.push((vec![panel], projected));
+                        }
                     }
                 }
+                reflected.extend(groups.into_iter().filter_map(|(panels, projected)| {
+                    Some((panels, projected.view(view_proj, eye, size)?))
+                }));
                 reflected.sort_unstable_by(|a, b| b.1.coverage.total_cmp(&a.1.coverage));
                 reflected.truncate(mirror::MAX_VIEWS);
             }
@@ -4525,14 +4535,14 @@ impl Renderer {
             profile::count("water reflection captures", u32::from(water_view.is_some()));
             if let Some(camera) = capture {
                 profile::time("mirror captures", || {
-                    for ((panel, view), target) in reflected.iter().zip(targets.iter()) {
+                    for ((panels, view), target) in reflected.iter().zip(targets.iter()) {
                         let uniform = MirrorUniform {
                             view_proj: view.view_proj.to_cols_array_2d(),
                             viewport: [
                                 view.size.0 as f32 / mirror::MAX_SIDE as f32,
                                 view.size.1 as f32 / mirror::MAX_SIDE as f32,
                                 view.opacity,
-                                0.0,
+                                f32::from(u8::from(panels[0].tinted)),
                             ],
                         };
                         gpu.queue.write_buffer(&target.uniform, 0, bytemuck::bytes_of(&uniform));
@@ -4545,7 +4555,7 @@ impl Renderer {
                             camera,
                             &decals,
                             clear,
-                            ViewKind::Mirror(panel.draw),
+                            ViewKind::Mirror(panels),
                         );
                     }
                 });
@@ -4597,16 +4607,18 @@ impl Renderer {
                             set.mirror.as_ref().filter(|_| !reflected.is_empty())
                         {
                             pass.set_pipeline(pipeline);
-                            for ((panel, _), target) in reflected.iter().zip(targets.iter()) {
-                                let draw = &scene.draws[panel.draw];
-                                pass.set_bind_group(1, Some(&*draw.group), &[draw.uniform_offset]);
+                            for ((panels, _), target) in reflected.iter().zip(targets.iter()) {
                                 pass.set_bind_group(2, &target.overlay_group, &[]);
-                                pass.set_vertex_buffer(0, draw.vertices.slice(..));
-                                pass.set_index_buffer(
-                                    panel.indices.slice(..),
-                                    wgpu::IndexFormat::Uint16,
-                                );
-                                pass.draw_indexed(0..panel.index_count, 0, 0..1);
+                                for panel in panels {
+                                    let draw = &scene.draws[panel.draw];
+                                    pass.set_bind_group(1, Some(&*draw.group), &[draw.uniform_offset]);
+                                    pass.set_vertex_buffer(0, draw.vertices.slice(..));
+                                    pass.set_index_buffer(
+                                        panel.indices.slice(..),
+                                        wgpu::IndexFormat::Uint16,
+                                    );
+                                    pass.draw_indexed(0..panel.index_count, 0, 0..1);
+                                }
                             }
                             pass.set_bind_group(2, &scene.palette_group, &[]);
                             return true;
@@ -4923,9 +4935,9 @@ struct VisibleDraws {
 }
 
 #[derive(Clone, Copy)]
-enum ViewKind {
+enum ViewKind<'a> {
     Main,
-    Mirror(usize),
+    Mirror(&'a [&'a MirrorPanel]),
     Water,
 }
 
@@ -4935,14 +4947,14 @@ fn visible_draws(
     frustum: &Frustum,
     view_proj: &Mat4,
     posed: &PoseBounds,
-    kind: ViewKind,
+    kind: ViewKind<'_>,
 ) {
     lists.opaque.clear();
     lists.translucent.clear();
     let cover_eye = scene.wind.filter(|wind| wind.traveling()).map(|_| eye_of(view_proj));
     for (index, draw) in scene.draws.iter().enumerate() {
         match kind {
-            ViewKind::Mirror(panel) if index == panel => continue,
+            ViewKind::Mirror(panels) if panels.iter().any(|panel| index == panel.draw) => continue,
             // Water stays out of its own capture. Small effects and grass cards would
             // mostly disappear in the ripple filter, so leave them out of this pass.
             ViewKind::Water if draw.surface == Surface::Water || draw.surface.is_additive()
@@ -5402,7 +5414,7 @@ fn object_uniform(
         remote: maps.remote.map_or([[0.0; 4]; 2], |r| {
             [
                 r.tint,
-                [r.alpha, r.falloff, f32::from(u8::from(r.invert)), 1.0],
+                [r.alpha, r.falloff, f32::from(u8::from(r.invert)), if r.gore { 2.0 } else { 1.0 }],
             ]
         }),
     }
@@ -7164,6 +7176,7 @@ mod tests {
             alpha: 1.0,
             falloff: 1.0,
             invert: false,
+            gore: false,
         };
         // N.V = 0 (silhouette) with a rim decal: weight 1, the lit colour is replaced by decal * tint
         assert_eq!(m.mix([0.9, 0.9, 0.9], [1.0; 4], 0.0), [1.0, 0.5, 0.0]);
@@ -7189,6 +7202,7 @@ mod tests {
             alpha: 0.8,
             falloff: 0.65,
             invert: true,
+            gore: false,
         };
         // Inverted: facing (N.V 1): x = sat(1/0.65 - 1) = 0.538 -> |0 - x| = 0.538
         let w = m.weight(1.0, 0.5);
@@ -7245,6 +7259,7 @@ mod tests {
             alpha: 1.0,
             falloff: 0.5,
             invert,
+            gore: false,
         };
         renderer.set_remote_material(&gpu, &uploaded, 0, Some(material(true)));
         let inverted = centre(&renderer);

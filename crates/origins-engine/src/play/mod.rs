@@ -1581,15 +1581,14 @@ impl Host for Play {
         profile::time("play cutscene", || self.cutscene_frame(time.dt));
         profile::time("play dialogue", || self.dialogue_frame(time.dt));
         profile::time("play hud", || {
+            let hovered = self.hover
+                .and_then(|i| self.object_of(i as u32 + 1))
+                .map(|i| self.tracked[i].object)
+                .or(self.hover_pinned);
             if let Some(hud) = self.hud.as_mut() {
                 hud.update((time.dt * 1000.0) as u32);
                 // The tooltip of the object under the pointer, unless a screen covers the world or a drag runs
-                let hovered = self
-                    .hover
-                    .and_then(|i| self.tracked.get(i))
-                    .map(|t| t.object)
-                    .or(self.hover_pinned)
-                    .filter(|_| {
+                let hovered = hovered.filter(|_| {
                         !self.game_screens.as_ref().is_some_and(GameScreens::modal)
                             && !hud.is_dragging()
                     });
@@ -1733,10 +1732,13 @@ impl Host for Play {
                 let picked = self.pick(live, camera, at);
                 if matches!(click, WorldClick::Select(_)) {
                     if let Some(index) = picked {
-                        if matches!(self.tracked[index].kind, InstanceKind::Placeable(_)) {
+                        let target = self.tracked[index].object;
+                        if matches!(self.tracked[index].kind, InstanceKind::Placeable(_))
+                            || (self.world.is_dead(target) && self.world.is_lootable(target))
+                        {
                             self.interact(index);
                         } else {
-                            self.select_member(self.tracked[index].object);
+                            self.select_member(target);
                         }
                     }
                     continue;

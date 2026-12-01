@@ -167,9 +167,7 @@ impl Play {
                     || !actor.appearance_crust
                     || !actor.tiny_proxy
                     || self.world.is_down(actor.object)
-                    || self.world.is_cutscene_hidden(actor.object)
-                    || self.world.creature_alpha(actor.object) <= 0.0
-                    || !self.world.object(actor.object).is_some_and(|o| o.active)
+                    || !self.world.creature_can_be_targeted(actor.object)
                 {
                     return None;
                 }
@@ -329,21 +327,21 @@ impl Play {
         }
     }
 
-    /// The tracked object with picking id `id`: its index in `tracked`,
-    /// or None for no object and a corpse, which is not a target.
-    fn object_of(&self, id: u32) -> Option<usize> {
+    /// Translate a pick only while the object still accepts that kind of interaction.
+    pub(super) fn object_of(&self, id: u32) -> Option<usize> {
         let index = (id as usize).checked_sub(1)?;
-        self.tracked
-            .get(index)
-            // A corpse is not a target: the game's click goes through it (pass 230: a click on a dead golem walked the
-            // hero to it, as a use of the body, and the live monster behind it was never the target)
-            .filter(|t| {
-                !(matches!(
-                    t.kind,
-                    InstanceKind::Creature(_) | InstanceKind::Follower(_)
-                ) && self.world.is_dead(t.object))
-            })
-            .map(|_| index)
+        let tracked = self.tracked.get(index)?;
+        let id = tracked.object;
+        let available = match tracked.kind {
+            InstanceKind::Creature(_) | InstanceKind::Follower(_) | InstanceKind::Hero => {
+                self.world.creature_can_be_targeted(id)
+                    && (!self.world.is_dead(id)
+                        || self.targeting.is_some() || self.script_target.is_some()
+                        || self.world.is_lootable(id))
+            }
+            _ => self.world.object(id).is_some_and(|object| object.active),
+        };
+        available.then_some(index)
     }
 
     /// The camera for the hero: a third-person orbit, looking at the hero from above. In a
@@ -461,10 +459,12 @@ impl Play {
         );
         // Keep the controlled creature selectable for self-targeting without lighting it up on ordinary hover.
         let hover = self.hover.filter(|&index| {
-            !blocked && (self.targeting.is_some()
+            !blocked && self.object_of(index as u32 + 1).is_some() && (self.targeting.is_some()
                 || self.tracked.get(index).is_none_or(|tracked| tracked.object != self.lead()))
         });
-        let selected = self.selected.filter(|_| !blocked);
+        let selected = self.selected.filter(|&id| {
+            !blocked && self.world.creature_can_be_targeted(id) && !self.world.is_dead(id)
+        });
         if self.hover_shown == hover
             && self.target_shown == selected
             && shimmer == !self.shimmer_draws.is_empty()

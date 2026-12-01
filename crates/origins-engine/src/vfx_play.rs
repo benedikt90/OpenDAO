@@ -761,20 +761,42 @@ pub(crate) fn decal_tint(record: [f32; 4], user: [f32; 4]) -> [f32; 4] {
     ]
 }
 
-/// The decal texture a gore level is drawn with: plain white, tinted by [`gore_material`].
-const GORE_DECAL: &str = "white";
-/// The share of the body the blood covers at gore level 1 (GUESSED look).
-const GORE_OPACITY: f32 = 0.55;
+/// The installed default gore volume contains four density slices in order from
+/// sparse speckling to heavy staining. Pack them into one texture for the decal bind group.
+const GORE_DECAL: &str = "gore_default";
 
-/// The remote material that draws gore level `level` (0 to 1): a dark red mixed over the lit body by `level` times
-/// [`GORE_OPACITY`], the same everywhere (the falloff is so wide that the surface angle does not matter).
-pub(crate) fn gore_material(level: f32, decal: usize) -> viewer::gpu::RemoteMaterial {
+fn gore_texture(rm: &ResMan) -> Option<Texture> {
+    let ty = aurora::filetype::from_extension("dds")?;
+    let bytes = rm.get(GORE_DECAL, ty).ok()?;
+    let (atlas, slices) = render::dds::parse_slices(&bytes).ok()?;
+    if slices != 4 {
+        return None;
+    }
+    let pixels = atlas.to_rgba8(0);
+    let slice_pixels = (atlas.width * (atlas.height / slices)) as usize;
+    let slice = |layer: usize, offset: usize| 255 - pixels[4 * (layer * slice_pixels + offset)];
+    let rgba = (0..slice_pixels)
+        .flat_map(|offset| std::array::from_fn::<_, 4, _>(|layer| slice(layer, offset)))
+        .collect();
+    Some(Texture {
+        name: "<gore volume density>".into(),
+        width: atlas.width,
+        height: atlas.height / slices,
+        rgba,
+        compressed: None,
+    })
+}
+
+/// Blood absorbed into the material. Modulate the surface's light instead of
+/// painting an unlit decal color over the entire creature.
+fn gore_material(level: f32, decal: usize) -> viewer::gpu::RemoteMaterial {
     viewer::gpu::RemoteMaterial {
         decal,
-        tint: [0.35, 0.02, 0.02, 1.0],
-        alpha: level.clamp(0.0, 1.0) * GORE_OPACITY,
-        falloff: 1.0e6,
+        tint: [0.64, 0.23, 0.18, 0.72],
+        alpha: level.clamp(0.0, 1.0),
+        falloff: 0.0,
         invert: false,
+        gore: true,
     }
 }
 
@@ -900,6 +922,8 @@ pub struct VfxPlay {
     models: HashMap<String, Option<Arc<ModelData>>>,
     /// Effect texture index by texture name, so each texture is uploaded once.
     textures: HashMap<String, usize>,
+    /// The packed gore mask's effect-texture ID, cached even if the install lacks the volume.
+    gore_decal: Option<Option<usize>>,
     /// Decoded effect materials, including packed distortion maps.
     materials: HashMap<(String, String, bool), Option<(usize, particles::ParticleBlend, u32)>>,
     mesh_distortions: HashMap<String, Option<(usize, particles::ParticleBlend)>>,
@@ -1729,18 +1753,17 @@ impl VfxPlay {
         let mut wanted: HashMap<(ObjectId, Option<u32>), viewer::gpu::RemoteMaterial> =
             HashMap::default();
         let mut order: Vec<(ObjectId, Option<u32>)> = Vec::new();
-        // Pass 798, GUESSED: a creature's gore level (a cutscene's gore track 45, `SetCreatureGoreLevel`) is drawn as a
-        // dark red decal over its body; an effect's decal that plays later replaces it. The exe's own gore is a material
-        // pair (`mml_tGoreMap`, `mml_fGoreThreshold`) no shader here reads.
         if !gore.is_empty() {
-            let white = match self.textures.get(GORE_DECAL) {
-                Some(&index) => Some(index),
-                None => viewer::assets::decode_texture(rm, GORE_DECAL)
-                    .ok()
-                    .map(|texture| self.upload(live, &texture)),
+            let decal = match self.gore_decal {
+                Some(decal) => decal,
+                None => {
+                    let decal = gore_texture(rm).map(|texture| self.upload(live, &texture));
+                    self.gore_decal = Some(decal);
+                    decal
+                }
             };
-            for &(id, level) in gore {
-                if let Some(decal) = white {
+            if let Some(decal) = decal {
+                for &(id, level) in gore {
                     let key = (id, None);
                     order.push(key);
                     wanted.insert(key, gore_material(level, decal));
@@ -1827,6 +1850,7 @@ impl VfxPlay {
                     alpha: remote.alpha.clamp(0.0, 1.0),
                     falloff: remote.falloff,
                     invert: remote.spec.invert,
+                    gore: false,
                 },
             );
         }
@@ -2937,7 +2961,7 @@ mod tests {
     use super::{
         decal_target, decal_tint, emitter_paths, gore_material, particle_size_scale, hooked_nodes,
         is_crust_hook, light_colour, parse_effect_model, path_product, path_transform,
-        phase_animation, phase_curves, Curve, EmitterField, PathNode, GORE_OPACITY,
+        phase_animation, phase_curves, Curve, EmitterField, PathNode,
     };
     use glam::Vec3;
     use render::anim_dragonage::AnimData;
@@ -3120,23 +3144,19 @@ mod tests {
         assert!(burst.is_empty());
     }
 
-    /// Pass 798 (GUESSED look): gore level 0 mixes nothing in; level 1 mixes in the opacity share of the dark red at every
-    /// surface angle (the decal is a plain white, alpha 1), and a level above 1 is held to 1.
     #[test]
-    fn a_gore_level_mixes_blood_in_evenly_over_the_body() {
-        let decal = [1.0, 1.0, 1.0, 1.0];
-        let lit = [0.6, 0.6, 0.6];
-        for n_dot_v in [0.0, 0.3, 1.0] {
-            assert_eq!(gore_material(0.0, 0).weight(n_dot_v, 1.0), 0.0);
-            let full = gore_material(1.0, 0).weight(n_dot_v, 1.0);
-            assert!((full - GORE_OPACITY).abs() < 1e-3, "{n_dot_v}: {full}");
-            assert!((gore_material(3.0, 0).weight(n_dot_v, 1.0) - full).abs() < 1e-6);
-        }
-        let mixed = gore_material(1.0, 0).mix(lit, decal, 0.5);
-        assert!(
-            mixed[0] > mixed[1] && mixed[1] < lit[1],
-            "redder and darker: {mixed:?}"
-        );
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn the_installed_gore_volume_has_four_increasing_density_levels() {
+        let path = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let rm = aurora::dao::index_dao(&path).unwrap();
+        let texture = super::gore_texture(&rm).expect("decode the installed gore volume");
+        assert_eq!((texture.width, texture.height), (512, 512));
+        let stained: [usize; 4] = std::array::from_fn(|layer| {
+            texture.rgba.chunks_exact(4).filter(|pixel| pixel[layer] > 127).count()
+        });
+        assert!(stained.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(gore_material(-1.0, 0).alpha, 0.0);
+        assert_eq!(gore_material(2.0, 0).alpha, 1.0);
     }
 
     /// Pass 324: an emitter on a creature's hook takes the square of the hook's scale (the owner's scale

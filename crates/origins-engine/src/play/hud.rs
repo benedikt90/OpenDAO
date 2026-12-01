@@ -57,10 +57,14 @@ impl Play {
             Some(QuickEntry::Ability(a)) => self.use_ability(a.ability),
             // An item (a potion) is used as the inventory uses one (`World::use_item`), on the leader
             Some(QuickEntry::Item(_)) => match self.world.use_quick_item(lead, slot as i32) {
-                Ok(target) => self.log(format_args!(
-                    "quickslot {}: item used by {lead:?} on {target:?}",
-                    slot + 1
-                )),
+                Ok(target) => {
+                    self.accepted_ability_order();
+                    self.log(format_args!(
+                        "quickslot {}: item used by {lead:?} on {target:?}",
+                        slot + 1
+                    ));
+                }
+
                 Err(why) => self.log(format_args!("quickslot {} not used: {why}", slot + 1)),
             },
             None => self.log(format_args!("quickslot {} is empty", slot + 1)),
@@ -89,7 +93,7 @@ impl Play {
             .into_iter()
             .flatten()
             .find(|&t| {
-                wants_enemy && self.world.object(t).is_some_and(|o| o.active)
+                wants_enemy && self.world.creature_can_be_targeted(t)
                     && self.world.is_hostile_to(lead, t)
             });
         self.use_ability_on(ability, clicked);
@@ -103,9 +107,10 @@ impl Play {
         self.script_target = None;
         let lead = self.lead();
         match self.world.use_ability_command(lead, ability, clicked) {
-            Ok(target) => self.log(format_args!(
-                "{lead:?} uses ability {ability} on {target:?}"
-            )),
+            Ok(target) => {
+                self.accepted_ability_order();
+                self.log(format_args!("{lead:?} uses ability {ability} on {target:?}"));
+            }
             // No target in reach: the cursor takes one, as the game's targeting does
             Err(Refusal::NeedsTarget) => {
                 self.targeting = Some(ability);
@@ -116,6 +121,16 @@ impl Play {
                 self.show_refusal(lead, why);
             }
         }
+    }
+
+    /// Stop the old explicit attack order from reissuing itself after the ability resolves.
+    fn accepted_ability_order(&mut self) {
+        self.attacking = None;
+        self.attack_prefix = None;
+        self.arrival = None;
+        self.auto_goal = None;
+        self.auto_doors.clear();
+        self.steer_heading = None;
     }
 
     /// Show a refused use as a floaty over `object`, with the game's text for it (see
@@ -146,10 +161,13 @@ impl Play {
         self.script_target = None;
         let lead = self.lead();
         match self.world.use_ability_at(lead, ability, point) {
-            Ok(()) => self.log(format_args!(
-                "{lead:?} uses ability {ability} at {:.1}, {:.1}",
-                point[0], point[1]
-            )),
+            Ok(()) => {
+                self.accepted_ability_order();
+                self.log(format_args!(
+                    "{lead:?} uses ability {ability} at {:.1}, {:.1}",
+                    point[0], point[1]
+                ));
+            }
             Err(why) => {
                 self.log(format_args!("ability {ability} not used: {why:?}"));
                 self.show_refusal(lead, why);

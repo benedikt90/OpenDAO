@@ -95,6 +95,30 @@ pub(crate) fn relief_levels(map: &Texture) -> [[f32; 4]; 4] {
             levels[2 + tile / 4][tile % 4] = inverse;
         }
     }
+    // A valid atlas can contain fine or sparse details the sampled mip misses.
+    // Inspect the authored base once before calling an entire palette flat.
+    if levels[2..].iter().flatten().all(|&inverse| inverse == 0.0) {
+        let pixels = map.pixels();
+        let (w, h) = (map.width as usize, map.height as usize);
+        if pixels.len() == w * h * 4 {
+            for tile in 0..8 {
+                let x = (tile / 4 * 8 + 1) * w / 16;
+                let y = (tile % 4 * 8 + 1) * h / 32;
+                let (mut lo, mut hi) = (255u8, 0u8);
+                for row in y..y + h * 6 / 32 {
+                    for column in x..x + w * 6 / 16 {
+                        let value = pixels[(row * w + column) * 4];
+                        lo = lo.min(value);
+                        hi = hi.max(value);
+                    }
+                }
+                if hi.saturating_sub(lo) >= 8 {
+                    levels[tile / 4][tile % 4] = f32::from(lo) / 255.0;
+                    levels[2 + tile / 4][tile % 4] = 255.0 / f32::from(hi - lo);
+                }
+            }
+        }
+    }
     levels
 }
 

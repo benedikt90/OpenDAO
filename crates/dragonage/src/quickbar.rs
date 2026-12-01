@@ -538,7 +538,7 @@ impl World {
     pub fn current_enemy(&mut self, who: ObjectId) -> Option<ObjectId> {
         for command in self.command_queue(who) {
             if let Body::Attack { target } = command.borrow().body {
-                if self.object(target).is_some_and(|target| target.active) && self.is_hostile_to(who, target) {
+                if self.creature_can_be_targeted(target) && self.is_hostile_to(who, target) {
                     return Some(target);
                 }
             }
@@ -549,7 +549,7 @@ impl World {
             let Some(pos) = self.object(other).map(|o| o.position) else {
                 continue;
             };
-            if !self.is_hostile_to(who, other) {
+            if !self.creature_can_be_targeted(other) || !self.is_hostile_to(who, other) {
                 continue;
             }
             let d = (pos[0] - me[0]).hypot(pos[1] - me[1]);
@@ -636,7 +636,7 @@ impl World {
             location: Some(position),
         };
         let command = new_command(CommandType::UseAbility, Body::Ability(usage));
-        self.add_command(who, &command, true, true, None);
+        self.add_player_ability_command(who, &command);
         Ok(())
     }
 
@@ -680,7 +680,7 @@ impl World {
         };
         let command = new_command(CommandType::UseAbility, Body::Ability(usage));
         command.borrow_mut().objects.insert(1, item);
-        self.add_command(who, &command, true, true, None);
+        self.add_player_ability_command(who, &command);
         Ok(target)
     }
 

@@ -36,6 +36,8 @@ pub const HEAL: i32 = 1010;
 pub const DAMAGE: i32 = 1013;
 /// `EFFECT_TYPE_DEATH`: applying it kills the target (decompiled from ApplyEffectOnObject).
 pub const DEATH: i32 = 7;
+/// A living actor holds its corpse pose until the encounter script removes the effect.
+pub const SIMULATE_DEATH: i32 = 1045;
 /// `EFFECT_TYPE_SHAPECHANGE`: a modal form (the ability that made it is the effect's ability id). Its APPLY_EFFECT
 /// handler in `rules_core` sets the appearance row and the form's abilities; a save keeps the row (`PORT_APPEARANCE`).
 pub const SHAPECHANGE: i32 = 1004;
@@ -453,8 +455,9 @@ impl EffectSet {
         let mut best = None;
         for e in &self.active {
             let def = tables.effect(e.spec.kind);
-            let holds =
-                HELD_ANYWAY.contains(&e.spec.kind) || def.is_some_and(|d| d.flags & LOCK_MOVE != 0);
+            let holds = e.spec.kind == SIMULATE_DEATH
+                || HELD_ANYWAY.contains(&e.spec.kind)
+                || def.is_some_and(|d| d.flags & LOCK_MOVE != 0);
             if holds {
                 let animation = e
                     .spec

@@ -23,6 +23,7 @@ const DDSD_MIPMAPCOUNT: u32 = 0x0002_0000;
 const DDPF_FOURCC: u32 = 0x0000_0004;
 const DDPF_PALETTEINDEXED8: u32 = 0x0000_0020;
 const DDPF_RGB: u32 = 0x0000_0040;
+const DDPF_LUMINANCE: u32 = 0x0002_0000;
 const DDSCAPS2_CUBEMAP: u32 = 0x0000_0200;
 const DDSCAPS2_CUBEMAP_FACES: u32 = 0x0000_FC00;
 const DDSCAPS2_VOLUME: u32 = 0x0020_0000;
@@ -318,6 +319,15 @@ fn detect_layout(
 
     if pf_flags & DDPF_PALETTEINDEXED8 != 0 {
         return Err(DdsError::Unsupported("palettized textures"));
+    }
+    if pf_flags & DDPF_LUMINANCE != 0 && bit_count == 8 && masks == [0xff, 0, 0, 0] {
+        return Ok(Layout {
+            format: PixelFormat::Rgb8,
+            masked: Some(MaskedLayout {
+                bytes_per_pixel: 1,
+                masks: [0xff, 0xff, 0xff, 0],
+            }),
+        });
     }
     if pf_flags & DDPF_RGB == 0 || !matches!(bit_count, 16 | 24 | 32) {
         return Err(DdsError::UnsupportedFormat(format!(

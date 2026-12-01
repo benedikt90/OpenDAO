@@ -98,12 +98,62 @@ pub fn generate(
             }
         }
     }
+    let ground_frond_spans = if kind == Kind::Tree && !fronds.is_empty() {
+        ground_frond_spans(spt)
+    } else {
+        None
+    };
+    if let Some((parent_span, frond_span)) = ground_frond_spans {
+        ground_fronds(&mut g.foliage, fronds[0], parent_span, frond_span, atlas, &mut rng);
+        return g;
+    }
     match kind {
         Kind::Grass => grass(&mut g, &fronds, height, atlas, &mut rng),
         Kind::Bush => bush(&mut g, &leaf_rects, &fronds, height, atlas, &mut rng),
         Kind::Tree => tree(&mut g, spt, &leaf_rects, &fronds, height, atlas, &mut rng),
     }
     g
+}
+
+/// Ground-frond models can have a tree ID like the others. A root stub with
+/// longer runners and much smaller secondary fronds describes ground growth;
+/// giving it a conifer trunk and texturing its runners with the twig enlarges
+/// the visible stem well beyond the size of the authored frond.
+fn ground_frond_spans(spt: &SptFile) -> Option<(f32, f32)> {
+    if !spt.fronds || spt.leaves {
+        return None;
+    }
+    let scale = |level: usize| {
+        let [a, b] = spt.levels.get(level)?.length_scale?;
+        Some((a + b) * 0.5)
+    };
+    let (root, runner, frond) = (scale(0)?, scale(1)?, scale(2)?);
+    let size = spt.size?;
+    (root <= 0.025 && runner >= root * 4.0 && frond > 0.0 && runner >= frond * 2.0)
+        .then_some((size * runner, size * frond))
+}
+
+fn ground_fronds(
+    mesh: &mut Mesh,
+    rect: [f32; 4],
+    runner: f32,
+    frond: f32,
+    atlas: (u32, u32),
+    rng: &mut Rng,
+) {
+    let aspect = rect_aspect(rect, atlas);
+    let radius = (runner * 0.35).min(frond * 1.4);
+    for i in 0..8 {
+        let azimuth = (i as f32 + rng.next() * 0.5) * std::f32::consts::TAU / 8.0;
+        let radial = Vec3::new(azimuth.cos(), azimuth.sin(), 0.0);
+        let base = radial * (rng.next() * radius);
+        let direction = (radial + Vec3::Z * (0.2 + 0.45 * rng.next())).normalize();
+        let length = frond * (0.8 + 0.4 * rng.next());
+        // Draw the stem from more than one view angle without erecting a trunk.
+        for roll in [0.0, 1.0] {
+            drooping_frond(mesh, base, direction, length, length * aspect, length * 0.10, roll, rect);
+        }
+    }
 }
 
 /// A random one of `rects`.
@@ -706,6 +756,26 @@ mod tests {
         let g = generate(&spt, Kind::Tree, 35.0, (1024, 2048), 7);
         assert!(!g.foliage.vertices.is_empty());
         assert!(g.foliage.vertices.iter().all(|v| v.uv0[0] <= 0.5));
+    }
+
+    #[test]
+    fn a_tree_named_ground_frond_uses_secondary_branch_length() {
+        let mut spt = model(false, true);
+        spt.size = Some(20.0);
+        spt.levels.push(level(0.0, 1.0, 10.0, 10.0));
+        spt.levels[0].length_scale = Some([0.01, 0.01]);
+        spt.levels[1].length_scale = Some([0.45, 0.45]);
+        spt.levels[2].length_scale = Some([0.09, 0.11]);
+        let plant = generate(&spt, Kind::Tree, 20.0, (128, 2048), 1);
+        assert!(plant.bark.vertices.is_empty());
+        assert!(!plant.foliage.vertices.is_empty());
+        for triangle in plant.foliage.indices.chunks_exact(3) {
+            let point = |i: usize| Vec3::from(plant.foliage.vertices[triangle[i] as usize].position);
+            assert!(point(0).distance(point(1)) < 1.4);
+            assert!(point(1).distance(point(2)) < 1.4);
+            assert!(point(2).distance(point(0)) < 1.4);
+        }
+        assert!(plant.foliage.vertices.iter().all(|v| v.position[2] < 1.5));
     }
 
     #[test]

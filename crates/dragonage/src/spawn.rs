@@ -17,7 +17,7 @@ use std::time::Duration;
 use aurora::filetype;
 use aurora::gff3::{Gff3, Struct as Gff3Struct};
 use aurora::locstring::LocString;
-use nwscript::ObjectId;
+use nwscript::{ObjectId, Variable};
 
 use crate::events::EventType;
 use crate::object;
@@ -61,6 +61,16 @@ pub struct ItemInfo {
     pub icon: String,
 }
 
+const CREATURE_SPAWN_DEAD: &str = "CREATURE_SPAWN_DEAD";
+
+/// A model animation requested by SetObjectActive at a change of logical activity.
+#[derive(Clone, Copy)]
+struct ActivityAnimation {
+    animation: i32,
+    start: Duration,
+    end: Duration,
+}
+
 /// The state creation and destruction keep. The world drops an object's entries when it is removed.
 #[derive(Default)]
 pub struct SpawnState {
@@ -77,6 +87,7 @@ pub struct SpawnState {
     pub(crate) appearance: HashMap<ObjectId, i32>,
     pub(crate) placeable_health: HashMap<ObjectId, i32>,
     pub(crate) placeable_max_health: HashMap<ObjectId, i32>,
+    activity_animations: HashMap<ObjectId, ActivityAnimation>,
     /// Destructions waiting for their time, by game time they are due.
     pending_destroy: Vec<(Duration, ObjectId)>,
 }
@@ -92,6 +103,7 @@ impl SpawnState {
         self.appearance.remove(&id);
         self.placeable_health.remove(&id);
         self.placeable_max_health.remove(&id);
+        self.activity_animations.remove(&id);
         self.pending_destroy.retain(|&(_, other)| other != id);
     }
 }
@@ -200,11 +212,18 @@ impl World {
         o.spawned = true;
         o.area = self.area_for(at);
         o.enable_events(true);
+        o.vars = crate::world::read_vars(&top).map_err(|e| e.to_string())?;
+        o.seeded = o
+            .vars
+            .entries()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value.clone()))
+            .collect();
         let id = self.insert(o);
         // The worn gear is made now, so that inventory queries see it before anything asks.
         self.ensure_creature(id);
         if spawn_event {
-            self.fire(id, EventType::SPAWN, ObjectId::INVALID);
+            self.spawn_events(&[id]);
         }
         Ok(id)
     }
@@ -287,9 +306,9 @@ impl World {
         }
         object.object_type & object_type::CREATURE != 0
             && self.is_dead(id)
-            && self
-                .inventory_of(id)
-                .is_some_and(|inventory| !inventory.carried.is_empty())
+            && !self.party_members().contains(&id)
+            && (self.game.int_or(id, "Money", 0) > 0 || self.inventory_of(id)
+                .is_some_and(|inventory| self.droppable_items_in(inventory).next().is_some()))
     }
 
     /// Make an item object from blueprint `resref` (UTI) with `stack` items. A blueprint that
@@ -497,6 +516,7 @@ impl World {
     /// Destroy the objects whose delayed destruction is due. Called from [`World::tick`].
     pub(crate) fn tick_spawn(&mut self) {
         let now = self.now();
+        self.creation.activity_animations.retain(|_, animation| now < animation.end);
         let pending = std::mem::take(&mut self.creation.pending_destroy);
         let mut later = Vec::new();
         let mut due = Vec::new();
@@ -548,6 +568,7 @@ impl World {
         if let Some(inventory) = self.inventory_mut(creature) {
             inventory.carried.retain(|item| !loot.contains(item));
             inventory.equipped.retain(|_, item| !loot.contains(item));
+            inventory.other_set.retain(|_, item| !loot.contains(item));
         }
         for item in loot {
             self.give_item(bag, item);
@@ -560,11 +581,12 @@ impl World {
     /// The items `creature` wears or carries whose droppable flag is set (IsItemDroppable, 1 when no flag was given).
     fn droppable_items(&self, creature: ObjectId) -> Vec<ObjectId> {
         self.inventory_of(creature)
-            .map(|inventory| inventory.all().collect::<Vec<_>>())
+            .map(|inventory| self.droppable_items_in(inventory).collect())
             .unwrap_or_default()
-            .into_iter()
-            .filter(|&item| self.game.int_or(item, "ItemDroppable", 1) != 0)
-            .collect()
+    }
+
+    fn droppable_items_in<'a>(&'a self, inventory: &'a crate::inventory::Inventory) -> impl Iterator<Item = ObjectId> + 'a {
+        inventory.all().filter(|&item| self.game.int_or(item, "ItemDroppable", 1) != 0)
     }
 
     /// The body bag SpawnBodyBag made for `creature`, if it still exists.
@@ -828,6 +850,64 @@ impl World {
             .collect()
     }
 
+    /// Authored permanent corpses use 1; 2 is the fake death that a script can clear to start an encounter.
+    pub(crate) fn spawn_death_mode(&self, id: ObjectId) -> i32 {
+        self.object(id)
+            .filter(|o| o.object_type & object_type::CREATURE != 0)
+            .and_then(|object| object.vars.get_in(crate::script::funcs_object::slot::INT, CREATURE_SPAWN_DEAD))
+            .and_then(|value| match value {
+                Variable::Int(mode) => Some(*mode),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// A creature posing as a corpse until the script wakes it. Older saves may only have the
+    /// authored variable, while the normal effect can also be applied independently by scripts.
+    pub fn creature_dormant(&self, id: ObjectId) -> bool {
+        self.spawn_death_mode(id) == 2
+            || self.rules.creature_has_effect(id, crate::rules::effects::SIMULATE_DEATH)
+    }
+
+    /// Play the independent visual effect and animation requested by SetObjectActive.
+    pub(crate) fn start_activity_animation(&mut self, id: ObjectId, animation: i32, vfx: i32) {
+        self.creation.activity_animations.remove(&id);
+        if !self.contains(id) {
+            return;
+        }
+        if vfx > 0 {
+            self.push_visual_request(id, vfx, 0.0);
+        }
+        if animation <= 0 {
+            return;
+        }
+        let Some(entry) = self.animation_entry_of(id, animation) else {
+            return;
+        };
+        let Ok(duration) = Duration::try_from_secs_f32(entry.duration) else {
+            return;
+        };
+        if duration.is_zero() {
+            return;
+        }
+        let start = self.now();
+        self.creation.activity_animations.insert(id, ActivityAnimation {
+            animation,
+            start,
+            end: start.saturating_add(duration),
+        });
+    }
+
+    /// The activation clip and seconds played. A deactivated actor is drawn while its
+    /// disappearance clip runs, but immediately leaves interaction and combat.
+    pub fn activity_animation(&self, id: ObjectId) -> Option<(i32, f32)> {
+        let transition = self.creation.activity_animations.get(&id)?;
+        let now = self.now();
+        (now < transition.end).then(|| {
+            (transition.animation, now.saturating_sub(transition.start).as_secs_f32())
+        })
+    }
+
     /// The group of creature `id` (its blueprint's `GroupId`; the hero is 0), for the harness's log.
     pub fn debug_group_of(&mut self, id: ObjectId) -> i32 {
         crate::script::funcs_group::group_of(self, id)
@@ -835,6 +915,7 @@ impl World {
 
     /// `SetObjectActive`: an active creature fights and perceives; an inactive one is static.
     pub fn debug_set_object_active(&mut self, id: ObjectId, active: bool) {
+        self.start_activity_animation(id, 0, 0);
         if let Some(object) = self.object_mut(id) {
             object.active = active;
             if object.object_type & object_type::CREATURE != 0 {

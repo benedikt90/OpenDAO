@@ -1588,20 +1588,30 @@ fn set_max_inventory_size(world: &mut World, ctx: &mut FunctionContext<'_>) -> R
     Ok(())
 }
 
-/// Moves the creature's carried items to another creature. Equipped items stay put (unverified).
+/// Move carried items between holders. The stock placeable script uses this for automatic
+/// harvesting, passing the container first and the creature that used it second.
 fn move_all_items(world: &mut World, ctx: &mut FunctionContext<'_>) -> Result<(), Error> {
     let (Some(from), Some(to)) = (object_param(world, ctx, 0), object_param(world, ctx, 1)) else {
         return Ok(());
     };
-    if from == to || !world.ensure_creature(to) {
+    if from == to {
         return Ok(());
     }
-    let carried = match world.rules.creatures.get_mut(&from) {
-        Some(creature) => std::mem::take(&mut creature.inventory.carried),
-        None => return Ok(()),
-    };
-    if let Some(creature) = world.rules.creatures.get_mut(&to) {
-        creature.inventory.carried.extend(carried);
+    world.stock_on_first_use(from);
+    let from_container = world.rules.containers.contains_key(&from);
+    let loot_to_party = from_container && world.party_members().contains(&to);
+    let carried = world.inventory_of(from).map(|inventory| inventory.carried.clone()).unwrap_or_default();
+    for item in carried {
+        if world.owner_of(item) != Some(from) {
+            continue;
+        }
+        if loot_to_party {
+            if !world.take_loot_if_room(item, to) {
+                break;
+            }
+        } else {
+            world.move_item_to(item, to);
+        }
     }
     Ok(())
 }

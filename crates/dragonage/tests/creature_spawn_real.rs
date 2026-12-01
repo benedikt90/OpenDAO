@@ -139,6 +139,83 @@ fn the_dalish_bereskarn_is_a_class_19_rank_3_boss_at_level_1() {
     assert!((maximum - 260.0).abs() < 0.01, "health maximum {maximum}");
 }
 
+/// Two live skeletons are staged as bodies. The real trigger wakes them, while
+/// decorative dead skeletons in the same room stay dead and keep their own state.
+#[test]
+#[ignore = "needs DAO_PATH (the install)"]
+fn dalish_ambush_wakes_simulated_deaths_without_reviving_corpses() {
+    use dragonage::events::{Event, EventType};
+
+    let mut world = area_with_hero("bed110ar_elven_ruins", 1);
+    let hero = world.hero().unwrap();
+    let sleepers: Vec<_> = ["bed110cr_skeleton", "bed110cr_skeleton2"]
+        .into_iter()
+        .flat_map(|tag| world.objects_with_tag(tag))
+        .copied()
+        .filter(|&id| world.creature_dormant(id) && world.object(id).unwrap().position[0] > -80.0)
+        .collect();
+    assert_eq!(sleepers.len(), 2);
+    let corpses: Vec<_> = world
+        .objects_with_tag("bed110cr_skeleton")
+        .iter()
+        .copied()
+        .filter(|&id| world.is_dead(id))
+        .collect();
+    assert!(!corpses.is_empty());
+    for &sleeper in &sleepers {
+        assert!(!world.is_dead(sleeper));
+        assert!(world.is_disabled(sleeper));
+        assert_eq!(world.disabled_by(sleeper), Some(1045));
+    }
+    world.tick_simulation(0.05); // Seed the presentation's held effect.
+    let trigger = world.objects_with_tag("bed110tr_skeleton")[0];
+    world.dispatch(Event::new(EventType::ENTER, hero, hero).delivered_to(trigger));
+    world.tick_simulation(0.05);
+    for sleeper in sleepers {
+        assert!(!world.creature_dormant(sleeper), "the trigger released {sleeper:?}");
+        assert!(!world.is_dead(sleeper));
+        assert_eq!(world.activity_animation(sleeper).map(|(id, _)| id), Some(263));
+    }
+    assert!(corpses.into_iter().all(|corpse| world.is_dead(corpse)));
+}
+
+/// The spider trigger requests the appearance row. Both fresh and placed
+/// creatures use the same animation and hold movement while it runs.
+#[test]
+#[ignore = "needs DAO_PATH (the install)"]
+fn dalish_spider_trigger_plays_the_authored_appearance() {
+    use dragonage::events::{Event, EventType};
+
+    let mut world = area_with_hero("bed110ar_elven_ruins", 1);
+    let hero = world.hero().unwrap();
+    world.object_mut(hero).unwrap().position = [12.2, 0.0, 0.0];
+    let trigger = world.objects_with_tag("bed110tr_spider_north")[0];
+    world.dispatch(Event::new(EventType::ENTER, hero, hero).delivered_to(trigger));
+    let spiders: Vec<_> = world
+        .objects_with_tag("bed110cr_weak_spider")
+        .iter()
+        .copied()
+        .filter(|&id| world.object(id).unwrap().active)
+        .collect();
+    assert!(!spiders.is_empty(), "the trigger activates the area's spiders");
+    for &id in &spiders {
+        let (animation, time) = world.activity_animation(id).expect("the spider appears");
+        assert_eq!((animation, time), (648, 0.0));
+        assert!(world.is_disabled(id), "no ordinary move can replace appearance");
+        assert_eq!(
+            world.animation_entry_of(id, animation).and_then(|entry| entry.ani).as_deref(),
+            Some("c_spidera.appr.ani")
+        );
+    }
+    // Leave the timed animation body state and its movement hold together.
+    for _ in 0..34 {
+        world.tick_simulation(0.1);
+    }
+    for id in spiders {
+        assert!(world.activity_animation(id).is_none());
+    }
+}
+
 /// Ostagar's darkspawn against the Slot_2 save (the hero was level 4 when they spawned; the area band is levels 3 to
 /// 7 and the rank's `nLevelScale` is -1, so level 3). `genlock_mace` is class 3 by its package 30 (the blueprint says
 /// base 1): Strength 15, Dexterity 19, Willpower 16, Magic 10, Cunning 14, Constitution 14, Attack 55, Defense 50,
@@ -316,5 +393,43 @@ fn a_fresh_ostagar_raid_saves_the_soldiers_worn_armour() {
             "saved armour modifiers: {:?}",
             soldier.modifiers
         );
+    }
+}
+
+#[test]
+#[ignore = "needs DAO_PATH (the install)"]
+fn both_dalish_elfroot_plants_transfer_their_authored_loot_once() {
+    use dragonage::actions::{new_command, Body, CommandType, Status};
+
+    let mut world = area_with_hero("bed100ar_forest_clearing", 1);
+    let hero = world.hero().unwrap();
+    let plants = world.objects_with_tag("genip_herb_07_autoloot").to_vec();
+    assert_eq!(plants.len(), 2);
+    let elfroot_units = |world: &World| {
+        world.debug_backpack_items("gen_im_cft_reg_elfroot")
+            .into_iter()
+            .map(|(item, _, _)| world.item_stack_of(item).unwrap_or(1))
+            .sum::<i32>()
+    };
+    let mut expected = elfroot_units(&world);
+    for plant in plants {
+        assert!(world.is_lootable(plant));
+        let [x, y, z] = world.object(plant).unwrap().position;
+        world.object_mut(hero).unwrap().position = [x, y + 0.6, z];
+        for newly_looted in [true, false] {
+            world.take_requests();
+            assert!(!world.click_placeable(hero, plant));
+            let use_plant = new_command(CommandType::UseObject, Body::Use { target: plant });
+            world.add_command(hero, &use_plant, true, false, None);
+            for _ in 0..10 {
+                world.tick(0.03);
+            }
+            assert_eq!(use_plant.borrow().status, Status::Done);
+            assert_eq!(use_plant.borrow().result, 1);
+            expected += i32::from(newly_looted);
+            assert_eq!(elfroot_units(&world), expected);
+            assert!(!world.is_lootable(plant));
+            assert!(world.take_requests().iter().all(|request| request.routine != "OpenInventory"));
+        }
     }
 }

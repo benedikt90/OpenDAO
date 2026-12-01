@@ -33,7 +33,7 @@ use crate::det::{HashMap, HashSet};
 use aurora::resman::ResMan;
 use aurora::{filetype, Result};
 use render::model_dragonage::{
-    msh_name, MaterialData, ModelData, ModelNode, RoomModel, RoomModels,
+    area_room_layouts, msh_name, MaterialData, ModelData, ModelNode, RoomModel, RoomModels,
 };
 
 use crate::area::Area;
@@ -1107,8 +1107,8 @@ impl Collision {
     }
 
     /// Collision geometry of an area: the environment layout (`<environment>.rml`), then the
-    /// layouts of its rooms. Each has up to three layouts, `<name>`, `<name>_0` and `<name>_1`,
-    /// as in the scene (`viewer::assets::SceneBuilder::room`). A missing one is left out.
+    /// layouts of its rooms. Use the same primary layouts as the scene: loading a distant terrain
+    /// mesh along with the near one places a second walk surface over the ground.
     ///
     /// Models without a PHY are visual only and are skipped. Water meshes are left out. The
     /// ground is not set here, see [`Collision::set_terrain`].
@@ -1118,13 +1118,16 @@ impl Collision {
             ..Collision::default()
         };
         let mut water = HashMap::default();
-        collision.add_layouts(rm, &area.environment, &mut water, true)?;
-        for room in &area.rooms {
-            if room.file.is_empty() {
-                continue;
-            }
+        let rooms = area.rooms.iter().filter(|room| !room.file.is_empty());
+        let (environment, layouts) = area_room_layouts(
+            rm,
+            &area.environment,
+            rooms.clone().map(|room| room.file.as_str()),
+        );
+        collision.add_layouts(rm, environment, &mut water, true)?;
+        for (room, layout) in rooms.zip(layouts) {
             let start = (collision.primitives.len(), collision.triangles.len());
-            collision.add_layouts(rm, &room.file, &mut water, false)?;
+            collision.add_layouts(rm, layout, &mut water, false)?;
             if let Ok(id) = i32::try_from(room.id) {
                 collision.room_geometry.push((
                     id,
@@ -1139,15 +1142,15 @@ impl Collision {
         Ok(collision.indexed())
     }
 
-    /// Add the models of the layouts `<name>`, `<name>_0` and `<name>_1` that exist.
+    /// Add the models of the room’s primary layouts that are not already loaded.
     fn add_layouts(
         &mut self,
         rm: &ResMan,
-        name: &str,
+        layouts: Vec<String>,
         water: &mut HashMap<String, bool>,
         environment: bool,
     ) -> Result<()> {
-        for layout in [name.to_owned(), format!("{name}_0"), format!("{name}_1")] {
+        for layout in layouts {
             let Ok(bytes) = rm.get(&layout, ftype("rml")) else {
                 continue;
             };
@@ -3912,6 +3915,29 @@ mod real_data {
             routed >= 3,
             "paths from the start point in at least 3 areas, got {routed}"
         );
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn dalish_camp_uses_the_near_terrain_for_its_walk_surface() {
+        let game = PathBuf::from(std::env::var_os("DAO_PATH").expect("set DAO_PATH"));
+        let rm = index_dao(&game).unwrap();
+        let campaigns = Campaigns::discover(&game);
+        let node = campaigns
+            .campaign("Single Player")
+            .unwrap()
+            .area_node("bed200ar_dalish_camp")
+            .unwrap();
+        let area = load_area(&rm, &node.area, &node.environment).unwrap();
+        let nav = NavMesh::build(&rm, &area).unwrap();
+        for tag in ["bed200cr_maren", "bed200cr_ilen", "bed200cr_merrill"] {
+            let actor = area.creatures.iter().find(|actor| actor.tag == tag).unwrap();
+            let [x, y, z] = actor.position;
+            // Their authored placements lie on the near triangles. The distant
+            // layout formerly supplied a false floor more than 0.5 m above them.
+            let floor = nav.collision().floor_height(x, y, z + 1.0).unwrap();
+            assert!((floor - z).abs() < 0.08, "{tag}: floor {floor}, feet {z}");
+        }
     }
 
     /// The Redcliffe village, with its lake: the environment layout is in the collision, its water

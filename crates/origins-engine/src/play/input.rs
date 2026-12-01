@@ -308,6 +308,13 @@ impl Play {
     pub(super) fn interact(&mut self, index: usize) {
         let kind = self.tracked[index].kind;
         let object = self.tracked[index].object;
+        if self.object_of(index as u32 + 1).is_none() {
+            return;
+        }
+        if self.world.is_dead(object) && self.world.is_lootable(object) {
+            self.use_object(object, Then::Nothing);
+            return;
+        }
         match kind {
             InstanceKind::Waypoint(_) => {
                 if let Some(position) = self.world.object(object).map(|o| o.position) {
@@ -435,7 +442,7 @@ impl Play {
         if let Some(ability) = self.targeting {
             return self.targeting_cursor(ability, camera, size, at);
         }
-        let Some(index) = self.hover else {
+        let Some(index) = self.hover.and_then(|index| self.object_of(index as u32 + 1)) else {
             return match self.floor_at(camera, size, at) {
                 Some(point) if self.world.area_transition_at(point) => "area_transition",
                 Some(_) => "standard",
@@ -446,6 +453,8 @@ impl Play {
         let lead = self.lead();
         match kind {
             InstanceKind::Creature(_) if self.world.is_hostile_to(lead, object) => "attack",
+            InstanceKind::Creature(_) | InstanceKind::Follower(_)
+                if self.world.is_dead(object) && self.world.is_lootable(object) => "chest",
             InstanceKind::Creature(k) if !self.creature_conversation(k).is_empty() => "converse",
             InstanceKind::Follower(_) => "converse",
             InstanceKind::Placeable(_) => {
@@ -485,7 +494,10 @@ impl Play {
         index: Option<usize>,
         floor: Option<[f32; 3]>,
     ) -> Option<(ObjectId, [f32; 3])> {
-        if let Some(object) = index.map(|index| self.tracked[index].object) {
+        if let Some(object) = index
+            .and_then(|index| self.object_of(index as u32 + 1))
+            .map(|index| self.tracked[index].object)
+        {
             if let Some((object_type, position)) = self
                 .world
                 .object(object)

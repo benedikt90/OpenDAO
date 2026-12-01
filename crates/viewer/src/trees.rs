@@ -304,6 +304,10 @@ pub(crate) fn tree_draws(
         let Some(Some(real)) = real_cache.get(name) else {
             continue;
         };
+        // Low ground fronds can share the tree model naming convention.
+        if real.bark.is_none() {
+            continue;
+        }
         let mut card = card_of(name, kind);
         let aspect = card.width / card.height;
         card.height = (real.bounds.max.z - real.bounds.min.z).max(f32::EPSILON);

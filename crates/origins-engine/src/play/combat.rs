@@ -1340,7 +1340,7 @@ impl Play {
     /// through the scripts (`Body::Attack`). Returns false when the creature is not hostile.
     pub(super) fn attack_hostile(&mut self, target: ObjectId) -> bool {
         let lead = self.lead();
-        if !self.world.is_hostile_to(lead, target) {
+        if !self.world.creature_can_be_targeted(target) || !self.world.is_hostile_to(lead, target) {
             return false;
         }
         self.log(format_args!("attacking {target:?}"));
@@ -1372,7 +1372,7 @@ impl Play {
             .collect();
         let mut candidates: Vec<(f32, ObjectId)> = Vec::new();
         for object in creatures {
-            if !self.world.is_hostile_to(lead, object) || self.world.is_dead(object) {
+            if !self.world.creature_can_be_targeted(object) || !self.world.is_hostile_to(lead, object) {
                 continue;
             }
             let Some(p) = self.world.object(object).map(|o| o.position) else {
@@ -1564,8 +1564,7 @@ impl Play {
         let lead = self.lead();
         // The order ends with the target; the party's own fighting back goes on from there (or the scripted
         // order's next creature)
-        if !self.world.contains(target)
-            || self.world.is_dead(target)
+        if !self.world.creature_can_be_targeted(target)
             || !self.world.is_hostile_to(lead, target)
         {
             self.attacking = None;
@@ -1774,6 +1773,15 @@ impl Play {
                 AnimEvent::Disabled {
                     kind, animation, ..
                 } => {
+                    if kind == dragonage::rules::effects::SIMULATE_DEATH {
+                        let die = self.anim.find_body_state(&trees, animation)
+                            .or_else(|| self.anim.find_body(&trees, &["die"]));
+                        if let Some(die) = die {
+                            let rest = self.anim.in_tree(&die.tree, "dieloop").map(|found| found.clip);
+                            self.acting.insert(who, super::anim::dead_on_load_acting(now, die.clip, rest));
+                        }
+                        continue;
+                    }
                     if let Some((first, looped)) = self.anim.disabled(
                         &trees,
                         kind,
@@ -1796,6 +1804,11 @@ impl Play {
                     self.log(format_args!("{who:?} is thrown back"));
                 }
                 AnimEvent::Recovered { kind, .. } => {
+                    if kind == dragonage::rules::effects::SIMULATE_DEATH {
+                        // The world drives and times the dying pose's get-up clip independently.
+                        self.acting.remove(&who);
+                        continue;
+                    }
                     match self.anim.recovered(&trees, kind) {
                         Some(up) => {
                             self.say(who, &up);

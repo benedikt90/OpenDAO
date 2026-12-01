@@ -999,6 +999,21 @@ impl World {
     /// The base item for recipe scrolls, consumed when the party acquires one.
     pub(crate) const RECIPE_BASE_ITEM: i32 = 108;
 
+    /// Take loot if the shared backpack has room. Copper adds directly to party gold.
+    pub(crate) fn take_loot_if_room(&mut self, item: ObjectId, acquirer: ObjectId) -> bool {
+        let money = self
+            .rules
+            .items
+            .get(&item)
+            .is_some_and(|record| record.base_item == Self::CURRENCY_BASE_ITEM);
+        let capacity = self.backpack_capacity();
+        if !money && capacity >= 0 && self.rules.backpack.carried.len() >= capacity as usize {
+            self.inventory_full();
+            return false;
+        }
+        self.take_into_backpack(item, acquirer)
+    }
+
     /// Put `item` into the party backpack in play, as a container take or a store purchase does. When the item
     /// was held elsewhere, INVENTORY_REMOVED fires at its old holder and INVENTORY_ADDED at `acquirer` (see
     /// [`World::fire_inventory_added`]). False if the item does not exist.
