@@ -41,7 +41,7 @@ pub const DEFAULTS: &[(&str, f64)] = &[
     ("GameOptions.LootShimmer", 1.0),
     ("GameOptions.PlotAssist", 1.0),
     ("GameOptions.DifficultyLevel", 1.0),
-    // 0: the Whisky user's saved `Documents/BioWare/Dragon Age/Settings/DragonAge.ini` (IniVersion=1040, written by the game;
+    // 0: a retail `Documents/BioWare/Dragon Age/Settings/DragonAge.ini` (IniVersion=1040, written by the game;
     // every other `[GameOptions]` value there is this table's) holds `SubtitlesLevel=0`; the exe's own default is not decoded.
     ("GameOptions.SubtitlesLevel", 0.0),
     ("GameOptions.RevealPlotHelp", 1.0),

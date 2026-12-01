@@ -424,16 +424,12 @@ mod tests {
         assert!(matches!(err, Error::Format(_)), "{err}");
     }
 
-    /// Decode every frame and audio packet of every `.bik` under `$DAO_PATH` (default: the
-    /// Whisky bottle), dumping frame 0 and a middle frame of each as PNG into the temp dir.
+    /// Decode every frame and audio packet of every `.bik` under `$DAO_PATH`, dumping frame 0
+    /// and a middle frame of each as PNG into the temp dir.
     #[test]
-    #[ignore = "needs Dragon Age: Origins; set DAO_PATH"]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
     fn decodes_all_dao_bik_files() {
-        let default = format!(
-            "{}/Library/Containers/com.franke.Whisky/Bottles/REDACTED-BOTTLE-ID/drive_c/GOG Games/Dragon Age Origins",
-            std::env::var("HOME").unwrap_or_default()
-        );
-        let root = std::path::PathBuf::from(std::env::var("DAO_PATH").unwrap_or(default));
+        let root = std::path::PathBuf::from(std::env::var("DAO_PATH").expect("set DAO_PATH"));
         let files = crate::reader::files_with_extension(&root, "bik");
         assert!(!files.is_empty(), "no .bik files under {}", root.display());
 

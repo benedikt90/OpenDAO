@@ -88,4 +88,4 @@ OpenDAO is licensed under the **GNU GPL version 3 or later**. Third-party depend
 
 The Rust engine was developed with **xoreos** as a reference. **Dragon Age Save Editor**, by Aleksei Tovkachev and contributors, served as a reference for save-field names and identifiers. [xoreos](https://github.com/xoreos/xoreos) · [Upstream authors](UPSTREAM-AUTHORS) · [Dragon Age Save Editor](https://github.com/AlekseiTovkachev/dragon-age-save-editor)
 
-Dragon Age and its assets belong to their respective owners. OpenDAO is an independent project.
+Dragon Age and its assets belong to their respective owners. OpenDAO is an independent project and is not affiliated with, sponsored by, or endorsed by Electronic Arts or BioWare. The showcase screenshots are captures of the commercial game, included for comparison.
