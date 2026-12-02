@@ -1,6 +1,146 @@
 # OpenDAO showcase
 
-The [current gallery](index.html) shows fresh gameplay captures, material and outdoor comparisons, wind in motion, and examples of room acoustics. [Capture notes and cases](current/README.md)
+In-game screenshots and matched comparisons. Open a screenshot for the full-size capture or a clip preview to watch it.
+
+[OpenDAO README](../README.md) · [Interactive gallery](index.html) · [Capture notes](current/README.md) · [Frame timings and methodology](performance/README.md)
+
+[Water](#water) · [Outdoor detail](#outdoor-detail) · [Materials](#materials) · [Room acoustics](#room-acoustics) · [Gameplay](#gameplay) · [Earlier Wine comparison](#earlier-renderer-comparison)
+
+## Water
+
+### Depth-aware shallows
+
+Redcliffe’s lakebed shows through near the bank, then fades into deeper water. Wind-driven ripples cross the surface. Only `EnhancedWater` changes in this pair.
+
+| Enhanced water off | Enhanced water on |
+| --- | --- |
+| [![Redcliffe shallows with enhanced water off](current/shallows-off.jpg)](current/shallows-off.jpg) | [![Redcliffe shallows with enhanced water on](current/shallows-on.jpg)](current/shallows-on.jpg) |
+
+### Live boat reflections
+
+The ship in the background and the nearby hull appear in the water. Enhanced water is on in both views. Only `LiveWaterReflections` changes.
+
+| Live reflections off | Live reflections on |
+| --- | --- |
+| [![Redcliffe harbor with live reflections off](current/harbor-off.jpg)](current/harbor-off.jpg) | [![Redcliffe harbor with live boat reflections on](current/harbor-on.jpg)](current/harbor-on.jpg) |
+
+## Outdoor detail
+
+### Ground cover beside the road
+
+Lothering gains grass and ferns along the road edges while the travel route stays clear. Placement considers terrain, slope, and shelter. Wind is off in both meadow close-ups.
+
+| Scene | Ambient detail off | Ambient detail on |
+| --- | --- | --- |
+| Lothering road | [![Roadside without procedural ground cover](current/ground-cover-off.jpg)](current/ground-cover-off.jpg) | [![Roadside with procedural grass and ferns](current/ground-cover-on.jpg)](current/ground-cover-on.jpg) |
+| Meadow close-up | [![Meadow without procedural ground cover](current/meadow-cover-off.jpg)](current/meadow-cover-off.jpg) | [![Meadow with grass and ferns](current/meadow-cover-on.jpg)](current/meadow-cover-on.jpg) |
+
+### Wind at ground level
+
+The motion clips show `AmbientWind` off on the left and on at the right. Sheltered plants stay still. The legacy SpeedTree sway is available with shared wind off.
+
+| Procedural grass in Lothering | Authored plant in Redcliffe |
+| --- | --- |
+| [![Matched grass close-ups in Lothering](current/wind-grass.jpg)](current/wind-grass.mp4) | [![Matched flower and leaf close-ups in Redcliffe](current/wind-authored.jpg)](current/wind-authored.mp4) |
+| `AmbientDetail` is on. Watch the blade tips as the gust passes. | `AmbientDetail` is off. Watch the light leaves and flower heads. |
+| [Open grass clip (MP4)](current/wind-grass.mp4) | [Open authored plant clip (MP4)](current/wind-authored.mp4) |
+
+### Dalish camp canopy
+
+These earlier replays use `AmbientDetail` off. Shared wind also moves exposed falling leaves, smoke, and mist.
+
+| Ambient wind off | Ambient wind on |
+| --- | --- |
+| [![Dalish camp canopy with ambient wind off](current/wind-off.jpg)](current/wind-off.mp4) | [![Dalish camp canopy with ambient wind on](current/wind-on.jpg)](current/wind-on.mp4) |
+| [Open wind-off clip (MP4)](current/wind-off.mp4) | [Open wind-on clip (MP4)](current/wind-on.mp4) |
+
+## Materials
+
+### Relief on Lothering cobblestones
+
+Look across the joints at a shallow angle. `TerrainRelief` adds apparent depth to the road surface. `MaterialRelief` supports other eligible opaque materials with authored height maps. Both flags change in this pair.
+
+| Relief off | Relief on |
+| --- | --- |
+| [![Lothering cobblestones with relief off](current/relief-off.jpg)](current/relief-off.jpg) | [![Lothering cobblestones with relief on](current/relief-on.jpg)](current/relief-on.jpg) |
+
+### Wet stone under a light
+
+A forced-rain diagnostic isolates wetness on the same road. During play, the engine uses authored rain and checks shelter before wetting surfaces.
+
+| Dry reference | Forced-rain diagnostic |
+| --- | --- |
+| [![Dry cobblestone road](current/wetness-off.jpg)](current/wetness-off.jpg) | [![Cobblestone road under forced rain](current/wetness-on.jpg)](current/wetness-on.jpg) |
+
+### Eluvian reflection
+
+A fixed view in the Dalish ruins shows the far arch reflected in the glass. Only `MaterialReflections` changes. The same option also adjusts material highlights and the projection of indoor reflection probes.
+
+| Material reflections off | Material reflections on |
+| --- | --- |
+| [![Eluvian with material reflections off](current/mirror-off.jpg)](current/mirror-off.jpg) | [![Eluvian reflecting the far arch](current/mirror-on.jpg)](current/mirror-on.jpg) |
+
+### Character skin in close-up
+
+`SkinShading` softens direct light and adds fine surface detail while keeping the character’s shadow response in step with clothing. Compare the cheek and forehead with shadows enabled in both views.
+
+| Skin shading off | Skin shading on |
+| --- | --- |
+| [![Character face with skin shading off](current/skin-off.jpg)](current/skin-off.jpg) | [![Character face with skin shading on](current/skin-on.jpg)](current/skin-on.jpg) |
+
+### Cloth sheen
+
+The sheen gently brightens the fibers at a low viewing angle. Compare the red ring and the far half of the carpet.
+
+| Cloth sheen off | Cloth sheen on |
+| --- | --- |
+| [![Carpet with cloth sheen off](current/cloth-off.png)](current/cloth-off.png) | [![Carpet with cloth sheen on](current/cloth-on.png)](current/cloth-on.png) |
+
+[![Cloth sheen off on the left and on at the right under a moving light](current/cloth-motion.jpg)](current/cloth-motion.mp4)
+
+[Open the matched moving-light clip (MP4)](current/cloth-motion.mp4)
+
+### Brushed metal
+
+The highlight changes shape along the length of the sword as the light moves. Compare the bright strip on the blade. The leather grip keeps its original response.
+
+| Brushed metal off | Brushed metal on |
+| --- | --- |
+| [![Sword with brushed metal off](current/metal-off.png)](current/metal-off.png) | [![Sword with brushed metal on](current/metal-on.png)](current/metal-on.png) |
+
+[![Brushed metal off on the left and on at the right under a moving light](current/metal-motion.jpg)](current/metal-motion.mp4)
+
+[Open the matched moving-light clip (MP4)](current/metal-motion.mp4)
+
+### Hair and beard close-ups
+
+`HairShading` follows the strand direction in the original textures. In Eamon’s close-up, the bright patch across the moustache softens and highlights spread along the hair and beard.
+
+| Scene | Hair shading off | Hair shading on |
+| --- | --- | --- |
+| Eamon | [![Eamon’s hair and beard with hair shading off](current/hair-beard-off.jpg)](current/hair-beard-off.jpg) | [![Eamon’s hair and beard with hair shading on](current/hair-beard-on.jpg)](current/hair-beard-on.jpg) |
+| Copper hair in Redcliffe | [![Copper hair with hair shading off](current/hair-copper-off.jpg)](current/hair-copper-off.jpg) | [![Copper hair with hair shading on](current/hair-copper-on.jpg)](current/hair-copper-on.jpg) |
+
+## Room acoustics
+
+The same footsteps play with the game’s authored preset and with dynamic room acoustics. The optional mode uses room dimensions and nearby surface materials to change early reflections and decay. Music is disabled in these clips.
+
+| Room | Authored room preset | Dynamic room acoustics |
+| --- | --- | --- |
+| Dust Town home | [Open authored preset (MP3)](current/home-off.mp3) | [Open dynamic acoustics (MP3)](current/home-on.mp3) |
+| Circle Tower | [Open authored preset (MP3)](current/tower-off.mp3) | [Open dynamic acoustics (MP3)](current/tower-on.mp3) |
+
+## Gameplay
+
+| Gnawed Noble Tavern | Dalish camp |
+| --- | --- |
+| [![Gnawed Noble Tavern](current/tavern.jpg)](current/tavern.jpg) | [![Dalish camp](current/dalish.jpg)](current/dalish.jpg) |
+| Updated interior lighting and posed character shadows. | Updated outdoor lighting, foliage, and ground cover. |
+
+| Eamon’s dialogue | Performance overlay |
+| --- | --- |
+| [![Eamon’s dialogue](current/eamon.jpg)](current/eamon.jpg) | [![In-game performance overlay](current/stats.jpg)](current/stats.jpg) |
+| Authored conversation camera and replies. | Press **F3** to show frame rate, frame time, CPU frame time, and draw counts. |
 
 ## Earlier renderer comparison
 

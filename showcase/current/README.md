@@ -1,21 +1,21 @@
 # Current OpenDAO showcase
 
-[Open the visual gallery](../index.html) · [Earlier 2K Wine comparisons](../wine.html#archive) · [Frame timings](../performance/index.html)
+[Open the showcase](../README.md) · [Earlier 2K Wine comparisons](../wine.html#archive) · [Frame timings](../performance/index.html)
 
 | Case | What to look for |
 | --- | --- |
-| [Depth-aware shallows](../index.html#shallows) | Redcliffe’s lakebed fades with depth, with wind-driven ripples across the surface. [Off](shallows-off.jpg) · [On](shallows-on.jpg) |
-| [Live water reflections](../index.html#harbor) | The large vessel and the distant ship reflect in the same lake. [Off](harbor-off.jpg) · [On](harbor-on.jpg) |
-| [Ground cover](../index.html#ground-cover) | Look along Lothering’s road edges or compare a close-up of grass and ferns with wind disabled. [Meadow off](meadow-cover-off.jpg) · [Meadow on](meadow-cover-on.jpg) |
-| [Shared wind](../index.html#wind) | Matched crops show [procedural grass in Lothering](wind-grass.mp4) and [an authored herb in Redcliffe](wind-authored.mp4). Wind is off on the left and on at the right. |
-| [Cobblestone relief](../index.html#relief) | Look at the edges and joints of the stone. [Off](relief-off.jpg) · [On](relief-on.jpg) |
-| [Weather wetness](../index.html#wetness) | A controlled rain diagnostic shows how wet stone darkens and reflects light. [Dry](wetness-off.jpg) · [Wet](wetness-on.jpg) |
-| [The Eluvian](../index.html#mirror) | Look for the reflected arch inside the glass. [Off](mirror-off.jpg) · [On](mirror-on.jpg) |
-| [Skin shading](../index.html#skin) | Inspect the face at full size for differences in highlights and scattered light. [Off](skin-off.jpg) · [On](skin-on.jpg) |
-| [Cloth sheen](../index.html#cloth) and [brushed metal](../index.html#metal) | Watch the same light sweep over a shipped [carpet](cloth-motion.mp4) and [sword blade](metal-motion.mp4). |
-| [Hair and beards](../index.html#hair) | Match reflections along Eamon’s swept-back hair and moustache with [the option off](hair-beard-off.jpg) and [on](hair-beard-on.jpg). |
-| [Room acoustics](../index.html#acoustics) | Listen to matched footsteps in the Dust Town home and the Circle Tower with the authored presets and the optional room geometry and surface response. |
-| [Gameplay and frame stats](../index.html#gameplay) | Updated captures from the [Gnawed Noble Tavern](tavern.jpg), [Dalish camp](dalish.jpg), and [Eamon’s dialogue](eamon.jpg). Press **F3** in-game for the [performance overlay](stats.jpg). |
+| [Depth-aware shallows](../README.md#depth-aware-shallows) | Redcliffe’s lakebed fades with depth, with wind-driven ripples across the surface. [Off](shallows-off.jpg) · [On](shallows-on.jpg) |
+| [Live water reflections](../README.md#live-boat-reflections) | The large vessel and the distant ship reflect in the same lake. [Off](harbor-off.jpg) · [On](harbor-on.jpg) |
+| [Ground cover](../README.md#ground-cover-beside-the-road) | Look along Lothering’s road edges or compare a close-up of grass and ferns with wind disabled. [Meadow off](meadow-cover-off.jpg) · [Meadow on](meadow-cover-on.jpg) |
+| [Shared wind](../README.md#wind-at-ground-level) | Matched crops show [procedural grass in Lothering](wind-grass.mp4) and [an authored herb in Redcliffe](wind-authored.mp4). Wind is off on the left and on at the right. |
+| [Cobblestone relief](../README.md#relief-on-lothering-cobblestones) | Look at the edges and joints of the stone. [Off](relief-off.jpg) · [On](relief-on.jpg) |
+| [Weather wetness](../README.md#wet-stone-under-a-light) | A controlled rain diagnostic shows how wet stone darkens and reflects light. [Dry](wetness-off.jpg) · [Wet](wetness-on.jpg) |
+| [The Eluvian](../README.md#eluvian-reflection) | Look for the reflected arch inside the glass. [Off](mirror-off.jpg) · [On](mirror-on.jpg) |
+| [Skin shading](../README.md#character-skin-in-close-up) | Inspect the face at full size for differences in highlights and scattered light. [Off](skin-off.jpg) · [On](skin-on.jpg) |
+| [Cloth sheen](../README.md#cloth-sheen) and [brushed metal](../README.md#brushed-metal) | Watch the same light sweep over a shipped [carpet](cloth-motion.mp4) and [sword blade](metal-motion.mp4). |
+| [Hair and beards](../README.md#hair-and-beard-close-ups) | Match reflections along Eamon’s swept-back hair and moustache with [the option off](hair-beard-off.jpg) and [on](hair-beard-on.jpg). |
+| [Room acoustics](../README.md#room-acoustics) | Listen to matched footsteps in the Dust Town home and the Circle Tower with the authored presets and the optional room geometry and surface response. |
+| [Gameplay and frame stats](../README.md#gameplay) | Updated captures from the [Gnawed Noble Tavern](tavern.jpg), [Dalish camp](dalish.jpg), and [Eamon’s dialogue](eamon.jpg). Press **F3** in-game for the [performance overlay](stats.jpg). |
 
 ## Capture notes
 

@@ -2,15 +2,15 @@
 
 OpenDAO is an open-source Rust engine for **Dragon Age: Origins**. The main Origins campaign is now mostly functional and playable, from character creation and the origin stories through exploration, dialogue, combat, and quest progression. It uses data from your installed copy of the game. The engine is still in development, with known gaps in some campaign branches, add-ins, effects, and save handling.
 
-[Build and run](#build-and-run) · [Current showcase](showcase/index.html) · [Earlier Wine comparisons](showcase/wine.html#archive) · [Frame timings](showcase/performance/index.html)
+[Build and run](#build-and-run) · [Current showcase](showcase/README.md) · [Earlier Wine comparisons](showcase/wine.html#archive) · [Frame timings](showcase/performance/index.html)
 
 ## Screenshots
 
-The current showcase includes matched captures for live reflections, depth-aware water, ground cover, materials, and mirrors. It also includes wind in motion, room acoustics you can listen to, and updated gameplay shots. [Visual gallery](showcase/index.html) · [Capture notes](showcase/current/README.md)
+The current showcase includes matched captures for live reflections, depth-aware water, ground cover, materials, and mirrors. It also includes wind in motion, room acoustics you can listen to, and updated gameplay shots. [Visual gallery](showcase/README.md) · [Capture notes](showcase/current/README.md)
 
 | Redcliffe lake | Dalish camp |
 | --- | --- |
-| [![The ship and its reflection at Redcliffe](showcase/current/harbor-on.jpg)](showcase/index.html#harbor) | [![The party in the Dalish camp](showcase/current/dalish.jpg)](showcase/index.html#gameplay) |
+| [![The ship and its reflection at Redcliffe](showcase/current/harbor-on.jpg)](showcase/README.md#live-boat-reflections) | [![The party in the Dalish camp](showcase/current/dalish.jpg)](showcase/README.md#gameplay) |
 
 ## What OpenDAO adds
 
