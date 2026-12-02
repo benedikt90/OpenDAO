@@ -17,7 +17,7 @@ The current showcase includes matched captures for live reflections, depth-aware
 - **Dynamic lighting and shadows.** Selected local lights can cast soft shadows that follow the poses of the player and other characters. Contact shadows help ground nearby objects. Blending between lighting probes can smooth lighting transitions as characters move.
 - **More expressive close-ups.** Skin scattering softens facial lighting during dialogue. When a scene has no authored gaze, eligible speakers can look toward their conversation partner’s eyes. Optional effects add subtle shadows around the eyes and jaw, eye highlights, expression-driven wrinkle shading, and gradual focus changes in eligible shots.
 - **Water and outdoor life.** Optional depth-aware shallows, wind-driven ripples, live reflections, ground cover, and habitat-based leaves and insects. Shared gusts move exposed vegetation, smoke, and mist.
-- **Material shading.** Optional height-map relief, wet surfaces, fabric sheen, brushed metal, and skin shading use the game's shipped assets. Indoor reflection probes and physical mirrors can also be enhanced.
+- **Material shading.** Optional height-map relief, wet surfaces, fabric sheen, brushed metal, skin shading, and hair and beard shading use the game's shipped assets. Indoor reflection probes and physical mirrors can also be enhanced.
 - **Room acoustics.** The engine uses the game’s authored reverb presets by default. An optional mode uses room size and surface material to adapt how sound reflects and decays.
 - **A native desktop launcher.** Choose an installation, campaign, save slot, and graphics configuration. The **Engine options** tab explains rendering, advanced, diagnostic, and benchmark controls. Settings are saved locally.
 
@@ -50,6 +50,7 @@ Optional effects are enabled in the file passed to `--config`. Set a key to `1` 
 | Depth-aware shallows and live water reflections | `VideoOptions.EnhancedWater`, `VideoOptions.LiveWaterReflections` |
 | Terrain and authored material height maps | `VideoOptions.TerrainRelief`, `VideoOptions.MaterialRelief` |
 | Wetness, cloth sheen, brushed metal, and skin shading | `VideoOptions.WeatherWetness`, `VideoOptions.ClothSheen`, `VideoOptions.BrushedMetal`, `VideoOptions.SkinShading` |
+| Hair and beard shading | `VideoOptions.HairShading` |
 
 ## Performance
 

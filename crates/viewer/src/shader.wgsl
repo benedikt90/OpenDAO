@@ -44,7 +44,7 @@ struct Camera {
     sun_to: vec4<f32>,
     // rgb: sun colour.
     sun_color: vec4<f32>,
-    // rgb: ambient irradiance.
+    // rgb: ambient irradiance. w: optional hair and beard shading.
     ambient: vec4<f32>,
     // x: lightmap RGB multiplier. y: directional baked detail. z: highlight shoulder. w: display-space exposure gain.
     lightmap: vec4<f32>,
@@ -159,6 +159,8 @@ struct Object {
     metal: vec4<f32>,
     // Microfiber sheen: strength, inverse roughness, authored skin-mask presence.
     cloth_sheen: vec4<f32>,
+    // Authored plant root relative to the draw, inverse height, peak sway and phase.
+    plant_wind: vec4<f32>,
 }
 
 const SURFACE_EYELASH: u32 = 10u;
@@ -288,24 +290,31 @@ fn gust_at(position: vec2<f32>) -> f32 {
 fn static_vertex(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     var world = object.model * vec4<f32>(v.position, 1.0);
-    // Wind sway of a tree's foliage and cards (`flags.z` 2 and 3, see `trees.rs`): uv1 is the peak distance in metres and
-    // the tree's phase. Ambient wind shares the particles' air velocity and uses local flutter.
-    // The original fallback keeps its independent gust and flutter.
-    if (object.flags.z > 1.5) {
-        var sway: vec2<f32>;
-        if (camera.wind.z != 0.0) {
-            let phase = v.uv1.y;
+    // SpeedTree and procedural ground cover store their motion in uv1. Ordinary
+    // plant meshes keep their lightmap coordinates and derive sway from height.
+    let plant = object.plant_wind.z > 0.0;
+    if (object.flags.z > 1.5 || plant) {
+        var sway = vec2<f32>(0.0);
+        var weight = v.uv1.x;
+        if (camera.wind.z != 0.0 && any(camera.wind.xy != vec2<f32>(0.0))) {
+            let phase = select(v.uv1.y, object.plant_wind.w, plant);
+            if (plant) {
+                let root = object.model[3].z + object.plant_wind.x;
+                let height = clamp((world.z - root) * object.plant_wind.y, 0.0, 1.0);
+                weight = object.plant_wind.z * height * height;
+            }
             let flow = camera.wind.xy * gust_at(world.xy);
             let bend = 0.68 + 0.22 * sin(2.0 * camera.wind.w + phase);
             let flutter = 0.12 * sin(4.1 * camera.wind.w + phase * 3.0 + world.x + world.y);
             sway = flow * bend + vec2<f32>(-flow.y, flow.x) * flutter;
-        } else {
+        } else if (camera.wind.z == 0.0 && object.flags.z < 4.5 && !plant) {
+            // Preserve the legacy SpeedTree sway when shared outdoor wind is disabled.
             let t = camera.fog_params.y;
             let gust = 0.7 * sin(t * 1.3 + v.uv1.y) + 0.3 * sin(t * 0.47 + v.uv1.y * 0.6) + 0.3;
             let flutter = 0.25 * sin(t * 4.1 + v.uv1.y * 3.0 + world.x + world.y);
             sway = gust * vec2<f32>(0.9, 0.44) + flutter * vec2<f32>(-0.44, 0.9);
         }
-        world = vec4<f32>(world.xy + v.uv1.x * sway, world.z, 1.0);
+        world = vec4<f32>(world.xy + weight * sway, world.z, 1.0);
     }
     out.clip = camera.view_proj * world;
     out.normal = (object.normal_matrix * vec4<f32>(v.normal, 0.0)).xyz;
@@ -1728,7 +1737,12 @@ fn skin_lighting(f: VertexOut, n: vec3<f32>, color: vec3<f32>, mask: vec4<f32>, 
     let reflected = dielectric_fresnel(max(dot(geom, view), 0.0), 0.028);
     var lit = skin.color * max(ambient, vec3<f32>(0.0)) * (indirect * (1.0 - gloss * reflected));
     if (any(sun > vec3<f32>(0.0)) && dot(sun_direction, sun_direction) > 1e-8) {
-        lit += sun * material_sun_visibility(f.world) * direct_skin(skin, normalize(sun_direction));
+        // Match the base character path: probed characters use their authored
+        // character sun without the environment shadow map. Preview lighting
+        // uses the same receiver-aware shadow visibility as the base preview.
+        var visibility = 1.0;
+        if (!has_probe) { visibility = sun_visibility(f.world); }
+        lit += sun * visibility * direct_skin(skin, normalize(sun_direction));
     }
     // The existing draw light slots bound this loop for gameplay characters.
     for (var k = 0u; k < light_slots(); k++) {
@@ -1744,7 +1758,7 @@ fn skin_lighting(f: VertexOut, n: vec3<f32>, color: vec3<f32>, mask: vec4<f32>, 
         let incoming = direct_skin(skin, to / distance);
         if (any(incoming > vec3<f32>(0.0))) {
             lit += camera.point_color[i].rgb * (falloff * falloff * POINT_LIGHT_GAIN
-                * material_local_visibility(i, f.world)) * incoming;
+                * local_visibility(i, f.world)) * incoming;
         }
     }
     return lit;
@@ -2192,13 +2206,21 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         let n = normalize(f.normal);
         let strand = normalize(f.tangent.xyz + n * (packed.r * 0.4 - 0.2));
         let view = normalize(camera.eye.xyz - f.world);
-        var spec_light = vec3<f32>(0.0);
+        // At gameplay distances retain the simpler authored highlights. The
+        // alpha-tested and blended passes keep their original coverage rules.
+        let detail = select(0.0, 1.0 - smoothstep(3.5, 8.0, f.depth), camera.ambient.w > 0.5);
+        let hair = HairLight(strand, n, view, spec_tint, color, packed.a, texel.a, detail);
+        var sun = normalize(vec3<f32>(0.35, -0.45, 0.82));
+        var sun_color = vec3<f32>(0.6);
         if (camera.char_sun.w > 0.5 && dot(camera.sun_to.xyz, camera.sun_to.xyz) > 1e-12) {
-            spec_light += camera.char_sun.rgb * hair_lobes(strand, view, normalize(camera.sun_to.xyz), spec_tint);
-        } else {
-            let fallback = normalize(vec3<f32>(0.35, -0.45, 0.82));
-            spec_light += vec3<f32>(0.6) * hair_lobes(strand, view, fallback, spec_tint);
+            sun = normalize(camera.sun_to.xyz);
+            sun_color = camera.char_sun.rgb;
         }
+        var sun_visibility = 1.0;
+        if (detail > 0.0 && any(sun_color > vec3<f32>(0.0))) {
+            sun_visibility = material_sun_visibility(f.world);
+        }
+        var spec_light = sun_color * hair_light_response(hair, sun, sun_visibility);
         for (var k = 0u; k < light_slots(); k++) {
             let at = light_at(k);
             if (at < 0 || !light_applies(u32(at))) { continue; }
@@ -2210,9 +2232,9 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             if (d >= radius || d < 1e-4) { continue; }
             let attenuation = cos(1.5707964 * d / radius);
             spec_light += camera.point_color[i].rgb * local_visibility(i, f.world) * attenuation * attenuation
-                * hair_lobes(strand, view, to / d, spec_tint);
+                * hair_light_response(hair, to / d, 1.0);
         }
-        lit += packed.a * spec_light;
+        lit += spec_light;
     }
 
     // Optional artistic transmission for generated tree foliage only.
@@ -2335,6 +2357,53 @@ fn hair_lobes(strand: vec3<f32>, view: vec3<f32>, light: vec3<f32>, tint: vec3<f
     let primary = object.water[0].x * pow(sine, max(object.water[0].y * 8.0, 0.0001));
     let secondary = pow(sine, max(object.water[0].z, 0.0001));
     return vec3<f32>(primary) + tint * secondary;
+}
+
+struct HairLight {
+    strand: vec3<f32>,
+    normal: vec3<f32>,
+    view: vec3<f32>,
+    tint: vec3<f32>,
+    color: vec3<f32>,
+    specular: f32,
+    coverage: f32,
+    detail: f32,
+}
+
+// Evaluate a narrow dielectric ribbon and a broader pigmented lobe along
+// the existing strand direction. Thin, backlit parts of a card also scatter
+// transmitted light forward. Only direct lights feed these terms.
+fn hair_light_response(hair: HairLight, light: vec3<f32>, visibility: f32) -> vec3<f32> {
+    var legacy = vec3<f32>(0.0);
+    if (hair.detail < 1.0) {
+        legacy = hair.specular * hair_lobes(hair.strand, hair.view, light, hair.tint);
+        if (hair.detail == 0.0) { return legacy; }
+    }
+    let normal = select(-hair.normal, hair.normal, dot(hair.normal, hair.view) >= 0.0);
+    let facing = dot(normal, light);
+    let view_facing = clamp(dot(normal, hair.view), 0.0, 1.0);
+    let half_vector = hair.view + light;
+    let half_len2 = dot(half_vector, half_vector);
+    let half_dir = half_vector * inverseSqrt(max(half_len2, 1e-8));
+    let tilt = dot(hair.strand, half_dir);
+    let secondary_tilt = tilt - 0.10;
+    let sharpness = clamp(object.water[0].y * 0.9 + 16.0, 16.0, 80.0);
+    let broadness = clamp(object.water[0].z * 0.28 + 6.0, 6.0, 24.0);
+    let primary = exp2(-sharpness * tilt * tilt);
+    let secondary = exp2(-broadness * secondary_tilt * secondary_tilt);
+    let fresnel = dielectric_fresnel(clamp(dot(hair.view, half_dir), 0.0, 1.0), 0.046);
+    let reflection = hair.specular * smoothstep(-0.08, 0.35, facing) * step(1e-6, half_len2) * (
+        vec3<f32>(min(fresnel, 0.34) * (0.55 + 0.5 * min(object.water[0].x, 1.0)) * primary)
+        + clamp(hair.tint, vec3<f32>(0.0), vec3<f32>(0.45)) * secondary * 0.65);
+
+    let forward = max(-dot(hair.view, light), 0.0);
+    let scattering = forward * forward;
+    let thin = 1.0 - smoothstep(0.38, 1.0, hair.coverage);
+    let across_strands = 1.0 - abs(dot(hair.strand, light));
+    let transmittance = sqrt(clamp(hair.color, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let transmission = transmittance * (0.10 + 0.33 * thin) * (1.0 - 0.55 * view_facing)
+        * scattering * scattering * across_strands * smoothstep(0.0, 0.6, -facing);
+    return mix(legacy, (reflection + transmission) * visibility, hair.detail);
 }
 
 // The lights the draw takes: the four the engine chose for the object (`pick_lights` in gpu.rs), or

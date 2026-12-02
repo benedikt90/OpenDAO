@@ -445,6 +445,7 @@ pub fn prepare_cover(
             cutout: true,
             fade: true,
             keep_near: true,
+            plant_wind: [0.0; 4],
             terrain: false,
             terrain_blend: None,
             surface: Surface::Opaque,

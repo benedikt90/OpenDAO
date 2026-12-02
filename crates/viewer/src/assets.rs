@@ -2430,7 +2430,7 @@ impl<'a> Loader<'a> {
                         .unwrap_or(WHITE_TEXTURE)
                 };
                 configure_emitter_uv(self.rm, &mut emitter);
-                let wind_response = if ambient && (crate::wind::enabled() || crate::outdoors::detail_enabled())
+                let wind_response = if ambient && crate::wind::enabled()
                     && matches!(blend, crate::particles::ParticleBlend::Alpha | crate::particles::ParticleBlend::Additive)
                 {
                     crate::wind::response(&emitter, &model.name, &node.name,
@@ -2790,6 +2790,7 @@ impl<'a> Loader<'a> {
             cutout: material.cutout,
             fade: false,
             keep_near: false,
+            plant_wind: [0.0; 4],
             terrain: material.terrain,
             terrain_blend,
             surface: if knob("ORIGINS_TINTED_GLASS", 0.0) > 0.5
@@ -3783,6 +3784,13 @@ impl<'a> SceneBuilder<'a> {
                     &mut draws,
                 ),
             }
+            if placement.ambient && placement.clip.is_none()
+                && wind.is_some_and(|wind| wind != crate::wind::Wind::CALM)
+            {
+                crate::wind::prepare_authored_plants(
+                    &mut draws[first..], sheltered,
+                );
+            }
             if poses.len() > poses_before {
                 let radius = skinned_radius(&draws[first..]);
                 if let Some(pose) = poses.last_mut() {
@@ -4100,6 +4108,7 @@ fn marker_draw(texture: usize, center: Vec3, half: f32) -> Draw {
         cutout: false,
         fade: false,
         keep_near: false,
+        plant_wind: [0.0; 4],
         terrain: false,
         terrain_blend: None,
         surface: Surface::Opaque,

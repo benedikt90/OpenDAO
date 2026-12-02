@@ -164,6 +164,9 @@ pub struct Draw {
     /// With `fade`: the draw still sways but is not dithered near the camera. The real geometry of a tree
     /// (pass 792: the dither speckled a fern the cutscene camera stood next to; the original has no such fade).
     pub keep_near: bool,
+    /// Root height relative to the draw, inverse plant height, peak sway and phase.
+    /// Nonzero only on exposed authored plant geometry.
+    pub plant_wind: [f32; 4],
     /// A terrain piece (`terrain.mat`): lit by the lightmap, the sun and the ambient only, not by
     /// point lights (`terrain1.psh` has no light loop).
     pub terrain: bool,
@@ -1383,6 +1386,7 @@ mod tests {
             cutout: false,
             fade: false,
             keep_near: false,
+            plant_wind: [0.0; 4],
             terrain: false,
             terrain_blend: None,
             surface: Surface::Opaque,
@@ -1423,6 +1427,7 @@ mod tests {
             cutout: false,
             fade: false,
             keep_near: false,
+            plant_wind: [0.0; 4],
             terrain: false,
             terrain_blend: None,
             surface: Surface::Opaque,

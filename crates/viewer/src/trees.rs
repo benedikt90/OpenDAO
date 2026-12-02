@@ -833,6 +833,7 @@ fn tree_draw(
         cutout,
         fade: true,
         keep_near,
+        plant_wind: [0.0; 4],
         terrain: false,
         terrain_blend: None,
         surface: Surface::Opaque,

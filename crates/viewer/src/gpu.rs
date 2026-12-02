@@ -63,6 +63,13 @@ pub(crate) fn material_reflections() -> bool {
     MATERIAL_REFLECTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HAIR_SHADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Select the close-up hair and beard shader for newly created renderers.
+pub fn set_hair_shading_enabled(enabled: bool) {
+    HAIR_SHADING.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 static LIVE_WATER_REFLECTIONS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -839,6 +846,7 @@ struct ObjectUniform {
     metal: [f32; 4],
     /// Microfiber sheen strength, inverse roughness, and presence of a skin mask.
     cloth_sheen: [f32; 4],
+    plant_wind: [f32; 4],
 }
 
 /// A decal the engine blends into a creature's own materials (an effect's remote material, root
@@ -889,7 +897,7 @@ struct CameraUniform {
     sun_to: [f32; 4],
     /// rgb: sun colour.
     sun_color: [f32; 4],
-    /// rgb: ambient irradiance.
+    /// rgb: ambient irradiance. w: optional hair and beard shading.
     ambient: [f32; 4],
     /// x: lightmap RGB multiplier.
     lightmap: [f32; 4],
@@ -1269,6 +1277,7 @@ pub struct Renderer {
     interior_exposure: bool,
     skin_scatter: Cell<bool>,
     skin_shading: bool,
+    hair_shading: bool,
     dialogue_lighting: Cell<bool>,
     diagnostic_no_dialogue_scatter: Cell<bool>,
     /// The format of the targets the pipelines write to.
@@ -1718,6 +1727,7 @@ pub(crate) struct GpuDraw {
     /// The reflection constants as uploaded (see [`Draw::reflection`]).
     reflection: [f32; 2],
     cloth_sheen: [f32; 4],
+    plant_wind: [f32; 4],
     /// Whether the draw casts into the sun's shadow maps (see [`Draw::cast_shadow`]).
     pub(crate) cast_shadow: bool,
     /// Whether the draw skips the sun's shadow maps, as uploaded (see [`Draw::receive_shadow`]).
@@ -1871,6 +1881,7 @@ impl GpuDraw {
                 relief: self.relief,
                 metal: self.metal,
                 cloth_sheen: self.cloth_sheen,
+                plant_wind: self.plant_wind,
             },
         );
         gpu.queue.write_buffer(
@@ -2557,6 +2568,7 @@ impl Renderer {
                     .is_ok_and(|v| v.parse::<f32>().is_ok_and(|v| v > 0.5)),
             ),
             skin_shading: crate::assets::skin_shading_enabled(),
+            hair_shading: HAIR_SHADING.load(std::sync::atomic::Ordering::Relaxed),
             dialogue_lighting: Cell::new(false),
             diagnostic_no_dialogue_scatter: Cell::new(
                 std::env::var("ORIGINS_DIAGNOSTIC_NO_DIALOGUE_SCATTER").as_deref() == Ok("1"),
@@ -3069,6 +3081,7 @@ impl Renderer {
                     relief,
                     metal,
                     cloth_sheen,
+                    plant_wind: draw.plant_wind,
                 },
             );
             let uniform_offset = index * stride;
@@ -3208,6 +3221,7 @@ impl Renderer {
                 falloff: draw.falloff,
                 reflection: draw.reflection,
                 cloth_sheen,
+                plant_wind: draw.plant_wind,
                 cast_shadow: draw.cast_shadow,
                 no_receive_shadow: !draw.receive_shadow,
                 probe_selection: Cell::new(None),
@@ -3224,7 +3238,7 @@ impl Renderer {
                     probe_blended_sh: [[[0.0; 4]; 4]; 3],
                 }),
                 group,
-                world: Cell::new(world_bounds(local_bounds, draw.transform)),
+                world: Cell::new(plant_world_bounds(local_bounds, draw.transform, draw.plant_wind[2])),
                 local_bounds,
                 hidden: Cell::new(false),
                 tree_lod: scene.tree_lod.get(&index).cloned(),
@@ -3412,7 +3426,7 @@ impl Renderer {
             transform,
             ..draw.state.get()
         });
-        draw.world.set(world_bounds(draw.local_bounds, transform));
+        draw.world.set(plant_world_bounds(draw.local_bounds, transform, draw.plant_wind[2]));
         draw.posed_world.set(None);
         // A static caster moved: its shadow in the cached static maps is out of date
         if draw.influences.is_none() && crate::shadow::casts(draw) {
@@ -3920,6 +3934,7 @@ impl Renderer {
         camera.lightmap[3] = exposure;
         camera.lightmap[1] = f32::from(self.directional_lightmaps.get());
         camera.eye[3] = f32::from(u8::from(self.eye_catchlight));
+        camera.ambient[3] = f32::from(self.hair_shading);
         camera.point_count[2] = f32::from(u8::from(self.face_indirect_shadows.get()));
         camera.point_count[3] = if self.dialogue_lighting.get() {
             if self.diagnostic_no_dialogue_scatter.get() {
@@ -4951,7 +4966,7 @@ fn visible_draws(
 ) {
     lists.opaque.clear();
     lists.translucent.clear();
-    let cover_eye = scene.wind.filter(|wind| wind.traveling()).map(|_| eye_of(view_proj));
+    let mut cover_eye = None;
     for (index, draw) in scene.draws.iter().enumerate() {
         match kind {
             ViewKind::Mirror(panels) if panels.iter().any(|panel| index == panel.draw) => continue,
@@ -4961,7 +4976,8 @@ fn visible_draws(
                 || draw.flags[2] == 5.0 => continue,
             _ => {}
         }
-        if let Some(eye) = cover_eye.filter(|_| draw.flags[2] == 5.0) {
+        if draw.flags[2] == 5.0 {
+            let eye = *cover_eye.get_or_insert_with(|| eye_of(view_proj));
             let bounds = draw.world.get();
             let closest = eye.clamp(bounds.min, bounds.max);
             if closest.distance_squared(eye) >= crate::outdoors::COVER_DISTANCE.powi(2) {
@@ -5185,6 +5201,15 @@ fn world_bounds(local: Option<Aabb>, transform: Mat4) -> Aabb {
     world
 }
 
+fn plant_world_bounds(local: Option<Aabb>, transform: Mat4, sway: f32) -> Aabb {
+    let mut bounds = world_bounds(local, transform);
+    // Bound the same horizontal displacement as the shader, including peak gusts.
+    let pad = Vec3::new(3.6 * sway, 3.6 * sway, 0.0);
+    bounds.min -= pad;
+    bounds.max += pad;
+    bounds
+}
+
 /// How far a skinned draw's weights may be from summing to one, before the draw is not bounded.
 const SKIN_WEIGHT_TOLERANCE: f32 = 1e-4;
 
@@ -5370,6 +5395,7 @@ struct DrawMaps {
     relief: f32,
     metal: [f32; 4],
     cloth_sheen: [f32; 4],
+    plant_wind: [f32; 4],
 }
 
 fn object_uniform(
@@ -5411,6 +5437,7 @@ fn object_uniform(
         probe_blended_sh: maps.probe_blended_sh,
         metal: maps.metal,
         cloth_sheen: maps.cloth_sheen,
+        plant_wind: maps.plant_wind,
         remote: maps.remote.map_or([[0.0; 4]; 2], |r| {
             [
                 r.tint,
@@ -5879,6 +5906,7 @@ mod tests {
             cutout: false,
             fade: false,
             keep_near: false,
+            plant_wind: [0.0; 4],
             terrain: false,
             terrain_blend: None,
             surface: Surface::Opaque,
@@ -6577,8 +6605,22 @@ mod tests {
                 .count()
         };
         assert!(changed_pixels(&scene) > 30);
+        let wind = scene.wind.take();
+        assert_eq!(changed_pixels(&scene), 0, "procedural cover has no legacy sway");
+        scene.wind = wind;
         scene.draws[0].vertices[2].uv1[0] = 0.0;
-        assert_eq!(changed_pixels(&scene), 0);
+        assert_eq!(changed_pixels(&scene), 0, "sheltered cover stays still");
+
+        let draw = &mut scene.draws[0];
+        draw.material = "flowerwild_01".into();
+        draw.fade = false;
+        draw.cutout = false;
+        crate::wind::prepare_authored_plants(&mut scene.draws, &mut |_| true);
+        assert_eq!(changed_pixels(&scene), 0, "sheltered authored plants stay still");
+        crate::wind::prepare_authored_plants(&mut scene.draws, &mut |_| false);
+        assert!(changed_pixels(&scene) > 30, "authored plants bend in exposed air");
+        scene.wind = None;
+        assert_eq!(changed_pixels(&scene), 0, "authored plant motion needs shared wind");
     }
 
     #[test]
@@ -6871,6 +6913,74 @@ mod tests {
     }
 
     #[test]
+    fn close_up_hair_transmits_backlight_without_changing_coverage() {
+        let Ok(gpu) = headless() else { return };
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let mut scene = triangle_scene(true);
+        let hair = &mut scene.draws[0];
+        hair.lit = true;
+        hair.surface = Surface::Hair;
+        hair.cutout = true;
+        hair.specular = Some(2);
+        hair.water[0] = [0.01, 60.0, 62.0, 1.0];
+        hair.water[4] = [0.44, 0.22, 0.08, 1.0];
+        hair.water[6] = hair.water[4];
+        hair.water[7][3] = 1.0;
+        for v in &mut hair.vertices {
+            v.normal = [-1.0, 0.0, 0.0];
+            v.tangent = [0.0, 1.0, 0.0, 1.0];
+        }
+        scene.textures.push(Texture {
+            name: "packed hair".into(),
+            width: 1,
+            height: 1,
+            rgba: vec![128, 128, 192, 0],
+            compressed: None,
+        });
+        scene.lighting.probe = Some([Mat4::ZERO; 3]);
+        scene.lighting.sun_to = Vec3::X;
+        scene.lighting.char_sun_color = Vec3::splat(1.0);
+        let sample = |renderer: &mut Renderer, scene: &Scene, enabled, distance| {
+            renderer.hair_shading = enabled;
+            let uploaded = renderer.upload(&gpu, scene);
+            let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, distance, 1.0);
+            renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 65, 65)
+                .unwrap()
+                .get_pixel(32, 32)
+                .0
+        };
+        let back_off = sample(&mut renderer, &scene, false, 3.0);
+        let back_on = sample(&mut renderer, &scene, true, 3.0);
+        assert!(
+            back_on[0] > back_off[0] + 8,
+            "thin strands transmit backlight: {back_off:?} {back_on:?}"
+        );
+        assert!(
+            back_on[0] - back_off[0] > back_on[2] - back_off[2] + 3,
+            "transmission is hair-colored: {back_off:?} {back_on:?}"
+        );
+        let distant_off = sample(&mut renderer, &scene, false, 9.0);
+        assert_eq!(sample(&mut renderer, &scene, true, 9.0), distant_off);
+
+        scene.lighting.sun_to = -Vec3::X;
+        let front_off = sample(&mut renderer, &scene, false, 3.0);
+        assert_eq!(
+            sample(&mut renderer, &scene, true, 3.0),
+            front_off,
+            "front light cannot transmit and the specular mask is zero"
+        );
+        scene.lighting.sun_to = Vec3::X;
+        scene.textures[2].rgba[2] = 0;
+        let transparent = sample(&mut renderer, &scene, false, 3.0);
+        assert_eq!(sample(&mut renderer, &scene, true, 3.0), transparent);
+        scene.textures[2].rgba[2] = 192;
+        scene.draws[0].surface = Surface::HairLod;
+        let lod = sample(&mut renderer, &scene, false, 3.0);
+        assert_eq!(sample(&mut renderer, &scene, true, 3.0), lod);
+    }
+
+    #[test]
     fn authored_depth_blend_keeps_partial_texels_and_respects_its_reference() {
         use crate::scene::AlphaMode;
         let sample = |alpha, reference| {
@@ -6935,6 +7045,7 @@ mod tests {
             cutout,
             fade: false,
             keep_near: false,
+            plant_wind: [0.0; 4],
             terrain: false,
             terrain_blend: None,
             surface: Surface::Opaque,
@@ -8161,6 +8272,7 @@ mod tests {
             cutout: false,
             fade: false,
             keep_near: false,
+            plant_wind: [0.0; 4],
             terrain: false,
             terrain_blend: None,
             surface: Surface::SkyShader,
@@ -8595,6 +8707,44 @@ mod tests {
         renderer.skin_shading = false;
         scene.lighting.char_sun_color = Vec3::splat(0.8);
         assert_eq!(capture(&renderer, &scene), garment);
+    }
+
+    #[test]
+    fn skin_shading_keeps_the_probed_character_sun_shadow_response() {
+        let Ok(gpu) = headless() else { return };
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        renderer.skin_shading = true;
+        let mut scene = triangle_scene(true);
+        let sun = Vec3::new(-1.0, -0.35, 0.10).normalize();
+        scene.draws[0].lit = true;
+        scene.draws[0].cast_shadow = false;
+        scene.draws[0].surface = Surface::Skin;
+        for vertex in &mut scene.draws[0].vertices {
+            vertex.normal = (-Vec3::X).to_array();
+        }
+        scene.lighting.probe = Some([Mat4::ZERO; 3]);
+        scene.lighting.sun_to = sun;
+        scene.lighting.char_sun_color = Vec3::splat(0.6);
+        scene.lighting.sun_color = scene.lighting.char_sun_color;
+
+        let mut caster = scene.draws[0].clone();
+        caster.surface = Surface::Opaque;
+        caster.transform = Mat4::from_translation(sun) * Mat4::from_scale(Vec3::splat(0.14));
+        caster.cast_shadow = true;
+        scene.draws.push(caster);
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 4.0, 1.0);
+        let capture = |renderer: &Renderer, scene: &Scene| {
+            let uploaded = renderer.upload(&gpu, scene);
+            renderer.render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 65, 65)
+                .unwrap().get_pixel(32, 32).0
+        };
+
+        renderer.shadows.enabled = false;
+        let without = capture(&renderer, &scene);
+        renderer.shadows.enabled = true;
+        let with = capture(&renderer, &scene);
+        assert_ne!(without, BACKGROUND);
+        assert_eq!(without, with);
     }
 
     #[test]
@@ -9508,6 +9658,7 @@ mod tests {
                 relief: 0.0,
                 metal: [1.0, 0.0, 0.62, 0.25],
                 cloth_sheen: [0.0; 4],
+                plant_wind: [0.0; 4],
             },
         );
         assert_eq!(both.ids, [7, 0, 1, 1]);

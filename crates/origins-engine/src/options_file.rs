@@ -31,6 +31,7 @@ const WEATHER_WETNESS: &str = "VideoOptions.WeatherWetness";
 const CLOTH_SHEEN: &str = "VideoOptions.ClothSheen";
 const BRUSHED_METAL: &str = "VideoOptions.BrushedMetal";
 const SKIN_SHADING: &str = "VideoOptions.SkinShading";
+const HAIR_SHADING: &str = "VideoOptions.HairShading";
 const AMBIENT_WIND: &str = "VideoOptions.AmbientWind";
 const MATERIAL_REFLECTIONS: &str = "VideoOptions.MaterialReflections";
 
@@ -112,6 +113,7 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
                     | CLOTH_SHEEN
                     | BRUSHED_METAL
                     | SKIN_SHADING
+                    | HAIR_SHADING
             );
             (engine_setting || gui_options::is_option(key))
                 .then(|| (key.to_string(), value.trim().to_string()))
@@ -270,6 +272,7 @@ pub fn apply_render_options() {
     viewer::cloth::set_enabled(flag(CLOTH_SHEEN, false) && !force_low_settings());
     viewer::metal::set_enabled(flag(BRUSHED_METAL, false) && !force_low_settings());
     viewer::assets::set_skin_shading_enabled(flag(SKIN_SHADING, false) && !force_low_settings());
+    viewer::gpu::set_hair_shading_enabled(flag(HAIR_SHADING, false) && !force_low_settings());
     viewer::shadow::set_enabled(flag("VideoOptions.EnableShadows", true) && !force_low_settings());
     viewer::gpu::set_texture_filtering(
         value("VideoOptions.AnisotropicFilteringLevel").map_or(0, |n| n.round().max(0.0) as u32),
@@ -799,6 +802,7 @@ mod tests {
             "VideoOptions.ClothSheen = 1\n",
             "VideoOptions.BrushedMetal = 1\n",
             "VideoOptions.SkinShading = 1\n",
+            "VideoOptions.HairShading = 1\n",
         );
         let text = with_option(config, "GameOptions.DifficultyLevel", "2");
         let text = with_option(&text, "AudioOptions.MusicVolume", "4");
@@ -819,6 +823,7 @@ mod tests {
                 (CLOTH_SHEEN.to_string(), "1".to_string()),
                 (BRUSHED_METAL.to_string(), "1".to_string()),
                 (SKIN_SHADING.to_string(), "1".to_string()),
+                (HAIR_SHADING.to_string(), "1".to_string()),
                 ("AudioOptions.MusicVolume".to_string(), "4".to_string()),
             ]
         );

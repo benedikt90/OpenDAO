@@ -35,6 +35,7 @@ fn subject(x: f32, y: f32, half: f32, texture: usize) -> Draw {
         cutout: false,
         fade: false,
         keep_near: false,
+        plant_wind: [0.0; 4],
         terrain: false,
         terrain_blend: None,
         surface: Surface::Opaque,

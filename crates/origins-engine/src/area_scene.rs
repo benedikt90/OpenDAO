@@ -574,17 +574,18 @@ pub(crate) fn build_environment(
     use viewer::wind::{self, Wind};
 
     let detail = outdoors::detail_enabled();
+    let ambient_wind = wind::enabled();
     let water = outdoors::water_enabled();
     let outside = !area.skydome.is_empty();
     let wet = outside && viewer::wetness::enabled();
-    if !wind::enabled() && !detail && !water && !wet {
+    if outside && !ambient_wind && !detail && !water && !wet {
         return builder.build();
     }
     if !outside && !water {
         return builder.build_with_wind(Some(Wind::CALM), &mut |_| true);
     }
     let existing = world.and_then(World::loaded_area_collision);
-    let fallback = if existing.is_none() && (wind::enabled() || detail || water) {
+    let fallback = if existing.is_none() && (ambient_wind || detail || water) {
         use dragonage::physics::{Collision, NavGrid};
         Collision::for_area(rm, area).ok().map(|mut collision| {
             if water {
@@ -604,7 +605,8 @@ pub(crate) fn build_environment(
     let outdoor_wind = if outside { Wind::for_area(&area.environment) } else { Wind::CALM };
     let air = if detail { outdoor_wind.with_traveling_gusts() } else { outdoor_wind };
     let mut sheltered = |p: Vec3| !outside || collision.is_some_and(|c| c.shelters_from_wind(p.to_array()));
-    let foliage_wind = (wind::enabled() || detail).then_some(air);
+    // None preserves legacy outdoor tree sway. Procedural cover has no legacy sway.
+    let foliage_wind = (ambient_wind || !outside).then_some(air);
     let mut built = builder.build_with_wind(foliage_wind, &mut sheltered)?;
     let mut exposed = |p| !sheltered(p);
     let mut bed_at = |p: Vec3| {

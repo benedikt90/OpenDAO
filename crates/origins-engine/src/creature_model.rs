@@ -3460,6 +3460,7 @@ mod tests {
             cutout: false,
             fade: false,
             keep_near: false,
+            plant_wind: [0.0; 4],
             terrain: false,
             terrain_blend: None,
             surface: viewer::scene::Surface::Opaque,

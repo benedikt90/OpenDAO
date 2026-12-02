@@ -23,6 +23,9 @@ img, video { display: block; width: 100%; height: auto; border-radius: .3rem; ba
 audio { width: 100%; margin-top: .3rem; }
 .audio label { display: block; }
 @media (max-width: 650px) { .pair, .tiles, .audio { grid-template-columns: 1fr; } }
+.motion { max-width: 960px; margin: 1rem 0 1.5rem; }
+details { margin: 1.25rem 0 0; }
+summary { cursor: pointer; margin-bottom: .75rem; }
 </style>
 </head>
 <body>
@@ -33,88 +36,120 @@ audio { width: 100%; margin-top: .3rem; }
 <h1>OpenDAO showcase</h1>
 <p>Current in-game captures and matched comparisons. Open an image to inspect it at full size.</p>
 <nav aria-label="On this page"><a href="#shallows">Water</a><a href="#ground-cover">Outdoor detail</a>
-<a href="#relief">Materials</a><a href="#acoustics">Room acoustics</a><a href="#gameplay">Gameplay</a></nav>
+<a href="#relief">Materials</a><a href="#hair">Hair and beards</a><a href="#acoustics">Room acoustics</a><a href="#gameplay">Gameplay</a></nav>
 </header>
 <main>
 <section id="shallows">
 <h2>Depth-aware shallows</h2>
 <p>Redcliffe’s lakebed shows through near the bank, then fades into deeper water. Wind-driven ripples cross the surface. Only EnhancedWater changes in this pair.</p>
 <div class="pair">
-<figure><a href="current/shallows-off.jpg"><img src="current/shallows-off.jpg" alt="Depth-aware shallows — Enhanced water off" loading="lazy"></a><figcaption>Enhanced water off</figcaption></figure>
-<figure><a href="current/shallows-on.jpg"><img src="current/shallows-on.jpg" alt="Depth-aware shallows — Enhanced water on" loading="lazy"></a><figcaption>Enhanced water on</figcaption></figure>
+<figure><a href="current/shallows-off.jpg"><img src="current/shallows-off.jpg" width="1920" height="1080" alt="Depth-aware shallows — Enhanced water off" loading="lazy"></a><figcaption>Enhanced water off</figcaption></figure>
+<figure><a href="current/shallows-on.jpg"><img src="current/shallows-on.jpg" width="1920" height="1080" alt="Depth-aware shallows — Enhanced water on" loading="lazy"></a><figcaption>Enhanced water on</figcaption></figure>
 </div>
 </section>
 <section id="harbor">
 <h2>Live boat reflections</h2>
 <p>The ship in the background and the nearby hull appear in the water. Both views use enhanced water. Only LiveWaterReflections changes.</p>
 <div class="pair">
-<figure><a href="current/harbor-off.jpg"><img src="current/harbor-off.jpg" alt="Live boat reflections — Live reflections off" loading="lazy"></a><figcaption>Live reflections off</figcaption></figure>
-<figure><a href="current/harbor-on.jpg"><img src="current/harbor-on.jpg" alt="Live boat reflections — Live reflections on" loading="lazy"></a><figcaption>Live reflections on</figcaption></figure>
+<figure><a href="current/harbor-off.jpg"><img src="current/harbor-off.jpg" width="1920" height="1080" alt="Live boat reflections — Live reflections off" loading="lazy"></a><figcaption>Live reflections off</figcaption></figure>
+<figure><a href="current/harbor-on.jpg"><img src="current/harbor-on.jpg" width="1920" height="1080" alt="Live boat reflections — Live reflections on" loading="lazy"></a><figcaption>Live reflections on</figcaption></figure>
 </div>
 </section>
 <section id="ground-cover">
 <h2>Ground cover beside the road</h2>
 <p>Lothering’s roadside gains grass and ferns along suitable ground. The central travel route is kept clear. Placement considers terrain, slope, and shelter.</p>
 <div class="pair">
-<figure><a href="current/ground-cover-off.jpg"><img src="current/ground-cover-off.jpg" alt="Ground cover beside the road — Ambient detail off" loading="lazy"></a><figcaption>Ambient detail off</figcaption></figure>
-<figure><a href="current/ground-cover-on.jpg"><img src="current/ground-cover-on.jpg" alt="Ground cover beside the road — Ambient detail on" loading="lazy"></a><figcaption>Ambient detail on</figcaption></figure>
+<figure><a href="current/ground-cover-off.jpg"><img src="current/ground-cover-off.jpg" width="1920" height="1080" alt="Ground cover beside the road — Ambient detail off" loading="lazy"></a><figcaption>Ambient detail off</figcaption></figure>
+<figure><a href="current/ground-cover-on.jpg"><img src="current/ground-cover-on.jpg" width="1920" height="1080" alt="Ground cover beside the road — Ambient detail on" loading="lazy"></a><figcaption>Ambient detail on</figcaption></figure>
 </div>
+<details><summary>Close-up of Lothering grass and ferns</summary>
+<p>This pair shows the added cover with wind disabled in both views.</p>
+<div class="pair">
+<figure><a href="current/meadow-cover-off.jpg"><img src="current/meadow-cover-off.jpg" width="1220" height="690" alt="Lothering meadow with ambient detail off" loading="lazy"></a><figcaption>Ambient detail off</figcaption></figure>
+<figure><a href="current/meadow-cover-on.jpg"><img src="current/meadow-cover-on.jpg" width="1220" height="690" alt="Lothering meadow with ambient detail on" loading="lazy"></a><figcaption>Ambient detail on</figcaption></figure>
+</div>
+</details>
 </section>
 <section id="wind">
-<h2>Shared outdoor wind</h2>
-<p>Matched Dalish camp replays. Watch the canopy and low vegetation. Gusts also move exposed leaves, ambient smoke, and ground mist. With AmbientDetail enabled, the same system drives procedural vegetation and loose leaves. Habitat, weather, and shelter govern where those effects and insects appear.</p>
+<h2>Wind at ground level</h2>
+<p>The left side has AmbientWind off in both clips. The right side has it on. Buildings and sheltered plants stay still. The older SpeedTree sway remains available with shared wind off.</p>
+<h3>Procedural grass in Lothering</h3>
+<p>AmbientDetail stays on. Watch the blade tips as the gust passes.</p>
+<figure class="motion"><video width="960" height="374" controls loop muted playsinline preload="none" poster="current/wind-grass.jpg" aria-label="Lothering grass with ambient wind off and on"><source src="current/wind-grass.mp4" type="video/mp4"></video><figcaption>Ambient wind off on the left, on at the right. Both crops are enlarged equally.</figcaption></figure>
+<h3>Authored plant in Redcliffe</h3>
+<p>AmbientDetail stays off. Watch the light leaves and flower heads on the planted stems.</p>
+<figure class="motion"><video width="960" height="442" controls loop muted playsinline preload="none" poster="current/wind-authored.jpg" aria-label="Redcliffe plant with ambient wind off and on"><source src="current/wind-authored.mp4" type="video/mp4"></video><figcaption>Ambient wind off on the left, on at the right.</figcaption></figure>
+<details><summary>Dalish camp canopy comparison</summary>
+<p>Earlier matched replays with AmbientDetail off. Shared wind also moves exposed falling leaves, smoke, and mist.</p>
 <div class="pair">
-<figure><video controls muted playsinline preload="none" poster="current/wind-off.jpg" aria-label="Ambient wind off"><source src="current/wind-off.mp4" type="video/mp4"></video><figcaption>Ambient wind off</figcaption></figure>
-<figure><video controls muted playsinline preload="none" poster="current/wind-on.jpg" aria-label="Ambient wind on"><source src="current/wind-on.mp4" type="video/mp4"></video><figcaption>Ambient wind on</figcaption></figure>
+<figure><video width="1920" height="1080" controls muted playsinline preload="none" poster="current/wind-off.jpg" aria-label="Ambient wind off"><source src="current/wind-off.mp4" type="video/mp4"></video><figcaption>Ambient wind off</figcaption></figure>
+<figure><video width="1920" height="1080" controls muted playsinline preload="none" poster="current/wind-on.jpg" aria-label="Ambient wind on"><source src="current/wind-on.mp4" type="video/mp4"></video><figcaption>Ambient wind on</figcaption></figure>
 </div>
+</details>
 </section>
 <section id="relief">
 <h2>Relief on Lothering cobblestones</h2>
 <p>Look across the joints at a shallow angle. TerrainRelief adds apparent depth to the road surface. MaterialRelief supports other eligible opaque materials with authored height maps. Both flags are toggled here.</p>
 <div class="pair">
-<figure><a href="current/relief-off.jpg"><img src="current/relief-off.jpg" alt="Relief on Lothering cobblestones — Relief off" loading="lazy"></a><figcaption>Relief off</figcaption></figure>
-<figure><a href="current/relief-on.jpg"><img src="current/relief-on.jpg" alt="Relief on Lothering cobblestones — Relief on" loading="lazy"></a><figcaption>Relief on</figcaption></figure>
+<figure><a href="current/relief-off.jpg"><img src="current/relief-off.jpg" width="1920" height="1080" alt="Relief on Lothering cobblestones — Relief off" loading="lazy"></a><figcaption>Relief off</figcaption></figure>
+<figure><a href="current/relief-on.jpg"><img src="current/relief-on.jpg" width="1920" height="1080" alt="Relief on Lothering cobblestones — Relief on" loading="lazy"></a><figcaption>Relief on</figcaption></figure>
 </div>
 </section>
 <section id="wetness">
 <h2>Wet stone under a light</h2>
 <p>A forced-rain diagnostic isolates wetness on the same road. The engine uses authored rain during play and checks shelter before wetting surfaces. The diagnostic makes the material response easy to see.</p>
 <div class="pair">
-<figure><a href="current/wetness-off.jpg"><img src="current/wetness-off.jpg" alt="Wet stone under a light — Dry reference" loading="lazy"></a><figcaption>Dry reference</figcaption></figure>
-<figure><a href="current/wetness-on.jpg"><img src="current/wetness-on.jpg" alt="Wet stone under a light — Forced rain diagnostic" loading="lazy"></a><figcaption>Forced rain diagnostic</figcaption></figure>
+<figure><a href="current/wetness-off.jpg"><img src="current/wetness-off.jpg" width="1920" height="1080" alt="Wet stone under a light — Dry reference" loading="lazy"></a><figcaption>Dry reference</figcaption></figure>
+<figure><a href="current/wetness-on.jpg"><img src="current/wetness-on.jpg" width="1920" height="1080" alt="Wet stone under a light — Forced rain diagnostic" loading="lazy"></a><figcaption>Forced rain diagnostic</figcaption></figure>
 </div>
 </section>
 <section id="mirror">
 <h2>The Eluvian’s reflection</h2>
 <p>A fixed view in the Dalish ruins shows the far arch reflected in the glass. Only MaterialReflections changes. The same option also adjusts material highlights and projection of indoor reflection probes.</p>
 <div class="pair">
-<figure><a href="current/mirror-off.jpg"><img src="current/mirror-off.jpg" alt="The Eluvian’s reflection — Material reflections off" loading="lazy"></a><figcaption>Material reflections off</figcaption></figure>
-<figure><a href="current/mirror-on.jpg"><img src="current/mirror-on.jpg" alt="The Eluvian’s reflection — Material reflections on" loading="lazy"></a><figcaption>Material reflections on</figcaption></figure>
+<figure><a href="current/mirror-off.jpg"><img src="current/mirror-off.jpg" width="1920" height="1080" alt="The Eluvian’s reflection — Material reflections off" loading="lazy"></a><figcaption>Material reflections off</figcaption></figure>
+<figure><a href="current/mirror-on.jpg"><img src="current/mirror-on.jpg" width="1920" height="1080" alt="The Eluvian’s reflection — Material reflections on" loading="lazy"></a><figcaption>Material reflections on</figcaption></figure>
 </div>
 </section>
 <section id="skin">
 <h2>Character skin in close-up</h2>
-<p>SkinShading changes the way light spreads through skin and adds a fine surface response. Look at the cheeks and forehead at full image size.</p>
+<p>The corrected shader keeps the character’s shadow response in step with clothing. SkinShading softens direct light and adds fine surface detail. Compare the cheek and forehead with shadows enabled in both views.</p>
 <div class="pair">
-<figure><a href="current/skin-off.jpg"><img src="current/skin-off.jpg" alt="Character skin in close-up — Skin shading off" loading="lazy"></a><figcaption>Skin shading off</figcaption></figure>
-<figure><a href="current/skin-on.jpg"><img src="current/skin-on.jpg" alt="Character skin in close-up — Skin shading on" loading="lazy"></a><figcaption>Skin shading on</figcaption></figure>
+<figure><a href="current/skin-off.jpg"><img src="current/skin-off.jpg" width="650" height="730" alt="Character skin in close-up — Skin shading off" loading="lazy"></a><figcaption>Skin shading off</figcaption></figure>
+<figure><a href="current/skin-on.jpg"><img src="current/skin-on.jpg" width="650" height="730" alt="Character skin in close-up — Skin shading on" loading="lazy"></a><figcaption>Skin shading on</figcaption></figure>
 </div>
 </section>
 <section id="cloth">
 <h2>Cloth sheen</h2>
-<p>A grazing sheen for eligible fabric, modulated by the material mask and lighting. Earlier controlled rendering of a shipped model.</p>
+<p>The sheen gently brightens the strands at a low viewing angle. Compare the red ring and the far half of the carpet. The clip sweeps the same light across both sides.</p>
 <div class="pair">
-<figure><a href="current/cloth-off.png"><img src="current/cloth-off.png" alt="Cloth sheen — Shading off" loading="lazy"></a><figcaption>Shading off</figcaption></figure>
-<figure><a href="current/cloth-on.png"><img src="current/cloth-on.png" alt="Cloth sheen — Shading on" loading="lazy"></a><figcaption>Shading on</figcaption></figure>
+<figure><a href="current/cloth-off.png"><img src="current/cloth-off.png" width="960" height="330" alt="Cloth sheen — Shading off" loading="lazy"></a><figcaption>Shading off</figcaption></figure>
+<figure><a href="current/cloth-on.png"><img src="current/cloth-on.png" width="960" height="330" alt="Cloth sheen — Shading on" loading="lazy"></a><figcaption>Shading on</figcaption></figure>
 </div>
+<figure class="motion"><video width="984" height="156" controls loop muted playsinline preload="none" poster="current/cloth-motion.jpg" aria-label="Cloth sheen under a moving light, off and on"><source src="current/cloth-motion.mp4" type="video/mp4"></video><figcaption>Cloth sheen off on the left, on at the right.</figcaption></figure>
 </section>
 <section id="metal">
 <h2>Brushed metal</h2>
-<p>Direction-dependent highlights on eligible metal surfaces. Material masks protect areas such as the grip. Earlier controlled rendering of a shipped model.</p>
+<p>The highlight changes shape along the length of the sword as the light moves. Compare the bright strip on the blade. The leather grip keeps its original response.</p>
 <div class="pair">
-<figure><a href="current/metal-off.png"><img src="current/metal-off.png" alt="Brushed metal — Shading off" loading="lazy"></a><figcaption>Shading off</figcaption></figure>
-<figure><a href="current/metal-on.png"><img src="current/metal-on.png" alt="Brushed metal — Shading on" loading="lazy"></a><figcaption>Shading on</figcaption></figure>
+<figure><a href="current/metal-off.png"><img src="current/metal-off.png" width="950" height="190" alt="Brushed metal — Shading off" loading="lazy"></a><figcaption>Shading off</figcaption></figure>
+<figure><a href="current/metal-on.png"><img src="current/metal-on.png" width="950" height="190" alt="Brushed metal — Shading on" loading="lazy"></a><figcaption>Shading on</figcaption></figure>
 </div>
+<figure class="motion"><video width="952" height="98" controls loop muted playsinline preload="none" poster="current/metal-motion.jpg" aria-label="Brushed metal under a moving light, off and on"><source src="current/metal-motion.mp4" type="video/mp4"></video><figcaption>Brushed metal off on the left, on at the right.</figcaption></figure>
+</section>
+<section id="hair">
+<h2>Hair and beard close-ups</h2>
+<p>HairShading follows the strand direction in the original textures. In Eamon’s close-up, the bright patch across the moustache softens and highlights spread along the hair and beard.</p>
+<div class="pair">
+<figure><a href="current/hair-beard-off.jpg"><img src="current/hair-beard-off.jpg" width="900" height="860" alt="Eamon’s hair and beard with hair shading off" loading="lazy"></a><figcaption>Hair shading off</figcaption></figure>
+<figure><a href="current/hair-beard-on.jpg"><img src="current/hair-beard-on.jpg" width="900" height="860" alt="Eamon’s hair and beard with hair shading on" loading="lazy"></a><figcaption>Hair shading on</figcaption></figure>
+</div>
+<details><summary>Copper hair in daylight</summary>
+<div class="pair">
+<figure><a href="current/hair-copper-off.jpg"><img src="current/hair-copper-off.jpg" width="640" height="550" alt="Copper hair in Redcliffe with hair shading off" loading="lazy"></a><figcaption>Hair shading off</figcaption></figure>
+<figure><a href="current/hair-copper-on.jpg"><img src="current/hair-copper-on.jpg" width="640" height="550" alt="Copper hair in Redcliffe with hair shading on" loading="lazy"></a><figcaption>Hair shading on</figcaption></figure>
+</div>
+</details>
 </section>
 <section id="acoustics">
 <h2>Room acoustics</h2>
@@ -130,10 +165,10 @@ audio { width: 100%; margin-top: .3rem; }
 <h2>Scenes from the current build</h2>
 <p>Interior, outdoor, dialogue, and performance overlay captures.</p>
 <div class="tiles">
-<figure><a href="current/tavern.jpg"><img src="current/tavern.jpg" alt="Gnawed Noble Tavern" loading="lazy"></a><figcaption>Gnawed Noble Tavern. Updated interior lighting and posed character shadows.</figcaption></figure>
-<figure><a href="current/dalish.jpg"><img src="current/dalish.jpg" alt="Dalish camp" loading="lazy"></a><figcaption>Dalish camp. Updated outdoor lighting, foliage, and ground cover.</figcaption></figure>
-<figure><a href="current/eamon.jpg"><img src="current/eamon.jpg" alt="Eamon’s dialogue" loading="lazy"></a><figcaption>Eamon’s dialogue. A fresh capture of the conversation, with its authored camera and replies.</figcaption></figure>
-<figure><a href="current/stats.jpg"><img src="current/stats.jpg" alt="In-game performance overlay" loading="lazy"></a><figcaption>In-game performance overlay. Press F3 to toggle the overlay. It reports frame rate, frame time, and CPU frame time and scene draw counts.</figcaption></figure>
+<figure><a href="current/tavern.jpg"><img src="current/tavern.jpg" width="1920" height="1080" alt="Gnawed Noble Tavern" loading="lazy"></a><figcaption>Gnawed Noble Tavern. Updated interior lighting and posed character shadows.</figcaption></figure>
+<figure><a href="current/dalish.jpg"><img src="current/dalish.jpg" width="1920" height="1080" alt="Dalish camp" loading="lazy"></a><figcaption>Dalish camp. Updated outdoor lighting, foliage, and ground cover.</figcaption></figure>
+<figure><a href="current/eamon.jpg"><img src="current/eamon.jpg" width="1920" height="1080" alt="Eamon’s dialogue" loading="lazy"></a><figcaption>Eamon’s dialogue. A fresh capture of the conversation, with its authored camera and replies.</figcaption></figure>
+<figure><a href="current/stats.jpg"><img src="current/stats.jpg" width="1920" height="1080" alt="In-game performance overlay" loading="lazy"></a><figcaption>In-game performance overlay. Press F3 to toggle the overlay. It reports frame rate, frame time, and CPU frame time and scene draw counts.</figcaption></figure>
 </div>
 </section>
 </main>

@@ -7,7 +7,7 @@ use render::model_dragonage::Emitter;
 
 use crate::camera::Camera;
 use crate::particles::{billboard_basis, ParticleBatch, ParticleBlend, ParticleVertex};
-use crate::scene::Texture;
+use crate::scene::{Draw, Texture};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -93,6 +93,61 @@ impl Wind {
         self.direction
             * (1.04 * age + 0.46 * integral(0.59, self.phase) + 0.23 * integral(0.23, -self.phase))
             + self.direction.perp() * (0.19 * integral(0.37, self.phase))
+    }
+}
+
+// Model materials distinguish the flexible plant from a planter, basket,
+// wall vine or moss decal. These material families are used by both layout
+// props and interactable plants in the installed campaign.
+fn plant_flex(material: &str) -> Option<f32> {
+    let has = |names: &[&str]| names.iter().any(|name| material.eq_ignore_ascii_case(name));
+    if material.eq_ignore_ascii_case("prp_plantleafs") {
+        Some(0.21)
+    } else if has(&["shrub1", "shrub1frond", "shrub1leaves", "plc_tomatoplant01", "prp_tomatoplant01"]) {
+        Some(0.10)
+    } else if has(&["flowerwild_01", "plc_flowerbunch01", "prp_flowerbunch01"]) {
+        Some(0.19)
+    } else if has(&["plc_plant01", "plc_plant02", "plc_plant03", "prp_plant01", "prp_plant02", "prp_plant03"]) {
+        Some(0.17)
+    } else if material.get(..13).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("plc_herbalism") || prefix.eq_ignore_ascii_case("prp_herbalism")
+    }) && matches!(material.get(13..), Some("01_02" | "03_04" | "05_06" | "07_08" | "09_10")) {
+        Some(0.18)
+    } else {
+        None
+    }
+}
+
+/// Give every flexible mesh in a placed plant the same root plane. Separate
+/// stems and leaves then stay attached, and lightmap UVs and render passes are unchanged.
+pub(crate) fn prepare_authored_plants(draws: &mut [Draw], sheltered: &mut dyn FnMut(Vec3) -> bool) {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for draw in draws.iter().filter(|draw| draw.influences.is_none() && plant_flex(&draw.material).is_some()) {
+        for v in &draw.vertices {
+            let world = draw.transform.transform_point3(v.position.into());
+            min = min.min(world);
+            max = max.max(world);
+        }
+    }
+    let height = max.z - min.z;
+    if !height.is_finite() || height <= 0.05 {
+        return;
+    }
+    let root = ((min + max) * 0.5).with_z(min.z);
+    if sheltered(root + Vec3::Z * height * 0.45) {
+        return;
+    }
+    let phase = (root.x * 0.37 + root.y * 0.73).rem_euclid(std::f32::consts::TAU);
+    for draw in draws {
+        if let Some(flex) = plant_flex(&draw.material).filter(|_| draw.influences.is_none()) {
+            draw.plant_wind = [
+                root.z - draw.transform.w_axis.z,
+                1.0 / height,
+                (height * flex).min(0.16),
+                phase,
+            ];
+        }
     }
 }
 

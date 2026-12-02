@@ -2074,7 +2074,9 @@ impl VfxPlay {
     }
 
     fn add_wind_leaves(&self, camera: &Camera, batches: &mut Vec<particles::ParticleBatch>) {
-        if let (Some(wind), Some(leaf_sources)) = (self.wind, &self.wind_leaves) {
+        if let Some(leaf_sources) = &self.wind_leaves {
+            // Insects still fly when ambient wind is disabled.
+            let wind = self.wind.unwrap_or(viewer::wind::Wind::CALM);
             let batch = leaf_sources.leaves.batch(wind, self.elapsed, camera, leaf_sources.uploaded);
             if !batch.vertices.is_empty() {
                 batches.push(batch);
