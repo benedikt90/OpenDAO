@@ -4,7 +4,51 @@ In-game screenshots and matched comparisons. Open a screenshot for the full-size
 
 [OpenDAO README](../README.md) · [Interactive gallery](index.html) · [Capture notes](current/README.md) · [Frame timings and methodology](performance/README.md)
 
-[Water](#water) · [Outdoor detail](#outdoor-detail) · [Materials](#materials) · [Room acoustics](#room-acoustics) · [Gameplay](#gameplay) · [Earlier Wine comparison](#earlier-renderer-comparison)
+[New feature comparisons](#new-feature-comparisons) · [Water](#water) · [Outdoor detail](#outdoor-detail) · [Materials](#materials) · [Room acoustics](#room-acoustics) · [Gameplay](#gameplay) · [Earlier Wine comparison](#earlier-renderer-comparison)
+
+## New feature comparisons
+
+Each pair uses the same camera, frame and base settings. Open the [interactive gallery](index.html#aim) to switch between views in place. The [feature guide](../FEATURES.md) lists the controls and measured frame times.
+
+### Aiming across uneven ground
+
+The old flat marker cuts through the slope. The new outline follows the ground around the mound. Only AimPreview changes. Fireball was assigned to the first slot for this capture.
+
+| Off | On |
+| --- | --- |
+| [![Aiming across uneven ground, options off](current/aim-off.webp)](current/aim-off.webp) | [![Aiming across uneven ground, options on](current/aim-on.webp)](current/aim-on.webp) |
+
+### Stopping mid-stride
+
+Compare the leading foot and the position of the arms just after movement input ends. FootIK, FootLock and Inertialization change together. A still shows the pose at one instant. Judging the smoothness requires motion.
+
+| Off | On |
+| --- | --- |
+| [![Stopping mid-stride, options off](current/stride-off.webp)](current/stride-off.webp) | [![Stopping mid-stride, options on](current/stride-on.webp)](current/stride-on.webp) |
+
+### Grass underfoot
+
+Look at the tuft in front of the left boot. The blades bend away from the character with BrushPlants enabled. The wind and the character pose are identical in both frames.
+
+| Off | On |
+| --- | --- |
+| [![Grass underfoot, options off](current/brush-off.webp)](current/brush-off.webp) | [![Grass underfoot, options on](current/brush-on.webp)](current/brush-on.webp) |
+
+### Terrain at boot level
+
+Watch the moss and exposed earth between the boots. HeightBlend and SurfaceAge change how their edges meet. This is a subtle shading change. The ground geometry stays the same.
+
+| Off | On |
+| --- | --- |
+| [![Terrain at boot level, options off](current/soil-off.webp)](current/soil-off.webp) | [![Terrain at boot level, options on](current/soil-on.webp)](current/soil-on.webp) |
+
+### Redcliffe in the haze
+
+Compare the haze over the buildings, the shadows under the timber platforms and the brightest water near the wheel. All seven Phase C rendering switches change together. The wide view shows the combined lighting effect. Use the boot-level pair for terrain.
+
+| Off | On |
+| --- | --- |
+| [![Redcliffe in the haze, options off](current/redcliffe-off.webp)](current/redcliffe-off.webp) | [![Redcliffe in the haze, options on](current/redcliffe-on.webp)](current/redcliffe-on.webp) |
 
 ## Water
 
@@ -140,7 +184,7 @@ The same footsteps play with the game’s authored preset and with dynamic room 
 | Eamon’s dialogue | Performance overlay |
 | --- | --- |
 | [![Eamon’s dialogue](current/eamon.jpg)](current/eamon.jpg) | [![In-game performance overlay](current/stats.jpg)](current/stats.jpg) |
-| Authored conversation camera and replies. | Press **F3** to show frame rate, frame time, CPU frame time, and draw counts. |
+| Authored conversation camera and replies. | Press **Ctrl+F3** to show frame rate, frame time, CPU frame time, and draw counts. |
 
 ## Earlier renderer comparison
 

@@ -1091,3 +1091,39 @@ fn the_hud_is_not_drawn_over_the_loading_screen() {
     assert!(!hud_drawn(true, false, true, false));
     assert!(!hud_drawn(false, false, false, false));
 }
+
+#[test]
+#[ignore = "needs DAO_PATH and a GPU adapter"]
+fn a_hidden_copy_cannot_steal_a_conversation_or_answer_after_deactivation() {
+    use dragonage::actions::Status;
+
+    // The Proving has two placements of Myaja with the same tag.
+    let (mut play, _) = crate::frontend::tests::area_for_test("orz260ar_proving");
+    play.world.end_cutscene();
+    play.world.take_conversations();
+    let tag = "orz260cr_myaja";
+    let ids = play.world.objects_with_tag(tag).to_vec();
+    assert_eq!(ids.len(), 2);
+    let (near, far) = (ids[0], ids[1]);
+    let pos = play.world.object(near).unwrap().position;
+    play.world.object_mut(play.hero).unwrap().position = pos;
+    play.world.debug_set_object_active(near, false);
+    play.world.debug_set_object_active(far, true);
+    assert_eq!(play.nearest_creature_of(play.hero, tag), Some(far));
+    play.debug_op(&Op::Use(tag.to_owned()));
+    let arrival = play.arrival.as_ref().expect("walk to the active speaker");
+    assert!(matches!(&arrival.then, super::Then::Talk { npc, resref }
+        if *npc == far && resref == "orz260_myaja"));
+    {
+        let mut cmd = arrival.handle.borrow_mut();
+        cmd.status = Status::Done;
+        cmd.result = 1;
+    }
+    play.world.debug_set_object_active(far, false);
+    play.finish_arrival();
+    assert!(play.talk.is_none());
+    play.debug_op(&Op::Use(tag.to_owned()));
+    assert!(play.arrival.is_none(), "do not walk to an inactive copy");
+    play.talk_to(tag, tag, true);
+    assert!(play.arrival.is_none() && play.talk.is_none());
+}

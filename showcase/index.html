@@ -26,6 +26,10 @@ audio { width: 100%; margin-top: .3rem; }
 .motion { max-width: 960px; margin: 1rem 0 1.5rem; }
 details { margin: 1.25rem 0 0; }
 summary { cursor: pointer; margin-bottom: .75rem; }
+fieldset { display: flex; flex-wrap: wrap; gap: 1rem; border: 0; margin: 0 0 .7rem; padding: 0; }
+fieldset label { cursor: pointer; padding: .35rem 0; }
+fieldset input { accent-color: #e9bd71; }
+.comparison .single { grid-template-columns: 1fr; }
 </style>
 </head>
 <body>
@@ -35,10 +39,50 @@ summary { cursor: pointer; margin-bottom: .75rem; }
 <a href="current/README.md">Capture notes</a></nav>
 <h1>OpenDAO showcase</h1>
 <p>Current in-game captures and matched comparisons. Open an image to inspect it at full size.</p>
-<nav aria-label="On this page"><a href="#shallows">Water</a><a href="#ground-cover">Outdoor detail</a>
+<nav aria-label="On this page"><a href="#aim">New comparisons</a><a href="#shallows">Water</a><a href="#ground-cover">Outdoor detail</a>
 <a href="#relief">Materials</a><a href="#hair">Hair and beards</a><a href="#acoustics">Room acoustics</a><a href="#gameplay">Gameplay</a></nav>
 </header>
 <main>
+<section id="aim" class="comparison">
+<h2>Aiming across uneven ground</h2>
+<p>The old flat marker cuts through the slope. The new outline follows the ground around the mound. Only AimPreview changes. Fireball was assigned to the first slot for this capture.</p>
+<div class="pair">
+<figure><a href="current/aim-off.webp"><img src="current/aim-off.webp" width="1440" height="810" alt="Aiming across uneven ground, options off" loading="lazy"></a><figcaption>Off</figcaption></figure>
+<figure><a href="current/aim-on.webp"><img src="current/aim-on.webp" width="1440" height="810" alt="Aiming across uneven ground, options on" loading="lazy"></a><figcaption>On</figcaption></figure>
+</div>
+</section>
+<section id="stride" class="comparison">
+<h2>Stopping mid-stride</h2>
+<p>Compare the leading foot and the position of the arms just after movement input ends. FootIK, FootLock and Inertialization change together. A still shows the pose at one instant. Judging the smoothness requires motion.</p>
+<div class="pair">
+<figure><a href="current/stride-off.webp"><img src="current/stride-off.webp" width="1440" height="810" alt="Stopping mid-stride, options off" loading="lazy"></a><figcaption>Off</figcaption></figure>
+<figure><a href="current/stride-on.webp"><img src="current/stride-on.webp" width="1440" height="810" alt="Stopping mid-stride, options on" loading="lazy"></a><figcaption>On</figcaption></figure>
+</div>
+</section>
+<section id="brush" class="comparison">
+<h2>Grass underfoot</h2>
+<p>Look at the tuft in front of the left boot. The blades bend away from the character with BrushPlants enabled. The wind and the character pose are identical in both frames.</p>
+<div class="pair">
+<figure><a href="current/brush-off.webp"><img src="current/brush-off.webp" width="1280" height="720" alt="Grass underfoot, options off" loading="lazy"></a><figcaption>Off</figcaption></figure>
+<figure><a href="current/brush-on.webp"><img src="current/brush-on.webp" width="1280" height="720" alt="Grass underfoot, options on" loading="lazy"></a><figcaption>On</figcaption></figure>
+</div>
+</section>
+<section id="soil" class="comparison">
+<h2>Terrain at boot level</h2>
+<p>Watch the moss and exposed earth between the boots. HeightBlend and SurfaceAge change how their edges meet. This is a subtle shading change. The ground geometry stays the same.</p>
+<div class="pair">
+<figure><a href="current/soil-off.webp"><img src="current/soil-off.webp" width="1280" height="720" alt="Terrain at boot level, options off" loading="lazy"></a><figcaption>Off</figcaption></figure>
+<figure><a href="current/soil-on.webp"><img src="current/soil-on.webp" width="1280" height="720" alt="Terrain at boot level, options on" loading="lazy"></a><figcaption>On</figcaption></figure>
+</div>
+</section>
+<section id="redcliffe" class="comparison">
+<h2>Redcliffe in the haze</h2>
+<p>Compare the haze over the buildings, the shadows under the timber platforms and the brightest water near the wheel. All seven Phase C rendering switches change together. The wide view shows the combined lighting effect. Use the boot-level pair for terrain.</p>
+<div class="pair">
+<figure><a href="current/redcliffe-off.webp"><img src="current/redcliffe-off.webp" width="2560" height="1440" alt="Redcliffe in the haze, options off" loading="lazy"></a><figcaption>Off</figcaption></figure>
+<figure><a href="current/redcliffe-on.webp"><img src="current/redcliffe-on.webp" width="2560" height="1440" alt="Redcliffe in the haze, options on" loading="lazy"></a><figcaption>On</figcaption></figure>
+</div>
+</section>
 <section id="shallows">
 <h2>Depth-aware shallows</h2>
 <p>Redcliffe’s lakebed shows through near the bank, then fades into deeper water. Wind-driven ripples cross the surface. Only EnhancedWater changes in this pair.</p>
@@ -168,9 +212,31 @@ summary { cursor: pointer; margin-bottom: .75rem; }
 <figure><a href="current/tavern.jpg"><img src="current/tavern.jpg" width="1920" height="1080" alt="Gnawed Noble Tavern" loading="lazy"></a><figcaption>Gnawed Noble Tavern. Updated interior lighting and posed character shadows.</figcaption></figure>
 <figure><a href="current/dalish.jpg"><img src="current/dalish.jpg" width="1920" height="1080" alt="Dalish camp" loading="lazy"></a><figcaption>Dalish camp. Updated outdoor lighting, foliage, and ground cover.</figcaption></figure>
 <figure><a href="current/eamon.jpg"><img src="current/eamon.jpg" width="1920" height="1080" alt="Eamon’s dialogue" loading="lazy"></a><figcaption>Eamon’s dialogue. A fresh capture of the conversation, with its authored camera and replies.</figcaption></figure>
-<figure><a href="current/stats.jpg"><img src="current/stats.jpg" width="1920" height="1080" alt="In-game performance overlay" loading="lazy"></a><figcaption>In-game performance overlay. Press F3 to toggle the overlay. It reports frame rate, frame time, and CPU frame time and scene draw counts.</figcaption></figure>
+<figure><a href="current/stats.jpg"><img src="current/stats.jpg" width="1920" height="1080" alt="In-game performance overlay" loading="lazy"></a><figcaption>In-game performance overlay. Press Ctrl+F3 to toggle the overlay. It reports frame rate, frame time, and CPU frame time and scene draw counts.</figcaption></figure>
 </div>
 </section>
 </main>
+<script>
+for (const section of document.querySelectorAll(".comparison")) {
+  const pair = section.querySelector(".pair");
+  const controls = document.createElement("fieldset");
+  controls.setAttribute("aria-label", section.querySelector("h2").textContent);
+  for (const [i, name] of ["Side by side", "Off", "On"].entries()) {
+    const label = document.createElement("label");
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = section.id;
+    radio.checked = i === 0;
+    radio.addEventListener("change", () => {
+      pair.classList.toggle("single", i !== 0);
+      pair.children[0].hidden = i === 2;
+      pair.children[1].hidden = i === 1;
+    });
+    label.append(radio, " " + name);
+    controls.append(label);
+  }
+  pair.before(controls);
+}
+</script>
 </body>
 </html>

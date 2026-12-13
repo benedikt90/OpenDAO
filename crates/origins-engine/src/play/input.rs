@@ -21,7 +21,7 @@ use viewer::window::Live;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-use crate::area_scene::{self, InstanceKind};
+use crate::area_scene::InstanceKind;
 use crate::frontend::flash_key;
 use crate::options_file::{bound_keys, is_bound, is_rebound, party_slot, quickslot};
 use crate::screens::GameScreens;
@@ -390,8 +390,8 @@ impl Play {
                 }
             }
             InstanceKind::Creature(_) if self.attack_hostile(object) => {}
-            InstanceKind::Creature(k) => {
-                let resref = self.creature_conversation(k);
+            InstanceKind::Creature(_) => {
+                let resref = self.creature_conversation(object).to_owned();
                 if resref.is_empty() {
                     self.use_object(object, Then::Nothing);
                 } else {
@@ -457,20 +457,14 @@ impl Play {
         }
     }
 
-    /// The conversation creature `k` of the area starts: its own resref, else its blueprint's (empty for none).
-    pub(super) fn creature_conversation(&self, k: usize) -> String {
-        self.area
-            .creatures
-            .get(k)
-            .map(|c| {
-                if c.dialog_resref.is_empty() {
-                    area_scene::blueprint_conversation(&self.rm, &c.template_resref)
-                        .unwrap_or_default()
-                } else {
-                    c.dialog_resref.clone()
-                }
-            })
-            .unwrap_or_default()
+    // The world resolves the instance override and blueprint fallback at load time.
+    // Use the same record for the cursor and click, including after area changes.
+    fn creature_conversation(&self, id: ObjectId) -> &str {
+        self.world.object(id).map_or("", |o| o.conversation.as_str())
+    }
+
+    pub(super) fn available_speaker(&self, npc: ObjectId) -> bool {
+        self.world.creature_can_be_targeted(npc) && !self.world.is_dead(npc)
     }
 
     /// The cursor the pointer shows, by its file's name (see [`crate::cursor::SHOWN`]), from what is under it: an
@@ -523,7 +517,7 @@ impl Play {
             InstanceKind::Creature(_) if self.world.is_hostile_to(lead, object) => "attack",
             InstanceKind::Creature(_) | InstanceKind::Follower(_)
                 if self.world.is_dead(object) && self.world.is_lootable(object) => "chest",
-            InstanceKind::Creature(k) if !self.creature_conversation(k).is_empty() => "converse",
+            InstanceKind::Creature(_) if !self.creature_conversation(object).is_empty() => "converse",
             InstanceKind::Follower(_) => "converse",
             InstanceKind::Placeable(_) => {
                 // The cursor of the action a USE would be for (`placeable_interactions` `CursorID`); Unlock without
@@ -766,10 +760,13 @@ impl Play {
                     at[1]
                 ));
                 match (result, arrival.then) {
-                    (1, Then::Talk { npc, resref }) => {
+                    // A script can hide or deactivate the speaker during the approach.
+                    (1, Then::Talk { npc, resref }) if self.available_speaker(npc) => {
                         self.start_talk(npc, &resref, [self.hero, npc], false)
                     }
-                    (1, Then::Click { npc }) => self.world.click_follower(self.hero, npc),
+                    (1, Then::Click { npc }) if self.available_speaker(npc) => {
+                        self.world.click_follower(self.hero, npc)
+                    }
                     _ => {}
                 }
                 if result == 1 {
@@ -802,7 +799,12 @@ impl Play {
             .filter(|(_, o)| {
                 o.object_type == object_type::CREATURE && names_blueprint(&o.resref, &o.tag, resref)
             })
-            .min_by(|(_, a), (_, b)| dist2(a.position).total_cmp(&dist2(b.position)))
+            // A staged copy can be closer than the live actor. Only an explicit
+            // diagnostic talk may fall back to the staged one.
+            .min_by(|(a_id, a), (b_id, b)| {
+                self.available_speaker(*b_id).cmp(&self.available_speaker(*a_id))
+                    .then_with(|| dist2(a.position).total_cmp(&dist2(b.position)))
+            })
             .map(|(id, _)| id)
     }
 

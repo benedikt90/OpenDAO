@@ -15,9 +15,23 @@
 | [Cloth sheen](../README.md#cloth-sheen) and [brushed metal](../README.md#brushed-metal) | Watch the same light sweep over a shipped [carpet](cloth-motion.mp4) and [sword blade](metal-motion.mp4). |
 | [Hair and beards](../README.md#hair-and-beard-close-ups) | Match reflections along Eamon’s swept-back hair and moustache with [the option off](hair-beard-off.jpg) and [on](hair-beard-on.jpg). |
 | [Room acoustics](../README.md#room-acoustics) | Listen to matched footsteps in the Dust Town home and the Circle Tower with the authored presets and the optional room geometry and surface response. |
-| [Gameplay and frame stats](../README.md#gameplay) | Updated captures from the [Gnawed Noble Tavern](tavern.jpg), [Dalish camp](dalish.jpg), and [Eamon’s dialogue](eamon.jpg). Press **F3** in-game for the [performance overlay](stats.jpg). |
+| [Gameplay and frame stats](../README.md#gameplay) | Updated captures from the [Gnawed Noble Tavern](tavern.jpg), [Dalish camp](dalish.jpg), and [Eamon’s dialogue](eamon.jpg). Press **Ctrl+F3** in-game for the [performance overlay](stats.jpg). |
 
-## Capture notes
+## New feature comparisons
+
+[Five matched pairs](../README.md#new-feature-comparisons) from the Phase C Metal release build, captured at 1× MSAA with a 17 ms simulation step. Each lossless WebP matches its source PNG pixel for pixel. All switches in the high-quality profile are enabled in the right-hand image. The left-hand image disables only the listed switches.
+
+| Scene | Dimensions | Disabled in the left frame |
+| --- | --- | --- |
+| [Fireball preview](../index.html#aim) | 1440 × 810 | AimPreview |
+| [Stopping pose](../index.html#stride) | 1440 × 810 | FootIK, FootLock, Inertialization |
+| [Grass contact](../index.html#brush) | 1280 × 720 | BrushPlants |
+| [Terrain](../index.html#soil) | 1280 × 720 | HeightBlend, SurfaceAge |
+| [Redcliffe](../index.html#redcliffe) | 2560 × 1440 | GTAO, SunShafts, HDRTone, MultiscaleBloom, HeightBlend, SurfaceAge, SoftParticles |
+
+The Dalish camp views use the same local save and scripted inputs. The two boot-level views use a fixed close camera. Redcliffe uses the 90-frame fixed camera from the [measurement notes](../../FEATURES.md#validation-and-cost). Toggle Off and On in the browser gallery to inspect details at the same position.
+
+## Earlier capture notes
 
 The 1920 × 1080 screenshots and motion source frames were rendered on macOS with Metal from the installed GOG game data. OpenDAO executable SHA-256 was `5b5ffc1cdc1908488b1c8f904cce145687eea823a7a9be0be85ea5b891a6a80a`. The updated skin, hair, and close-up vegetation captures use executable SHA-256 `397acf349516d8dbf2577096a9b040ac8f4d3d08afb9c8cab1c3a6fcdcd3d6cb`. The skin and hair panels are crops of matched 1920 × 1080 frames. The close wind clips place the same crop and simulation frames side by side. Cloth and metal use shipped models under a controlled moving light, with matching stills cropped from 1024 × 1024 renders.
 

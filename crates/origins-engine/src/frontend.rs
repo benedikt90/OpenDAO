@@ -3595,10 +3595,14 @@ pub(crate) mod tests {
         let Some(mut front) = test_front() else {
             return;
         };
-        // The intro cutscene of a new start takes the talk (commit c4de937b), so it is skipped first (pass 144).
+        // Redcliffe's area script enables team 52 (including the merchant) only
+        // in the abandoned village after the hall fight. Set both plot flags
+        // before entry so the script, rather than a forced talk, supplies the NPC.
         let script =
-            "start arl100ar_redcliffe_village; frames 10; escape; frames 10; play place 274,291; \
-                      play use arl100cr_despmerch; frames 150";
+            "start den220ar_noble_tavern; frames 10; escape; frames 10; \
+             play plot arl100pt_siege_prep 12; play plot arl100pt_enter_castle 22; frames 5; \
+             play area arl100ar_redcliffe_village; frames 100; play place 274,291; \
+             play use arl100cr_despmerch; frames 150";
         let steps = parse_script(script).unwrap();
         drive(&mut front, &steps, Clock::Simulated, |_, _| {
             panic!("the test takes no screenshots")
@@ -3612,6 +3616,8 @@ pub(crate) mod tests {
             "the guard walks: {status}"
         );
         assert!(status.contains("talk true"), "the merchant talks: {status}");
+        // An unrelated ambient or story scene must not satisfy this test.
+        assert_eq!(play.visible_reply_strrefs(), [163008, 163010, 163012, 163015]);
     }
 
     /// The quickbar's slots are enabled when the HUD starts (pass 224). A slot's icon is a push button that is disabled

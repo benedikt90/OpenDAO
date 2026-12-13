@@ -52,7 +52,7 @@ Release build on Metal, 2560 × 1440, one sample per pixel, 90 frames per run wi
 
 | Scene | Motion and controls | Plus environment and sound | Plus rendering |
 | --- | ---: | ---: | ---: |
-| Denerim tavern, gameplay script | 21.12 | 21.36 | 22.22 |
+| Denerim tavern, movement to the bar | 19.16 | 19.44 | 22.68 |
 | Denerim tavern, fixed camera | 24.04 | 24.37 | 24.26 |
 | Lothering, fixed camera | 59.34 | 60.46 | 70.37 |
 | Redcliffe, fixed camera | 33.63 | 44.08 | 33.84 |
@@ -61,7 +61,7 @@ Repeat runs showed considerable variation. In reverse order, Lothering took 59.8
 
 In a separate instrumented Redcliffe run, GTAO took 3.02–3.40 ms of GPU time. To reclaim time on a slower GPU, try `ORIGINS_GTAO=0` first. Disabling all seven rendering options produced a byte-identical Redcliffe capture to the prior build. In the tavern, motion adjustments averaged 0.06 ms of CPU time and sound path updates averaged 0.01 ms per frame. Neither test stresses a large number of simultaneous emitters.
 
-Use the following command for the fixed camera, replacing the area with `arl100ar_redcliffe_village` or `den220ar_noble_tavern` as needed. For the gameplay variant omit the extent and pitch and add `--play --script-input 'wait 3;escape;wait 3;escape;wait 5;key W:60'`.
+Use the following command for the fixed camera, replacing the area with `arl100ar_redcliffe_village` or `den220ar_noble_tavern` as needed. For the tavern movement run, use a single Escape to skip the introduction. A second Escape opens the pause menu. Omit the extent and pitch and add `--play --script-input 'wait 10;escape;wait 10;key W:60'`.
 
 ```sh
 DAO_SCRIPT_SEED=1 ORIGINS_FIXED_DT_MS=17 target/release/origins-engine "$DAO_PATH" \

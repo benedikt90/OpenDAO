@@ -751,20 +751,31 @@ impl World {
         }
     }
 
-    /// The object that speaks a conversation line. A line whose speaker tag names a creature is spoken by that creature
-    /// (the newest one with the tag, as `GetObjectByTag` finds it): the party_camp lines are the companions' own. The
-    /// player's lines, an empty tag and a tag no creature has are spoken by `npc`, the conversation's NPC.
+    /// Resolve an authored line's speaker or listener without changing script tag lookup.
+    /// Duplicate placements can include an inactive story variant or a previous area's
+    /// actor. Keep the named participant when possible, then prefer a live local actor.
+    /// Preserve newest-first ties and single offstage voices for scripted scenes.
     pub fn line_speaker(&self, speaker_tag: &str, npc: ObjectId) -> ObjectId {
         if speaker_tag.is_empty() || speaker_tag.eq_ignore_ascii_case(crate::conversation::PLAYER) {
             return npc;
         }
-        self.objects_with_tag(speaker_tag)
+        let candidates = self.objects_with_tag(speaker_tag);
+        let mut party = None;
+        candidates
             .iter()
-            .rev()
             .copied()
-            .find(|&id| {
+            .filter(|&id| {
                 self.object(id)
                     .is_some_and(|o| o.object_type & object_type::CREATURE != 0)
+            })
+            .max_by_key(|&id| {
+                if candidates.len() == 1 {
+                    return (false, false, false);
+                }
+                let present = self.creature_can_be_targeted(id) && !self.is_dead(id);
+                let local = self.in_area(id)
+                    || party.get_or_insert_with(|| self.party_members()).contains(&id);
+                (present, present && id == npc, local)
             })
             .unwrap_or(npc)
     }
@@ -1413,6 +1424,30 @@ mod tests {
             "the camp's own creature is removed"
         );
         assert!(world.party().contains(&in_party));
+    }
+
+    #[test]
+    fn duplicate_line_tags_follow_the_live_participant_and_area() {
+        let mut world = test_world();
+        let area = world.insert(Object::new(object_type::AREA, "here"));
+        let previous = world.insert(Object::new(object_type::AREA, "there"));
+        world.current_area = Some(area);
+        let mut speaker = Object::new(object_type::CREATURE, "villager");
+        speaker.area = Some(area);
+        let original = world.insert(speaker);
+        let mut variant = Object::new(object_type::CREATURE, "villager");
+        variant.area = Some(area);
+        let copy = world.insert(variant);
+        assert_eq!(world.line_speaker("villager", original), original);
+        assert_eq!(world.line_speaker("villager", ObjectId::INVALID), copy);
+        world.debug_set_object_active(copy, false);
+        assert_eq!(world.line_speaker("villager", ObjectId::INVALID), original);
+        world.debug_set_object_active(copy, true);
+        world.object_mut(copy).unwrap().area = Some(previous);
+        assert_eq!(world.line_speaker("villager", ObjectId::INVALID), original);
+        world.object_mut(copy).unwrap().area = Some(area);
+        world.set_cutscene_hidden(copy, true);
+        assert_eq!(world.line_speaker("villager", copy), original);
     }
 
     #[test]

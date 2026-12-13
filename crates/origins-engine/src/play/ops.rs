@@ -1416,7 +1416,7 @@ impl Play {
                     .enumerate()
                     .filter_map(|(index, t)| {
                         let o = self.world.object(t.object)?;
-                        if !o.tag.eq_ignore_ascii_case(tag) {
+                        if !o.tag.eq_ignore_ascii_case(tag) || self.object_of(index as u32 + 1).is_none() {
                             return None;
                         }
                         let d = (o.position[0] - hero[0]).hypot(o.position[1] - hero[1]);
@@ -1435,7 +1435,12 @@ impl Play {
                             .world
                             .objects_with_tag(tag)
                             .iter()
-                            .filter_map(|id| self.world.object(*id).map(|o| (*id, o.position)))
+                            .filter_map(|&id| {
+                                let o = self.world.object(id)?;
+                                // Never turn an unavailable actor into a walk to its coordinates.
+                                (o.active && o.object_type & object_type::CREATURE == 0)
+                                    .then_some((id, o.position))
+                            })
                             .min_by(|a, b| {
                                 let d = |p: &[f32; 3]| (p[0] - hero[0]).hypot(p[1] - hero[1]);
                                 d(&a.1).total_cmp(&d(&b.1))
@@ -1455,7 +1460,7 @@ impl Play {
                                     self.walk_to(point);
                                 }
                             }
-                            None => self.log(format_args!("scripted use: no object tagged {tag}")),
+                            None => self.log(format_args!("scripted use: no available object tagged {tag}")),
                         }
                     }
                 }
@@ -2382,6 +2387,10 @@ impl Play {
     pub(super) fn talk_to(&mut self, blueprint: &str, conversation: &str, walk: bool) {
         let hero = self.hero;
         let found = self.nearest_creature_of(hero, blueprint);
+        if walk && !found.is_some_and(|id| self.available_speaker(id)) {
+            self.log(format_args!("talkwalk: no available speaker {blueprint}"));
+            return;
+        }
         if found.is_none() {
             // Not a fault by itself (a dialog can be played with the hero), but a typo in the resref used to be silent
             self.log(format_args!(
@@ -2390,8 +2399,11 @@ impl Play {
         }
         let npc = found.unwrap_or(hero);
         let dialog = if conversation == blueprint {
-            area_scene::blueprint_conversation(&self.rm, blueprint)
-                .unwrap_or(conversation.to_string())
+            found.and_then(|id| self.world.object(id))
+                .map(|o| o.conversation.clone())
+                .filter(|name| !name.is_empty())
+                .or_else(|| area_scene::blueprint_conversation(&self.rm, blueprint))
+                .unwrap_or_else(|| conversation.to_string())
         } else {
             conversation.to_string()
         };
