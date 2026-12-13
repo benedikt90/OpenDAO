@@ -656,7 +656,8 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     b: 0.12,
     a: 1.0,
 };
-pub(crate) const SHADER: &str = include_str!("shader.wgsl");
+pub(crate) const SHADER: &str = concat!(include_str!("projection.wgsl"), include_str!("shader.wgsl"));
+const MIRROR_SHADER: &str = concat!(include_str!("projection.wgsl"), include_str!("mirror.wgsl"));
 
 /// A GPU device and queue.
 pub struct Gpu {
@@ -2297,7 +2298,7 @@ impl Renderer {
         let mirror_pipeline = mirror_layout.as_ref().map(|capture| {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("mirror"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("mirror.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(MIRROR_SHADER.into()),
             });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("mirror"),
@@ -2366,14 +2367,14 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Preserve the color and picking shaders' vertex code. Changing their position math
-        // can change which surface wins a depth test against a coplanar overlay.
-        let shadow_source = shader_source.replace("camera.view_proj *", "shadow_view_proj *");
+        // Shadow casters use the light matrix and its own depth convention.
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewer shadow shader"),
             source: wgpu::ShaderSource::Wgsl(
-                format!(
-                    "@group(0) @binding(4) var<uniform> shadow_view_proj: mat4x4<f32>;\n{shadow_source}"
+                concat!(
+                    "@group(0) @binding(4) var<uniform> shadow_view_proj: mat4x4<f32>;\n",
+                    "fn project_world(world: vec4<f32>) -> vec4<f32> { return shadow_view_proj * world; }\n",
+                    include_str!("shader.wgsl")
                 )
                 .into(),
             ),
@@ -4106,7 +4107,9 @@ impl Renderer {
             data.actors.iter().take_while(|v| v[3] > 0.).count() as f32,
             data.rings.iter().take_while(|v| v[3] > 0.).count() as f32,
             f32::from(crate::features::PLANT_TRANSMISSION.on()),
-            0.,
+            // Dialogue only. Keep vegetation at and beyond the subject.
+            self.dof_params.get().filter(|_| self.dialogue_lighting.get())
+                .map_or(0., |params| params.focus.clamp(0., 6.)),
         ];
         camera.fog_params[3] = f32::from(self.cinematic_lighting.get());
         let exposure = if self.interior_exposure {
@@ -6524,6 +6527,41 @@ mod tests {
     }
 
     #[test]
+    fn close_surfaces_keep_depth_order_far_from_world_origin() {
+        let Ok(gpu) = headless() else { return };
+        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let center = Vec3::new(261.6, 238.7, 2.7);
+        let mut scene = triangle_scene(true);
+        // Two layers a quarter millimetre apart. At dialogue distances the
+        // projected separation is easily resolvable by the depth buffer.
+        scene.draws[0].transform = Mat4::from_translation(center);
+        let mut behind = scene.draws[0].clone();
+        behind.transform = Mat4::from_translation(center + Vec3::X * 0.00025);
+        behind.diffuse = scene.textures.len();
+        let mut black = scene.textures[WHITE_TEXTURE].clone();
+        black.rgba = vec![0, 0, 0, 255];
+        scene.textures.push(black);
+        scene.draws.push(behind);
+        let uploaded = renderer.upload(&gpu, &scene);
+        for yaw in [8.0, 9.0, 22.0, 37.0, 46.0] {
+            let mut camera = Camera::orbit(center, yaw, 8.0, 1.37, 1.0);
+            camera.far = 250.0;
+            camera.fov_y = 0.35;
+            let frame = renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 64, 64)
+                .unwrap();
+            for y in 16..48 {
+                for x in 16..48 {
+                    assert!(
+                        frame.get_pixel(x, y)[0] > 128,
+                        "depth inversion at {x},{y} yaw {yaw}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn contact_occlusion_uses_visible_geometry_with_and_without_msaa() {
         let Ok(gpu) = headless() else { return };
         let mut scene = triangle_scene(true);
@@ -7008,6 +7046,33 @@ mod tests {
         let shallow = render_depth(0.09);
         let deep = render_depth(3.2);
         assert!(shallow[0] > deep[0] + 70, "shallow {shallow:?}, deep {deep:?}");
+    }
+
+    #[test]
+    fn dialogue_clears_only_plant_cutouts_in_front_of_the_subject() {
+        let Ok(gpu) = headless() else { return };
+        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
+        let mut scene = triangle_scene(true);
+        scene.draws[0].cutout = true;
+        scene.draws[0].fade = true;
+        scene.draws[0].keep_near = true;
+        let capture = |scene: &Scene, dialogue, focus| {
+            renderer.set_dialogue_lighting(dialogue);
+            renderer.set_dof(Some(crate::dof::DofParams {
+                focus, focal_radius: 2., near_fade: 1., far_fade: 1.,
+                max_blur: 0., size: (64, 64),
+            }));
+            let uploaded = renderer.upload(&gpu, scene);
+            let image = renderer.render_offscreen(&gpu, &uploaded, camera.view_proj(1.), 64, 64).unwrap();
+            image.get_pixel(32, 32).0[0]
+        };
+        let visible = capture(&scene, false, 5.);
+        assert!(visible > 128);
+        assert_eq!(capture(&scene, true, 3.), visible);
+        assert!(capture(&scene, true, 5.) < visible);
+        scene.draws[0].fade = false;
+        assert_eq!(capture(&scene, true, 5.), visible);
     }
 
     #[test]

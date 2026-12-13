@@ -24,7 +24,7 @@ struct Vertex {
 fn vs_mirror(@location(0) position: vec3<f32>, @location(2) uv: vec2<f32>) -> Vertex {
     let world = object.model * vec4<f32>(position, 1.0);
     let reflected = capture.view_proj * world;
-    return Vertex(camera.view_proj * world, reflected.xyw, uv);
+    return Vertex(project_world(world), reflected.xyw, uv);
 }
 
 @fragment

@@ -47,8 +47,15 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     var n = normalize(cross(dx, dy));
     let near = world(px, 0.0);
     if (dot(n, near - center) < 0.0) { n = -n; }
-    // Sample up to 25 cm away, with a 32-pixel cap in close-ups.
-    let radius = clamp(0.25 / max(max(length(dx), length(dy)), 0.0001), 2.0, 32.0);
+    // Measure the projected footprint at constant depth. A depth jump at a
+    // hair or leaf edge is not a change in pixel size.
+    let pixel = length(world(px + vec2<i32>(1, 0), d) - center);
+    let radius = clamp(0.25 / max(pixel, 0.0001), 2.0, 32.0);
+    let span = radius * pixel;
+    // The screen-space cap can reduce the sampled disc to millimetres in
+    // close-ups. Limit its depth extent too, so distant foreground detail
+    // cannot stamp moving silhouettes on the surface behind it.
+    let reach = clamp(span / 0.25, 0.02, 1.0);
     let dirs = array<vec2<f32>, 8>(
         vec2<f32>(1.0, 0.0), vec2<f32>(0.707, 0.707),
         vec2<f32>(0.0, 1.0), vec2<f32>(-0.707, 0.707),
@@ -58,7 +65,6 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // Integrate visibility in four view-aligned slices. Project the normal
         // onto each slice and bound its visible arc by both depth horizons.
         let eye = normalize(near-center);
-        let span=radius*max(length(dx),length(dy));
         let peak_weight=smoothstep(0.02,0.14,span);
         var visible = 0.0;
         var projected = 0.0;
@@ -85,7 +91,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     let delta=world(q,sd)-center;
                     let dist=length(delta);
                     let cosine=dot(delta,eye)/max(dist,1e-5);
-                    let tap=mix(cosine-0.04,-1.0,smoothstep(0.05,0.38,dist));
+                    let tap=mix(cosine-0.04,-1.0,smoothstep(0.05*reach,0.38*reach,dist));
                     runner_up=max(runner_up,min(horizon,tap));
                     horizon=max(horizon,tap);
                 }
@@ -112,7 +118,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             if (sd < 0.99999) {
                 let v = world(q, sd) - center;
                 let dist = length(v);
-                occ += smoothstep(0.015, 0.09, dot(n, v)) * (1.0 - smoothstep(0.12, 0.35, dist));
+                occ += smoothstep(0.015, 0.09, dot(n, v)) * (1.0 - smoothstep(0.12*reach, 0.35*reach, dist));
             }
         }
     }

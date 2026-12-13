@@ -331,7 +331,7 @@ fn static_vertex(v: VertexIn) -> VertexOut {
             world = vec4<f32>(world.xy + push * (0.18*rooted/max(1.0,length(push))), world.z, 1.0);
         }
     }
-    out.clip = camera.view_proj * world;
+    out.clip = project_world(world);
     out.normal = (object.normal_matrix * vec4<f32>(v.normal, 0.0)).xyz;
     out.tangent = vec4<f32>((object.normal_matrix * vec4<f32>(v.tangent.xyz, 0.0)).xyz, v.tangent.w);
     out.water_color = v.tangent;
@@ -381,7 +381,7 @@ fn skinned_vertex(v: VertexIn, s: SkinIn) -> VertexOut {
         + s.weights.w * palette[s.joints.w];
     var out: VertexOut;
     let world = object.model * (skin * vec4<f32>(v.position, 1.0));
-    out.clip = camera.view_proj * world;
+    out.clip = project_world(world);
     out.normal = (object.normal_matrix * (skin * vec4<f32>(v.normal, 0.0))).xyz;
     out.tangent = vec4<f32>((object.normal_matrix * (skin * vec4<f32>(v.tangent.xyz, 0.0))).xyz, v.tangent.w);
     out.water_color = v.tangent;
@@ -412,7 +412,7 @@ fn vs_actor_shadow(v: VertexIn, s: SkinIn) -> VertexOut {
         if (object.ids.x == u32(projection.w)) {
             let height = clamp(out.world.z - projection.z, 0.0, 3.0);
             let pos = out.world + vec3<f32>(height * projection.xy, 0.0);
-            out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
+            out.clip = project_world(vec4<f32>(pos, 1.0));
             return out;
         }
     }
@@ -693,6 +693,12 @@ fn water(f: VertexOut) -> vec4<f32> {
 // a 4x4 ordered (Bayer) pattern on the screen is below the card's opacity at its depth, which is
 // none at `CARD_FADE_NEAR` and all at `CARD_FADE_FAR`.
 fn card_faded(f: VertexOut) -> bool {
+    // Close bushes can cover the speaker and flicker across the focal plane
+    // as they sway. Only cull foreground plant cutouts in dialogue shots.
+    if (camera.activity.w > 0.0 && (object.flags.z > 2.5 || object.plant_wind.z > 0.0)
+        && f.depth < camera.activity.w * 0.90) {
+        return true;
+    }
     if (object.flags.z < 1.5 || object.flags.z > 2.5) {
         return false;
     }
