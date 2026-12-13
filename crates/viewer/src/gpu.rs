@@ -1,6 +1,6 @@
 //! wgpu renderer shared by the offscreen (PNG) path and the window.
 //!
-//! Two forward pipelines that share the fragment stage, for opaque draws. A camera uniform is at
+//! Forward pipelines share the fragment source and specialize by surface. A camera uniform is at
 //! group 0, and per draw an object uniform plus the diffuse and lightmap textures and a sampler
 //! are at group 1. Skinned draws also use the bone palette at group 2 (see `shader.wgsl`).
 //!
@@ -90,20 +90,94 @@ fn texture_filtering() -> (u16, wgpu::FilterMode) {
     (anisotropy, mip)
 }
 
+/// Resolve the scene's texture slots before making mip chains or staging GPU writes.
+/// Keep material names separate (they affect shading), but share identical image storage.
+/// Particle images use the independent effect texture cache.
+fn texture_sources(scene: &Scene) -> Vec<Option<usize>> {
+    // Texture-only uploads are also used by diagnostics.
+    let mut used = vec![scene.draws.is_empty(); scene.textures.len()];
+    if !scene.draws.is_empty() {
+        used[WHITE_TEXTURE] = true; // Also the fallback for missing material masks.
+    }
+    for draw in &scene.draws {
+        used[draw.diffuse] = true;
+        used[draw.lightmap.unwrap_or(WHITE_TEXTURE)] = true;
+        for slot in [
+            draw.normal,
+            draw.specular,
+            draw.emissive,
+            draw.relief.map(|r| r.0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            used[slot] = true;
+        }
+        if let Some(t) = &draw.terrain_blend {
+            for slot in [t.mask_v, t.mask_a, t.mask_a2] {
+                used[slot] = true;
+            }
+        }
+    }
+    for slot in scene
+        .fade_masks
+        .into_iter()
+        .flatten()
+        .chain(scene.water_depth.values().copied())
+        .chain(scene.equipment_skin_masks.values().copied())
+        .chain(scene.cloth_sheen.values().filter_map(|s| s.skin_mask))
+    {
+        used[slot] = true;
+    }
+
+    let mut candidates = HashMap::<_, Vec<usize>>::new();
+    let mut sources = vec![None; used.len()];
+    for (i, tex) in scene.textures.iter().enumerate() {
+        if !used[i] {
+            continue;
+        }
+        // Sample the base level to avoid hashing hundreds of MiB on every area load.
+        // A match always requires full byte equality, including every authored level.
+        let data = tex
+            .compressed
+            .as_ref()
+            .and_then(|c| c.mips.first())
+            .unwrap_or(&tex.rgba);
+        let mut hash = DefaultHasher::new();
+        for chunk in data.chunks(data.len().div_ceil(16).max(1)) {
+            hash.write(&chunk[..chunk.len().min(16)]);
+        }
+        let bucket = candidates
+            .entry((tex.width, tex.height, data.len(), hash.finish()))
+            .or_default();
+        let source = bucket.iter().copied().find(|&other| {
+            let prev = &scene.textures[other];
+            tex.compressed == prev.compressed
+                && tex.rgba == prev.rgba
+                && scene.texture_mips.get(&i) == scene.texture_mips.get(&other)
+        });
+        if source.is_none() {
+            bucket.push(i);
+        }
+        sources[i] = Some(source.unwrap_or(i));
+    }
+    sources
+}
+
 /// Prepare only the levels the upload needs. A BC upload takes authored blocks directly;
 /// an RGBA upload needs each lower level as pixels. Missing levels continue the authored chain.
-fn mip_chains(textures: &[Texture], bc: bool, authored: &[bool]) -> Vec<Vec<(u32, u32, Vec<u8>)>> {
+fn mip_chains(textures: &[Texture], bc: bool, skip: &[bool]) -> Vec<Vec<(u32, u32, Vec<u8>)>> {
     std::thread::scope(|scope| {
         let jobs: Vec<_> = textures
             .iter()
-            .zip(authored)
-            .map(|(tex, has_authored)| {
+            .zip(skip)
+            .map(|(tex, skip)| {
                 let count = mip_count(tex.width, tex.height);
                 let complete = tex
                     .compressed
                     .as_ref()
                     .is_some_and(|c| c.mips.len() >= count);
-                if *has_authored || count <= 1 || (bc && complete) {
+                if *skip || count <= 1 || (bc && complete) {
                     return None;
                 }
                 Some(scope.spawn(move || texture_levels(tex, bc)))
@@ -1174,6 +1248,8 @@ impl CameraUniform {
 pub(crate) struct PipelineSet {
     mirror: Option<wgpu::RenderPipeline>,
     opaque: wgpu::RenderPipeline,
+    room: wgpu::RenderPipeline,
+    terrain: wgpu::RenderPipeline,
     skinned: wgpu::RenderPipeline,
     /// The opaque pipelines of the alpha-tested draws (the only ones whose fragment stage discards).
     cutout: wgpu::RenderPipeline,
@@ -1249,6 +1325,7 @@ pub struct Renderer {
     pub(crate) particle_texture_layout: wgpu::BindGroupLayout,
     pub(crate) camera_layout: wgpu::BindGroupLayout,
     pub(crate) object_layout: wgpu::BindGroupLayout,
+    solid_shadow_layout: wgpu::BindGroupLayout,
     pub(crate) palette_layout: wgpu::BindGroupLayout,
     pub(crate) camera_buffer: wgpu::Buffer,
     pub(crate) camera_group: wgpu::BindGroup,
@@ -1384,6 +1461,7 @@ pub struct GpuScene {
     /// Bone matrices for the skinned draws. Always at least one matrix, so the bind group is valid.
     palette: wgpu::Buffer,
     pub(crate) palette_group: wgpu::BindGroup,
+    pub(crate) solid_shadow_group: wgpu::BindGroup,
     /// Number of matrices the palette buffer holds.
     palette_len: usize,
     /// The bind-pose box of the vertices each joint moves, for the joints of the skinned draws (in
@@ -1773,7 +1851,23 @@ impl<'a> Bound<'a> {
         pipeline: &'a wgpu::RenderPipeline,
         draw: &'a GpuDraw,
     ) {
-        self.bind(pass, pipeline, draw);
+        self.bind(pass, pipeline, draw, &draw.group);
+        pass.draw_indexed(0..draw.index_count, 0, 0..1);
+    }
+
+    pub(crate) fn shadow(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &'a wgpu::RenderPipeline,
+        draw: &'a GpuDraw,
+        scene: &GpuScene,
+    ) {
+        let group = if draw.cutout() {
+            &*draw.group
+        } else {
+            &scene.solid_shadow_group
+        };
+        self.bind(pass, pipeline, draw, group);
         pass.draw_indexed(0..draw.index_count, 0, 0..1);
     }
 
@@ -1782,6 +1876,7 @@ impl<'a> Bound<'a> {
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &'a wgpu::RenderPipeline,
         draw: &'a GpuDraw,
+        group: &wgpu::BindGroup,
     ) {
         if !self.pipeline.is_some_and(|p| std::ptr::eq(p, pipeline)) {
             pass.set_pipeline(pipeline);
@@ -1793,7 +1888,7 @@ impl<'a> Bound<'a> {
                 self.influences = Some(influences);
             }
         }
-        pass.set_bind_group(1, Some(&*draw.group), &[draw.uniform_offset]);
+        pass.set_bind_group(1, group, &[draw.uniform_offset]);
         if !self.vertices.is_some_and(|b| Rc::ptr_eq(b, &draw.vertices)) {
             pass.set_vertex_buffer(0, draw.vertices.slice(..));
             self.vertices = Some(&draw.vertices);
@@ -2216,17 +2311,32 @@ impl Renderer {
             push_constant_ranges: &[],
         });
         // The depth passes bind a light projection and leave the main camera uniform intact.
-        let shadow_static_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("viewer shadow"),
-            bind_group_layouts: &[&shadow_camera_layout, &object_layout],
-            push_constant_ranges: &[],
+        // A solid caster has no fragment stage. Bind only the dynamic uniform
+        // instead of revalidating seven unused textures and a sampler per draw.
+        let solid_shadow_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("solid shadow object"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: object_uniform,
+                count: None,
+            }],
         });
-        let shadow_skinned_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("viewer shadow skinned"),
-                bind_group_layouts: &[&shadow_camera_layout, &object_layout, &palette_layout],
-                push_constant_ranges: &[],
-            });
+        let caster_layouts = |objects: &wgpu::BindGroupLayout| {
+            let layout = |groups: &[&wgpu::BindGroupLayout]| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("viewer shadow"),
+                    bind_group_layouts: groups,
+                    push_constant_ranges: &[],
+                })
+            };
+            [
+                layout(&[&shadow_camera_layout, objects]),
+                layout(&[&shadow_camera_layout, objects, &palette_layout]),
+            ]
+        };
+        let solid_layouts = caster_layouts(&solid_shadow_layout);
+        let cutout_layouts = caster_layouts(&object_layout);
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera"),
             size: std::mem::size_of::<CameraUniform>() as wgpu::BufferAddress,
@@ -2248,8 +2358,8 @@ impl Renderer {
         let shadows = shadow::Shadows::new(
             device,
             &shadow_shader,
-            &shadow_static_layout,
-            &shadow_skinned_layout,
+            &solid_layouts,
+            &cutout_layouts,
             &shadow_camera_layout,
             &camera_buffer,
         );
@@ -2271,7 +2381,7 @@ impl Renderer {
                 // The opaque draws that are not alpha-tested take a fragment stage with no `discard`: a
                 // stage that can discard loses the GPU's early hidden-surface removal, so every hidden
                 // fragment of the scene was shaded (GPU main pass 9.9 against 3.3 ms, King's camp night).
-                let solid = |label, layout, vertex: &str, alpha_test: bool| {
+                let solid = |label, layout, vertex: &str, alpha_test: bool, baked: u8| {
                     let buffers: &[wgpu::VertexBufferLayout<'_>] = if vertex == "vs_skinned" {
                         &skinned_buffers
                     } else {
@@ -2292,14 +2402,17 @@ impl Renderer {
                         None,
                         true,
                         Some(wgpu::Face::Back),
-                        &[("ALPHA_TEST", f64::from(u8::from(alpha_test)))],
+                        &[
+                            ("ALPHA_TEST", f64::from(u8::from(alpha_test))),
+                            ("BAKED", f64::from(baked)),
+                        ],
                     )
                 };
-                let opaque = solid("viewer", &static_layout, "vs_main", false);
-                let skinned = solid("viewer skinned", &skinned_layout, "vs_skinned", false);
-                let cutout = solid("viewer cutout", &static_layout, "vs_main", true);
+                let opaque = solid("viewer", &static_layout, "vs_main", false, 0);
+                let skinned = solid("viewer skinned", &skinned_layout, "vs_skinned", false, 0);
+                let cutout = solid("viewer cutout", &static_layout, "vs_main", true, 0);
                 let cutout_skinned =
-                    solid("viewer cutout skinned", &skinned_layout, "vs_skinned", true);
+                    solid("viewer cutout skinned", &skinned_layout, "vs_skinned", true, 0);
                 let depth_blend = |label, layout, vertex: &str, cull| {
                     let buffers: &[wgpu::VertexBufferLayout<'_>] = if vertex == "vs_skinned" {
                         &skinned_buffers
@@ -2413,6 +2526,8 @@ impl Renderer {
                     mirror,
                     hair,
                     opaque,
+                    room: solid("viewer room", &static_layout, "vs_main", false, 1),
+                    terrain: solid("viewer terrain", &static_layout, "vs_main", false, 2),
                     skinned,
                     cutout,
                     cutout_skinned,
@@ -2537,6 +2652,7 @@ impl Renderer {
             particle_texture_layout,
             camera_layout,
             object_layout,
+            solid_shadow_layout,
             palette_layout,
             camera_buffer,
             camera_group,
@@ -2795,25 +2911,45 @@ impl Renderer {
         let started = std::time::Instant::now();
         let device = &gpu.device;
         let mut textures = Vec::with_capacity(scene.textures.len());
+        let sources = texture_sources(scene);
+        let mut slots = vec![usize::MAX; sources.len()];
         let mut views = Vec::with_capacity(scene.textures.len());
         // The mip chains are made in parallel, a batch of textures at a time, so the chains of
         // a whole scene are never held at once.
         let batch = std::thread::available_parallelism().map_or(4, |n| n.get());
         let bc = gpu.block_compression();
-        // The block levels made for the textures whose files lack them, for the memory report
-        let mut mem_made = 0u64;
+        // Flush large texture batches so staging buffers can retire while later mips
+        // are being prepared. No CPU wait, and no extra submit for small uploads.
+        const STAGING_BATCH: u64 = 32 * 1024 * 1024;
+        let mut submitted = 0;
+        let (mut mem_blocks, mut mem_rgba) = (0u64, 0u64);
+        let (mut count_blocks, mut count_rgba) = (0u64, 0u64);
+        let (mut unused, mut shared) = (0u64, 0u64);
         let mut chains = Vec::new().into_iter();
         for (index, tex) in scene.textures.iter().enumerate() {
             if index % batch == 0 {
                 let end = (index + batch).min(scene.textures.len());
-                let authored: Vec<bool> = (index..end)
-                    .map(|i| scene.texture_mips.contains_key(&i))
+                let skip: Vec<bool> = (index..end)
+                    .map(|i| sources[i] != Some(i) || scene.texture_mips.contains_key(&i))
                     .collect();
-                chains = mip_chains(&scene.textures[index..end], bc, &authored).into_iter();
+                chains = mip_chains(&scene.textures[index..end], bc, &skip).into_iter();
             }
             // Level 0 is the texture itself, then the levels made for it.
             let levels = chains.next().unwrap_or_default();
+            let Some(source) = sources[index] else {
+                unused += 1;
+                continue;
+            };
+            if source != index {
+                shared += 1;
+                slots[index] = slots[source];
+                continue;
+            }
+            slots[index] = views.len();
             let texture = if let Some(authored) = scene.texture_mips.get(&index) {
+                mem_rgba += (tex.width as u64 * tex.height as u64 * 4)
+                    + authored.iter().map(|m| m.len() as u64).sum::<u64>();
+                count_rgba += 1;
                 let mut width = tex.width;
                 let mut height = tex.height;
                 let pixels = tex.pixels();
@@ -2827,10 +2963,14 @@ impl Renderer {
             } else {
                 match tex.compressed.as_ref().filter(|_| bc) {
                     Some(compressed) => {
-                        mem_made += levels.iter().map(|(_, _, d)| d.len() as u64).sum::<u64>();
+                        count_blocks += 1;
+                        mem_blocks += compressed.mips.iter().map(|m| m.len() as u64).sum::<u64>();
+                        mem_blocks += levels.iter().map(|(_, _, d)| d.len() as u64).sum::<u64>();
                         upload_blocks(device, &gpu.queue, tex, compressed, &levels)
                     }
                     None => {
+                        count_rgba += 1;
+                        mem_rgba += crate::mem::rgba8_mip_bytes(tex.width, tex.height);
                         let pixels = tex.pixels();
                         let mips: Vec<(u32, u32, &[u8])> =
                             std::iter::once((tex.width, tex.height, &*pixels))
@@ -2842,6 +2982,10 @@ impl Renderer {
             };
             views.push(texture.create_view(&wgpu::TextureViewDescriptor::default()));
             textures.push(texture);
+            if mem_rgba + mem_blocks - submitted >= STAGING_BATCH {
+                gpu.queue.submit([]);
+                submitted = mem_rgba + mem_blocks;
+            }
         }
 
         // Tree cutouts get their own RGBA texture, so other users of the same diffuse image
@@ -2859,6 +3003,8 @@ impl Renderer {
                     .chain(levels.iter().map(|(w, h, d)| (*w, *h, d.as_slice())))
                     .collect();
                 let texture = upload_rgba(device, &gpu.queue, tex, mips);
+                count_rgba += 1;
+                mem_rgba += crate::mem::rgba8_mip_bytes(tex.width, tex.height);
                 foliage_views.insert(draw.diffuse, views.len());
                 views.push(texture.create_view(&wgpu::TextureViewDescriptor::default()));
                 textures.push(texture);
@@ -2923,6 +3069,18 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
+        let solid_shadow_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("solid shadow object"),
+            layout: &self.solid_shadow_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &objects,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(object_size as u64),
+                }),
+            }],
+        });
         let mut object_bytes = vec![0u8; scene.draws.len().max(1) * stride];
         let mut groups: HashMap<BindKey, Rc<wgpu::BindGroup>> = HashMap::new();
         let mut draws = Vec::with_capacity(scene.draws.len());
@@ -3088,18 +3246,18 @@ impl Renderer {
             object_bytes[uniform_offset..uniform_offset + object_size]
                 .copy_from_slice(bytemuck::bytes_of(&uniform));
 
-            let lightmap = draw.lightmap.unwrap_or(WHITE_TEXTURE);
+            let lightmap = slots[draw.lightmap.unwrap_or(WHITE_TEXTURE)];
             // Without a normal map the diffuse is bound in its place (the shader does not read it).
             let diffuse = if draw.cutout && draw.fade {
                 foliage_views
                     .get(&draw.diffuse)
                     .copied()
-                    .unwrap_or(draw.diffuse)
+                    .unwrap_or(slots[draw.diffuse])
             } else {
-                draw.diffuse
+                slots[draw.diffuse]
             };
-            let normal = draw.normal.unwrap_or(draw.diffuse);
-            let specular = draw.specular.unwrap_or(draw.diffuse);
+            let normal = slots[draw.normal.unwrap_or(draw.diffuse)];
+            let specular = slots[draw.specular.unwrap_or(draw.diffuse)];
             let masks = draw.terrain_blend.as_ref().map_or(
                 // The last slot is the original skin mask, shared by cloth and skin shading.
                 [
@@ -3108,7 +3266,7 @@ impl Renderer {
                     skin_mask.or_else(|| fabric.and_then(|sheen| sheen.skin_mask)).unwrap_or(WHITE_TEXTURE),
                 ],
                 |t| [t.mask_v, t.mask_a, t.mask_a2],
-            );
+            ).map(|i| slots[i]);
             let group = Rc::clone(
                 groups
                     .entry((diffuse, lightmap, normal, specular, masks))
@@ -3246,29 +3404,15 @@ impl Renderer {
             });
         }
 
-        // The texture and buffer writes above are staged until a submit; submit now so the staging
-        // of a whole scene is freed as soon as the GPU has copied it.
+        // Flush the rest of the texture batch and the scene buffers together.
         gpu.queue.write_buffer(&objects, 0, &object_bytes);
         gpu.queue.submit(std::iter::empty());
-        let mut mem_blocks = 0u64;
-        let mut mem_rgba = 0u64;
-        let (mut count_blocks, mut count_rgba) = (0u64, 0u64);
-        for t in &scene.textures {
-            match t.compressed.as_ref().filter(|_| bc) {
-                Some(c) => {
-                    mem_blocks += c.mips.iter().map(|m| m.len() as u64).sum::<u64>();
-                    count_blocks += 1;
-                }
-                None => {
-                    mem_rgba += crate::mem::rgba8_mip_bytes(t.width, t.height);
-                    count_rgba += 1;
-                }
-            }
-        }
         profile::add("upload", started.elapsed());
         let mem = vec![
-            ("gpu textures (blocks)", mem_blocks + mem_made),
+            ("gpu textures (blocks)", mem_blocks),
             ("gpu textures (rgba8 + mips)", mem_rgba),
+            ("# unused texture slots", unused),
+            ("# shared texture slots", shared),
             ("# textures as blocks", count_blocks),
             ("# textures as rgba8", count_rgba),
             ("gpu draw vertices", mem_vertices),
@@ -3288,13 +3432,14 @@ impl Renderer {
         }
         GpuScene {
             mem,
+            solid_shadow_group,
             _textures: textures,
             _views: views,
             draws,
             terrain_lod,
             lighting: scene.lighting,
             colour_curve: scene.colour_curve.clone(),
-            fade_masks: scene.fade_masks,
+            fade_masks: scene.fade_masks.map(|pair| pair.map(|i| slots[i])),
             points: scene.points.clone(),
             light_picks: RefCell::default(),
             flicker_params: scene.point_flicker.clone(),
@@ -4482,6 +4627,7 @@ impl Renderer {
                 if let Some(fit) = &fit {
                     profile::time("shadow pass", || {
                         self.shadows.record_sun(
+                            &gpu.device,
                             &mut shadow_encoder,
                             scene,
                             fit,
@@ -5072,7 +5218,7 @@ fn draw_world(
                 if let Some(lod) = &draw.tree_lod {
                     let mut runs = lod.runs(eye);
                     let Some(first) = runs.next() else { continue };
-                    bound.bind(pass, pipeline, draw);
+                    bound.bind(pass, pipeline, draw, &draw.group);
                     for range in std::iter::once(first).chain(runs) {
                         stats.tree_triangles += (range.end - range.start) / 3;
                         pass.draw_indexed(range, 0, 0..1);
@@ -5149,6 +5295,10 @@ fn pipeline_for<'a>(set: &'a PipelineSet, draw: &GpuDraw) -> &'a wgpu::RenderPip
         (s, true) if s.is_translucent() => &set.alpha_skinned,
         (_, false) if draw.cutout() => &set.cutout,
         (_, true) if draw.cutout() => &set.cutout_skinned,
+        // Only specialize when the lightmap and palette flags agree. Some
+        // terrain pieces are plain materials and still need the general path.
+        (Surface::Opaque, false) if draw.flags[1] == 1.0 && draw.terrain.is_none() => &set.room,
+        (Surface::Opaque, false) if draw.flags[1] == 2.0 && draw.terrain.is_some() => &set.terrain,
         (_, false) => &set.opaque,
         (_, true) => &set.skinned,
     }
@@ -5922,6 +6072,90 @@ mod tests {
             emissive: None,
         };
         Scene::new(fallback_textures(), vec![draw])
+    }
+
+    #[test]
+    fn baked_pipelines_match_the_general_shader() {
+        let Ok(gpu) = headless() else { return };
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
+        for terrain in [false, true] {
+            let mut scene = triangle_scene(true);
+            scene.lighting.ambient = Vec3::splat(0.2);
+            let draw = &mut scene.draws[0];
+            draw.lightmap = Some(WHITE_TEXTURE);
+            draw.terrain = terrain;
+            if terrain {
+                draw.terrain_blend = Some(crate::scene::TerrainBlend {
+                    mask_v: 0,
+                    mask_a: WHITE_TEXTURE,
+                    mask_a2: WHITE_TEXTURE,
+                    params: [[1.0; 4]; 10],
+                });
+            }
+            for v in &mut draw.vertices {
+                v.normal = [-1.0, 0.0, 0.0];
+            }
+            let uploaded = renderer.upload(&gpu, &scene);
+            let capture = |r: &Renderer| {
+                r.render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 64, 64)
+                    .unwrap()
+            };
+            let specialized = capture(&renderer);
+            assert_ne!(specialized.get_pixel(32, 32).0, BACKGROUND);
+            let set = &renderer.single;
+            let target = if terrain { &set.terrain } else { &set.room };
+            assert!(std::ptr::eq(pipeline_for(set, &uploaded.draws[0]), target));
+            if terrain {
+                renderer.single.terrain = set.opaque.clone();
+            } else {
+                renderer.single.room = set.opaque.clone();
+            }
+            assert_eq!(specialized, capture(&renderer));
+        }
+    }
+
+    #[test]
+    fn only_referenced_and_byte_identical_images_share_storage() {
+        let mut scene = triangle_scene(true);
+        let texture = Texture {
+            name: "base".into(),
+            width: 8,
+            height: 8,
+            rgba: vec![127; 256],
+            compressed: None,
+        };
+        scene.textures.extend(vec![texture; 5]);
+        scene.textures[3].name = "alias".into();
+        scene.draws[0].lightmap = Some(2);
+        scene.draws[0].normal = Some(3);
+        scene.fade_masks = Some([4, 5]);
+        assert_eq!(
+            texture_sources(&scene),
+            [None, Some(1), Some(2), Some(2), Some(2), Some(2), None]
+        );
+        scene.texture_mips.insert(3, vec![vec![10; 64]]);
+        scene.texture_mips.insert(4, vec![vec![11; 64]]);
+        scene.texture_mips.insert(5, vec![vec![10; 64]]);
+        assert_eq!(
+            &texture_sources(&scene)[2..],
+            &[Some(2), Some(3), Some(4), Some(3), None]
+        );
+        scene.water_depth.insert(0, 6);
+        assert_eq!(texture_sources(&scene)[6], Some(2));
+        scene.textures[6].rgba[99] += 1;
+        assert_eq!(texture_sources(&scene)[6], Some(6));
+    }
+
+    #[test]
+    fn compressed_aliases_must_match_every_block_and_level() {
+        let file = render::dds_encode::encode_dxt1(8, 8, &[64; 256]);
+        let mut texture = crate::assets::decode_dds_bytes("test", &file).unwrap();
+        texture.compressed.as_mut().unwrap().mips.push(vec![0; 8]);
+        let mut scene = Scene::new(vec![texture; 2], Vec::new());
+        assert_eq!(texture_sources(&scene), [Some(0), Some(0)]);
+        scene.textures[1].compressed.as_mut().unwrap().mips[1][0] = 1;
+        assert_eq!(texture_sources(&scene), [Some(0), Some(1)]);
     }
 
     #[test]
@@ -7345,7 +7579,9 @@ mod tests {
             v.normal = [-1.0, 0.0, 0.0];
         }
         scene.draws[0].lit = true;
-        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        // Assert raw material values before the indoor highlight curve.
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        renderer.highlight_shoulder = Some(false);
         let uploaded = renderer.upload(&gpu, &scene);
         let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
         let centre = |renderer: &Renderer| {
@@ -7981,19 +8217,26 @@ mod tests {
 
     #[test]
     fn front_facing_triangle_is_drawn_and_back_facing_is_culled() {
-        let Some(front) = render(&triangle_scene(true)) else {
-            return;
+        let Ok(gpu) = headless() else { return };
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
+        let capture = |renderer: &Renderer, front| {
+            let uploaded = renderer.upload(&gpu, &triangle_scene(front));
+            renderer
+                .render_offscreen(&gpu, &uploaded, camera.view_proj(1.0), 64, 64)
+                .unwrap()
         };
-        let centre = front.get_pixel(32, 32).0;
-        assert!(
-            centre[0] > 240 && centre[1] > 240 && centre[2] > 240,
-            "front centre {centre:?}"
-        );
+        renderer.highlight_shoulder = Some(false);
+        let front = capture(&renderer, true);
+        assert_eq!(front.get_pixel(32, 32).0, [255; 4]);
         assert_eq!(front.get_pixel(2, 62).0, BACKGROUND);
-
-        let Some(back) = render(&triangle_scene(false)) else {
-            return;
-        };
+        // White is mapped to 0.83 when the indoor shoulder is active.
+        renderer.highlight_shoulder = Some(true);
+        assert_eq!(
+            capture(&renderer, true).get_pixel(32, 32).0,
+            [212, 212, 212, 255]
+        );
+        let back = capture(&renderer, false);
         assert_eq!(
             back.get_pixel(32, 32).0,
             BACKGROUND,
@@ -8301,7 +8544,9 @@ mod tests {
             eprintln!("skipping GPU test: no adapter");
             return;
         };
-        let renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        // Assert raw material values before the indoor highlight curve.
+        let mut renderer = Renderer::new(&gpu, OFFSCREEN_FORMAT);
+        renderer.highlight_shoulder = Some(false);
         let camera = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 3.0, 1.0);
         let mut scene = sky_scene(camera.eye);
         let mut landmark = triangle_scene(true).draws.remove(0);

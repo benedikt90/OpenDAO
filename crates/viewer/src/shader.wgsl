@@ -1323,6 +1323,9 @@ fn clouds(f: VertexOut) -> vec4<f32> {
 
 // Whether the fragment stage alpha-tests (false for the opaque draws that are not alpha-tested).
 override ALPHA_TEST: bool = true;
+// Opaque lightmapped rooms (1) and palette terrain (2) can compile out
+// character, water and transparency branches. Other pipelines keep runtime selection.
+override BAKED: u32 = 0u;
 
 // The texture coordinates of a relief-mapped surface (`static1_relief.psh`, `LOD1Relief`): a ray from
 // the eye is marched through a height field (`mml_tReliefMap`, kept in the first mask slot) as deep as
@@ -1803,11 +1806,11 @@ fn baked_actor_shadows(f: VertexOut, projected: bool) -> BakedActorShadows {
 
 @fragment
 fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
-    let surface = object.ids.y & 255u;
+    let surface = select(object.ids.y & 255u, 0u, BAKED != 0u);
     // Derivatives of the first texture coordinates, taken where every fragment reaches them.
     let duv_dx = dpdx(f.uv0);
     let duv_dy = dpdy(f.uv0);
-    let is_terrain = object.tflags.x > 0.5;
+    let is_terrain = select(object.tflags.x > 0.5, BAKED == 2u, BAKED != 0u);
     let authored_relief = !is_terrain && object.tflags.w > 0.0 && object.tflags.w != 1024.0
         && object.water[6].z < 0.0 && surface != 11u && surface != 12u && surface != SURFACE_WATER;
     var detail_tangent = f.tangent;
@@ -1876,7 +1879,7 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
             texel.a = textureSampleGrad(diffuse_tex, tex_sampler, f.uv0, duv_dx, duv_dy).a;
         }
     }
-    texel.a = coverage(texel.a, uv_main);
+    if (BAKED == 0u) { texel.a = coverage(texel.a, uv_main); }
     // z: alpha-tested cards (tree and grass cards, see trees.rs) and punch-through materials. Only the
     // pipelines of those draws have the test (`ALPHA_TEST`, see `gpu.rs`): a stage that can discard loses
     // the early hidden-surface removal.
@@ -1906,7 +1909,7 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
     let ground_rain = ground_water(f, surface);
     // The normal of a dynamically lit draw, for its remote material's fresnel (`remote_material`)
     var remote_normal = vec3<f32>(0.0);
-    if (object.flags.y > 0.5) {
+    if (BAKED != 0u || object.flags.y > 0.5) {
         // Irradiance: the atlas RGB is the baked sky and ambient light, and its alpha masks the
         // sun, which is added with the normal's cosine. The diffuse multiplies the sum.
         let lm = textureSample(lightmap_tex, tex_sampler, f.uv1);
@@ -1969,7 +1972,7 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         // A terrain piece (flags.y 2) has no light loop in `terrain1.psh`: no point lights.
         var dyn_light = vec3<f32>(0.0);
         var shine = vec3<f32>(0.0);
-        if (object.flags.y < 1.5) {
+        if (select(object.flags.y < 1.5, BAKED == 1u, BAKED != 0u)) {
             // static1.psh gates every point light on nonnegative N.L, including the
             // unmasked dynamic light. A light behind the shading normal contributes nothing.
             if ((object.ids.w & 1u) != 0u) {
@@ -2307,7 +2310,7 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         lit += vec3<f32>(0.08, 0.045, 0.04) * mask * edge;
         alpha = mix(1.0, 0.82 + 0.16 * edge, mask);
     }
-    if ((object.ids.y & (1u << 18u)) != 0u) {
+    if (BAKED == 0u && (object.ids.y & (1u << 18u)) != 0u) {
         // Preserve authored opacity and holes; only add a restrained grazing reflection.
         let mask = textureSample(specular_tex, tex_sampler, uv_main).g;
         let view = normalize(camera.eye.xyz - f.world);
@@ -2413,7 +2416,12 @@ fn light_slots() -> u32 {
     if (object.lights.x == 0xffffffffu) {
         return u32(camera.point_count.x);
     }
-    return 4u;
+    // The dynamic slot may be empty before the static slots. Skip only
+    // trailing empty entries, including holes after the frame light cap.
+    if (object.lights.w != 0u) { return 4u; }
+    if (object.lights.z != 0u) { return 3u; }
+    if (object.lights.y != 0u) { return 2u; }
+    return select(0u, 1u, object.lights.x != 0u);
 }
 
 fn light_at(k: u32) -> i32 {

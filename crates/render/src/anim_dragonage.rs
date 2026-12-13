@@ -422,6 +422,10 @@ impl AnimData {
 
     /// The track of a bone, matched case-insensitively.
     pub fn track(&self, bone: &str) -> Option<&Track> {
+        self.track_index(bone).map(|i| &self.tracks[i])
+    }
+
+    fn track_index(&self, bone: &str) -> Option<usize> {
         // The first track of each name, as a search of the tracks would find it. The tracks are
         // not changed after the first lookup. A search per node and sample cost most of a frame
         // of a crowd.
@@ -442,11 +446,9 @@ impl AnimData {
             key.copy_from_slice(bone.as_bytes());
             key.make_ascii_lowercase();
             let key = std::str::from_utf8(key).ok()?;
-            return index.get(key).map(|&i| &self.tracks[i]);
+            return index.get(key).copied();
         }
-        index
-            .get(bone.to_ascii_lowercase().as_str())
-            .map(|&i| &self.tracks[i])
+        index.get(bone.to_ascii_lowercase().as_str()).copied()
     }
 
     /// The channels of a bone at time `t`. `None` if the animation has no track for the bone.
@@ -1747,6 +1749,15 @@ pub struct SkinPlan {
     /// The track count of the clip the plan was built for.
     clip_tracks: usize,
     rig_compatible: bool,
+    plain: Option<Box<PlainPose>>,
+}
+
+/// Only the nodes that lead to a skin bone, in parent-first order. A constant
+/// local transform still follows its parent. Tweaks and layers use the full rig.
+#[derive(Debug, Clone, PartialEq)]
+struct PlainPose {
+    nodes: Vec<(usize, Option<usize>)>,
+    constants: Vec<Mat4>,
 }
 
 impl SkinPlan {
@@ -1755,11 +1766,7 @@ impl SkinPlan {
         let track_of_node: Vec<_> = skeleton
             .nodes
             .iter()
-            .map(|node| {
-                clip.tracks
-                    .iter()
-                    .position(|t| t.bone.eq_ignore_ascii_case(&node.name))
-            })
+            .map(|node| clip.track_index(&node.name))
             .collect();
         let matched_bones = skeleton
             .nodes
@@ -1778,8 +1785,47 @@ impl SkinPlan {
             track_of_node,
             motion: node_motion(skeleton),
             clip_tracks: clip.tracks.len(),
+            plain: None,
             rig_compatible: (required > 0 && matched_bones >= required) || root_only,
         }
+    }
+
+    /// Prepare the fixed rig and clip of a looping animation. Short-lived plans
+    /// for facial and layered animation need neither these matrices nor this work.
+    pub fn for_playback(skeleton: &Skeleton, clip: &AnimData) -> Self {
+        let mut plan = Self::new(skeleton, clip);
+        let mut needed = vec![false; skeleton.nodes.len()];
+        for &node in &skeleton.bone_nodes {
+            needed[node] = true;
+        }
+        for i in (0..needed.len()).rev() {
+            if needed[i] {
+                if let Some(parent) = skeleton.nodes[i].parent {
+                    needed[parent] = true;
+                }
+            }
+        }
+        let scale = clip.translation_scale(skeleton);
+        let mut constants = Vec::new();
+        let mut nodes = Vec::with_capacity(skeleton.bone_count());
+        for (i, node) in skeleton.nodes.iter().enumerate() {
+            if !needed[i] {
+                continue;
+            }
+            let track = plan.track_of_node[i].map(|k| &clip.tracks[k]);
+            let fixed = track.is_none_or(|t| {
+                (t.positions.len() <= 1 && t.rotations.len() <= 1 && t.scales.len() <= 1)
+                    || (plan.motion[i] == Motion::Travel && !root_stays_put(t))
+            });
+            let constant = fixed.then(|| {
+                let local = animated_from(node, track, plan.motion[i], 0.0, scale);
+                constants.push(transform_matrix(&local));
+                constants.len() - 1
+            });
+            nodes.push((i, constant));
+        }
+        plan.plain = Some(Box::new(PlainPose { nodes, constants }));
+        plan
     }
 
     /// Whether an externally supplied scene clip matches this rig well enough to pose it.
@@ -1815,7 +1861,27 @@ pub fn skin_palette_planned(
     world: &mut Vec<Mat4>,
     out: &mut [Mat4],
 ) {
-    skin_palette_planned_with(skeleton, plan, clip, t, |_, local| local, world, out);
+    let Some(plain) = &plan.plain else {
+        return skin_palette_planned_with(skeleton, plan, clip, t, |_, local| local, world, out);
+    };
+    assert!(plan.fits(skeleton, clip));
+    let scale = clip.translation_scale(skeleton);
+    world.resize(skeleton.nodes.len(), MAT4_IDENTITY);
+    for &(i, constant) in &plain.nodes {
+        let node = &skeleton.nodes[i];
+        let local = match constant {
+            Some(index) => plain.constants[index],
+            None => {
+                let track = plan.track_of_node[i].map(|k| &clip.tracks[k]);
+                transform_matrix(&animated_from(node, track, plan.motion[i], t, scale))
+            }
+        };
+        world[i] = match node.parent {
+            Some(p) => mat4_mul(&world[p], &local),
+            None => local,
+        };
+    }
+    write_skin_matrices(skeleton, world, out);
 }
 
 /// [`skin_palette_planned`] with a change to the local transform of each node: `tweak` gets the
@@ -1846,6 +1912,10 @@ pub fn skin_palette_planned_with(
         };
         world.push(m);
     }
+    write_skin_matrices(skeleton, world, out);
+}
+
+fn write_skin_matrices(skeleton: &Skeleton, world: &[Mat4], out: &mut [Mat4]) {
     for (slot, (&n, inv)) in out
         .iter_mut()
         .zip(skeleton.bone_nodes.iter().zip(&skeleton.inverse_bind))
@@ -2698,10 +2768,14 @@ mod tests {
             }],
         };
         let plan = SkinPlan::new(&skeleton, &clip);
+        let playback = SkinPlan::for_playback(&skeleton, &clip);
         let mut world = Vec::new();
         let mut out = vec![MAT4_IDENTITY; 2];
         for t in [0.0, 0.3, 0.9] {
             skin_palette_planned(&skeleton, &plan, &clip, t, &mut world, &mut out);
+            let full = out.clone();
+            skin_palette_planned(&skeleton, &playback, &clip, t, &mut world, &mut out);
+            assert_eq!(full, out);
             let expected = skin_palette(&skeleton, &clip, t);
             for (a, b) in out.iter().zip(&expected) {
                 assert!(approx_mat(a, b, 1e-6), "t={t}: {a:?} != {b:?}");
@@ -2947,6 +3021,51 @@ mod tests {
             ],
             bone_nodes: vec![1],
             inverse_bind: vec![mat4_inverse(&bone_world).unwrap()],
+        }
+    }
+
+    #[test]
+    fn playback_keeps_animated_ancestors_and_tweaks_visit_unused_nodes() {
+        let mut skeleton = rooted_skeleton();
+        skeleton.nodes.push(SkeletonNode {
+            name: "helper".into(),
+            parent: Some(0),
+            bone: None,
+            crust_part: None,
+            bind: Transform::default(),
+        });
+        let mut world = Vec::new();
+        let mut out = [MAT4_IDENTITY];
+        // Small sways follow the controller, large translations stay in place.
+        for distance in [0.2, 2.0] {
+            let clip = root_clip(
+                1.0,
+                &[
+                    (0.0, [0.0; 3], IDENTITY_QUATERNION),
+                    (1.0, [distance, 0.0, 0.0], IDENTITY_QUATERNION),
+                ],
+            );
+            let plan = SkinPlan::for_playback(&skeleton, &clip);
+            assert_eq!(plan.plain.as_ref().unwrap().nodes.len(), 2);
+            for t in [0.0, 0.5, 1.0] {
+                skin_palette_planned(&skeleton, &plan, &clip, t, &mut world, &mut out);
+                let mut visited = Vec::new();
+                let mut full = [MAT4_IDENTITY];
+                skin_palette_planned_with(
+                    &skeleton,
+                    &plan,
+                    &clip,
+                    t,
+                    |i, local| {
+                        visited.push(i);
+                        local
+                    },
+                    &mut world,
+                    &mut full,
+                );
+                assert_eq!(visited, [0, 1, 2]);
+                assert_eq!(full, out);
+            }
         }
     }
 

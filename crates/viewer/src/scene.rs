@@ -950,7 +950,7 @@ pub struct Animation {
 
 impl Animation {
     pub fn new(skeleton: Skeleton, clip: AnimData) -> Animation {
-        let plan = SkinPlan::new(&skeleton, &clip);
+        let plan = SkinPlan::for_playback(&skeleton, &clip);
         Animation {
             skeleton,
             clip,

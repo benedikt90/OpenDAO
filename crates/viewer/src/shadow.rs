@@ -14,7 +14,7 @@
 //! hidden-surface removal; an alpha-tested one has `fs_shadow`, which discards its clear texels.
 //! The depth maps are a single `Depth32Float` array of two layers, sampled with a comparison sampler.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -192,23 +192,62 @@ impl ViewUniforms {
     }
 }
 
+fn layer_of(texture: &wgpu::Texture, i: u32) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        label: Some("sun shadow layer"),
+        dimension: Some(wgpu::TextureViewDimension::D2),
+        base_array_layer: i,
+        array_layer_count: Some(1),
+        ..Default::default()
+    })
+}
+
+fn depth_layers(texture: &wgpu::Texture) -> [wgpu::TextureView; PARTITIONS] {
+    std::array::from_fn(|i| layer_of(texture, i as u32))
+}
+
+struct StaticMaps {
+    texture: wgpu::Texture,
+    layers: [wgpu::TextureView; PARTITIONS],
+}
+
+impl StaticMaps {
+    fn new(device: &wgpu::Device, size: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun shadow static casters"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: PARTITIONS as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let layers = depth_layers(&texture);
+        Self { texture, layers }
+    }
+}
+
 /// The depth maps of the sun and the pipelines that fill them.
 pub struct Shadows {
     /// Whether the shadow pass runs at all (`ORIGINS_SHADOWS=0` turns it off).
     pub enabled: bool,
     views: ViewUniforms,
     pub(crate) blend_half_width: f32,
-    /// The maps the main pass samples: each frame's static casters (copied from `cache_texture`)
+    /// The maps the main pass samples: each frame's static casters (copied from `static_maps`)
     /// and then its skinned casters.
     texture: wgpu::Texture,
     /// One layer per partition, each a depth attachment of the skinned casters' pass.
     layers: [wgpu::TextureView; PARTITIONS],
-    /// The static casters of each partition, kept while the partitions and the static scene do not
-    /// change (see `render`).
-    cache_texture: wgpu::Texture,
-    cache_layers: [wgpu::TextureView; PARTITIONS],
+    /// Only exterior sun passes need the static depth cache. Portraits and indoor
+    /// scenes should not allocate a second full-size array just to leave it idle.
+    static_maps: OnceCell<StaticMaps>,
     /// The partitions and the static epoch (see [`STATIC_EPOCH`]) the cache was rendered for.
-    cached: Cell<Option<([Mat4; PARTITIONS], u64, bool)>>,
+    cached: Cell<Option<([Mat4; PARTITIONS], u64)>>,
     /// The two layers as an array, sampled by the main pass through the camera group.
     pub sample_view: wgpu::TextureView,
     /// Comparison sampler: each tap is a lit or shadowed test with bilinear filtering.
@@ -260,8 +299,8 @@ impl Shadows {
     pub(crate) fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
-        static_layout: &wgpu::PipelineLayout,
-        skinned_layout: &wgpu::PipelineLayout,
+        [static_layout, skinned_layout]: &[wgpu::PipelineLayout; 2],
+        [static_cutout, skinned_cutout]: &[wgpu::PipelineLayout; 2],
         camera_layout: &wgpu::BindGroupLayout,
         camera: &wgpu::Buffer,
     ) -> Shadows {
@@ -294,31 +333,7 @@ impl Shadows {
                 | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let cache_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sun shadow static casters"),
-            size: wgpu::Extent3d {
-                width: size,
-                height: size,
-                depth_or_array_layers: PARTITIONS as u32,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let layer_of = |texture: &wgpu::Texture, i: u32| {
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("sun shadow layer"),
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_array_layer: i,
-                array_layer_count: Some(1),
-                ..Default::default()
-            })
-        };
-        let layers = [layer_of(&texture, 0), layer_of(&texture, 1)];
-        let cache_layers = [layer_of(&cache_texture, 0), layer_of(&cache_texture, 1)];
+        let layers = depth_layers(&texture);
         let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("sun shadow maps"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -364,7 +379,7 @@ impl Shadows {
         let static_cutout_pipeline = caster_pipeline(
             device,
             shader,
-            static_layout,
+            static_cutout,
             "viewer shadow cutout",
             "vs_main",
             &static_buffers,
@@ -373,7 +388,7 @@ impl Shadows {
         let static_sun_cutout_pipeline = caster_pipeline(
             device,
             shader,
-            static_layout,
+            static_cutout,
             "viewer sun shadow cutout",
             "vs_main",
             &static_buffers,
@@ -391,7 +406,7 @@ impl Shadows {
         let skinned_cutout_pipeline = caster_pipeline(
             device,
             shader,
-            skinned_layout,
+            skinned_cutout,
             "viewer shadow skinned cutout",
             "vs_skinned",
             &skinned_buffers,
@@ -403,7 +418,7 @@ impl Shadows {
             &skinned_buffers, None,
         );
         let actor_cutout_pipeline = caster_pipeline(
-            device, shader, skinned_layout, "viewer actor shadow cutout", "vs_actor_shadow",
+            device, shader, skinned_cutout, "viewer actor shadow cutout", "vs_actor_shadow",
             &skinned_buffers, Some("fs_shadow"),
         );
 
@@ -435,8 +450,7 @@ impl Shadows {
             },
             texture,
             layers,
-            cache_texture,
-            cache_layers,
+            static_maps: OnceCell::new(),
             cached: Cell::new(None),
             sample_view,
             sampler,
@@ -464,6 +478,7 @@ impl Shadows {
     /// Record static depth when its cache changed, then copy and add skinned casters.
     pub(crate) fn record_sun(
         &self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         scene: &GpuScene,
         fit: &Fit,
@@ -477,15 +492,15 @@ impl Shadows {
         static CACHE_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let cache_on = *CACHE_ON
             .get_or_init(|| std::env::var("ORIGINS_SHADOW_CACHE").map_or(true, |v| v != "0"));
-        if fit.interior_light.is_none()
-            && (!cache_on || self.cached.get() != Some((fit.vp, epoch, false)))
-        {
-            profile::count("shadow static refresh", 1);
-            self.record_static(encoder, scene, fit);
-            self.cached
-                .set(Some((fit.vp, epoch, fit.interior_light.is_some())));
-        }
         if fit.interior_light.is_none() {
+            let maps = self
+                .static_maps
+                .get_or_init(|| StaticMaps::new(device, self.size));
+            if !cache_on || self.cached.get() != Some((fit.vp, epoch)) {
+                profile::count("shadow static refresh", 1);
+                self.record_static(encoder, scene, fit, maps);
+                self.cached.set(Some((fit.vp, epoch)));
+            }
             for layer in 0..PARTITIONS as u32 {
                 let origin = wgpu::Origin3d {
                     x: 0,
@@ -494,7 +509,7 @@ impl Shadows {
                 };
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo {
-                        texture: &self.cache_texture,
+                        texture: &maps.texture,
                         mip_level: 0,
                         origin,
                         aspect: wgpu::TextureAspect::DepthOnly,
@@ -567,9 +582,9 @@ impl Shadows {
                         } else {
                             &self.actor_pipeline
                         };
-                        bound.draw(&mut pass, pipeline, draw);
+                        bound.shadow(&mut pass, pipeline, draw, scene);
                     } else {
-                        draw_caster(&mut pass, &mut bound, draw, self, false);
+                        draw_caster(&mut pass, &mut bound, draw, scene, self, false);
                     }
                     casters += 1;
                 }
@@ -599,7 +614,13 @@ impl Shadows {
             return;
         }
         for layer in 0..PARTITIONS as u32 {
-            let stat = self.read_layer(gpu, &self.cache_texture, layer);
+            let stat = if fit.interior_light.is_some() {
+                Some(vec![1.0; (self.size * self.size) as usize])
+            } else {
+                self.static_maps
+                    .get()
+                    .and_then(|m| self.read_layer(gpu, &m.texture, layer))
+            };
             let all = self.read_layer(gpu, &self.texture, layer);
             let (Some(stat), Some(all)) = (stat, all) else {
                 continue;
@@ -721,6 +742,7 @@ impl Shadows {
         encoder: &mut wgpu::CommandEncoder,
         scene: &GpuScene,
         fit: &Fit,
+        maps: &StaticMaps,
     ) {
         for (layer, vp) in fit.vp.iter().enumerate() {
             let light = Frustum::new(*vp);
@@ -729,7 +751,7 @@ impl Shadows {
                     label: Some("sun shadow static"),
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.cache_layers[layer],
+                        view: &maps.layers[layer],
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
@@ -751,7 +773,7 @@ impl Shadows {
                         && d.lod_visible()
                         && d.in_view(&light, &posed)
                 }) {
-                    draw_caster(&mut pass, &mut bound, draw, self, true);
+                    draw_caster(&mut pass, &mut bound, draw, scene, self, true);
                     casters += 1;
                 }
                 profile::count("shadow casters (static)", casters);
@@ -818,7 +840,7 @@ impl Shadows {
                         && d.drawn(&frustum, &posed)
                         && !local_emitter_enclosure(light, d.state.get().light_tag, d.world.get())
                 }) {
-                    draw_caster(&mut pass, &mut bound, draw, self, false);
+                    draw_caster(&mut pass, &mut bound, draw, scene, self, false);
                 }
             }
         }
@@ -876,6 +898,7 @@ fn draw_caster<'a>(
     pass: &mut wgpu::RenderPass<'_>,
     bound: &mut Bound<'a>,
     draw: &'a GpuDraw,
+    scene: &GpuScene,
     shadows: &'a Shadows,
     sun: bool,
 ) {
@@ -886,7 +909,7 @@ fn draw_caster<'a>(
         (false, true) => &shadows.static_cutout_pipeline,
         (false, false) => &shadows.static_pipeline,
     };
-    bound.draw(pass, pipeline, draw);
+    bound.shadow(pass, pipeline, draw, scene);
 }
 
 /// A depth-only pipeline of the viewer's shader. Casters are drawn from both sides, so a card or a
