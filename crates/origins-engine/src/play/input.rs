@@ -211,9 +211,75 @@ fn pick_auto_door(
 }
 
 impl Play {
+    pub(super) fn append_order(&self) -> bool {
+        viewer::features::COMMAND_QUEUE.on()
+            && match crate::options_file::value("GameOptions.QueueModifier").unwrap_or_default()
+                as u8
+            {
+                1 => {
+                    self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight)
+                }
+                2 => {
+                    self.keys.contains(&KeyCode::ShiftLeft)
+                        || self.keys.contains(&KeyCode::ShiftRight)
+                }
+                _ => self.ctrl_down(),
+            }
+    }
+
+    pub(crate) fn orders(&self) -> String {
+        if !viewer::features::COMMAND_QUEUE.on()
+            || !self.hud_shown
+            || self.game_modal()
+            || self.cinematic_input_blocked()
+            || self.talk.is_some()
+        {
+            return String::new();
+        }
+        let mut lines = Vec::new();
+        for (i, id) in std::iter::once(self.hero)
+            .chain(self.followers.iter().copied())
+            .take(4)
+            .enumerate()
+        {
+            let queue = self.world.command_queue(id);
+            let names: Vec<_> = queue
+                .iter()
+                .filter_map(|c| {
+                    let c = c.borrow();
+                    if !c.player_issued || c.silent_walk_failure {
+                        return None;
+                    }
+                    Some(match &c.body {
+                        Body::Walk { .. } => "MOVE".to_string(),
+                        Body::Attack { .. } => "ATTACK".to_string(),
+                        Body::Ability(a) => format!("CAST {}", a.ability),
+                        Body::Use { .. } => "USE".to_string(),
+                        _ => return None,
+                    })
+                })
+                .collect();
+            if !names.is_empty() {
+                lines.push(format!("{}  {}", i + 1, names.join(" > ")))
+            }
+        }
+        lines.join("\n")
+    }
+
     /// Queue `handle` as the leader's order, replacing the orders it has.
     pub(super) fn order(&mut self, handle: Handle, then: Then) {
         let lead = self.lead();
+        if self.append_order()
+            && matches!(then, Then::Nothing)
+            && !handle.borrow().silent_walk_failure
+        {
+            self.attacking = None;
+            self.attack_prefix = None;
+            self.world.add_command(lead, &handle, true, false, None);
+            self.world
+                .player_command_added(lead, handle.borrow().ty as i32);
+            return;
+        }
         self.attacking = None;
         self.attack_prefix = None;
         self.steer_heading = None;
@@ -299,7 +365,9 @@ impl Play {
                 point[1] + angle.sin() * 1.6,
                 point[2],
             ];
-            self.world.clear_commands(member, true);
+            if !self.append_order() || straight {
+                self.world.clear_commands(member, true);
+            }
             self.world.add_command(member, &walk(to), true, false, None);
         }
     }
@@ -624,6 +692,11 @@ impl Play {
             });
         match shown {
             Some((centre, radius)) => {
+                if viewer::features::AIM_PREVIEW.on() {
+                    live.set_hidden(draw, true);
+                    self.preview = Some(self.footprint(live, centre, radius));
+                    return;
+                }
                 live.set_transform(
                     draw,
                     Mat4::from_translation(Vec3::new(centre[0], centre[1], centre[2] + 0.05))
@@ -1266,7 +1339,32 @@ impl Play {
             // A held key repeats: only the first press picks a reply or toggles the HUD
             let fresh = self.keys.insert(code);
             if fresh {
-                if let Some(slot) = quickslot(code) {
+                if code == KeyCode::Backspace && viewer::features::COMMAND_QUEUE.on() {
+                    for id in self.world.selected_members() {
+                        let queue = self.world.command_queue(id);
+                        if let Some(last) = queue.iter().rev().find(|c| {
+                            let c = c.borrow();
+                            c.player_issued
+                                && !c.is_static
+                                && (c.status == Status::Pending
+                                    || matches!(c.body, Body::Walk { .. } | Body::Use { .. }))
+                        }) {
+                            self.world.cancel_command(id, last);
+                            if self
+                                .arrival
+                                .as_ref()
+                                .is_some_and(|a| Rc::ptr_eq(&a.handle, last))
+                            {
+                                self.arrival = None;
+                            }
+                        } else if queue.iter().any(|c| c.borrow().player_issued) {
+                            self.world.cancel_approach(id);
+                        }
+                    }
+                    self.attacking = None;
+                    self.attack_prefix = None;
+                    self.auto_goal = None;
+                } else if let Some(slot) = quickslot(code) {
                     self.press_quickslot(slot);
                 } else if is_bound(code, "ToggleInventory", KeyCode::KeyI) {
                     if self.talk.is_none() {

@@ -104,7 +104,7 @@ pub struct AbilityState {
 
 impl World {
     /// The `abi_*` row of `ability`: the merged ability sheet.
-    pub(crate) fn ability_row(&mut self, ability: i32, column: &str) -> f32 {
+    pub fn ability_row(&mut self, ability: i32, column: &str) -> f32 {
         let rm = self.resources.clone();
         let Some(table) = self.script.twodas.merged(&rm, "abi_") else {
             return 0.0;

@@ -846,6 +846,7 @@ struct Front {
     /// The character creation in progress: its choices, and the screen that makes them.
     newgame: Option<NewGame>,
     stats_overlay: Option<crate::stats_overlay::StatsOverlay>,
+    order_panel: Option<crate::stats_overlay::StatsOverlay>,
 }
 
 impl Front {
@@ -895,6 +896,7 @@ impl Front {
             playable,
             newgame: None,
             stats_overlay: None,
+            order_panel: None,
         })
     }
 
@@ -1813,7 +1815,16 @@ impl Front {
     /// fly camera, and PrintScreen or F12 takes a screenshot (F11 opens the gallery, in `Play::key`). Other keys go to
     /// the top screen, or to the game.
     fn on_key(&mut self, code: KeyCode, pressed: bool) {
-        if code == KeyCode::F3 {
+        if matches!(code, KeyCode::ControlLeft | KeyCode::ControlRight) {
+            if pressed {
+                self.keys.insert(code);
+            } else {
+                self.keys.remove(&code);
+            }
+        }
+        let control =
+            self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
+        if code == KeyCode::F3 && (control || !self.in_game()) {
             if pressed {
                 profile::toggle_shown();
                 if let Some(panel) = self.stats_overlay.as_mut() {
@@ -1873,9 +1884,15 @@ impl Front {
                 }
             } else {
                 self.note_hero();
-                let path = dragonage::screens_backend::saveload::saves_folder()
-                    .join(name)
-                    .join("savegame.das");
+                let saves = dragonage::screens_backend::saveload::saves_folder();
+                let path = if control {
+                    let Some(path) = dragonage::save_snapshot::latest_backup(&saves) else {
+                        return;
+                    };
+                    path
+                } else {
+                    saves.join(name).join("savegame.das")
+                };
                 match self.load_save(&path) {
                     Ok(()) => println!("quick load: {}", path.display()),
                     Err(e) => eprintln!("error: quick load: {e:#}"),
@@ -2026,6 +2043,20 @@ impl Front {
         }
         if let Some(target) = target {
             profile::time("front draw", || self.draw(target));
+            if self.in_game() {
+                if let Some(text) = self
+                    .world
+                    .as_ref()
+                    .map(|w| w.play.orders())
+                    .filter(|s| !s.is_empty())
+                {
+                    let panel = self.order_panel.get_or_insert_with(|| {
+                        crate::stats_overlay::StatsOverlay::new(&self.gpu, self.format)
+                    });
+                    panel.set_text(&self.gpu, text);
+                    panel.draw_orders(&self.gpu, target, self.size, self.hud_scale);
+                }
+            }
             if profile::shown() {
                 let panel = self.stats_overlay.get_or_insert_with(|| {
                     let mut panel = crate::stats_overlay::StatsOverlay::new(&self.gpu, self.format);

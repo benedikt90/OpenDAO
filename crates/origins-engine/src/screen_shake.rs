@@ -86,7 +86,10 @@ impl ScreenShake {
 /// Move `camera`'s eye by `offset`: across (its right, with up along +Z) and up. The view direction is unchanged.
 pub fn apply(camera: &mut Camera, offset: [f32; 2]) {
     let right = camera.forward().cross(Vec3::Z).normalize_or_zero();
-    camera.eye += right * offset[0] + Vec3::Z * offset[1];
+    camera.eye += (right * offset[0] + Vec3::Z * offset[1])
+        * crate::options_file::value("GameOptions.CameraShake")
+            .unwrap_or(1.)
+            .clamp(0., 1.) as f32;
 }
 
 /// The `screenshake` table from the install. Empty when it is missing or unreadable.

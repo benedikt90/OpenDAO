@@ -33,8 +33,10 @@ mod hud;
 mod input;
 #[cfg(test)]
 mod morph_dumps;
+mod motion;
 mod navbar;
 mod ops;
+mod preview;
 mod requests;
 mod status;
 #[cfg(test)]
@@ -723,6 +725,7 @@ type LayerPlan = (Arc<Animation>, Arc<AnimData>, Arc<SkinPlan>);
 
 /// The playable area and the controller of its hero.
 pub struct Play {
+    motion: motion::Motion,
     rm: Arc<ResMan>,
     placeable_sets: crate::anim_events::PlaceableSets,
     /// The resource names the GUI movies resolve their strings with.
@@ -846,6 +849,7 @@ pub struct Play {
     script_target: Option<input::ScriptTarget>,
     /// The scene draw of the aiming preview (the marker after the waypoints, see `area_scene`), if the scene has one.
     aim_draw: Option<usize>,
+    preview: Option<viewer::particles::ParticleBatch>,
     /// The size of the view, in pixels.
     size: (u32, u32),
     /// Physical pixels per logical display pixel, used for HUD layout.
@@ -1185,6 +1189,8 @@ impl Play {
             targeting: None,
             script_target: None,
             aim_draw: None,
+            preview: None,
+            motion: motion::Motion::default(),
             size: (1024, 768),
             hud_scale: 1.0,
             behind_pending: start_camera().3,
@@ -1886,6 +1892,9 @@ impl Host for Play {
                     })
                     .collect(),
             );
+            if let Some(batch) = self.preview.take() {
+                live.renderer.add_overlay(batch);
+            }
         });
         for sky in &self.sky {
             live.set_transform(sky.draw, sky.transform(camera.eye));

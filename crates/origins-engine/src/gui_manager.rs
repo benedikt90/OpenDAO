@@ -1868,13 +1868,20 @@ impl GuiManager {
     pub fn set_viewport_scale(&mut self, size: (u32, u32), display_scale: f64) {
         let width = size.0.max(1) as f64;
         let height = size.1.max(1) as f64;
-        let desired = display_scale.max(1.0).max(height / 1080.0);
+        let desired = display_scale.max(1.0).max(height / 1080.0)
+            * crate::options_file::value("GameOptions.InterfaceScale")
+                .unwrap_or(1.)
+                .clamp(0.65, 2.);
+        let dialogue = crate::options_file::value("GameOptions.SubtitleScale")
+            .unwrap_or(1.)
+            .clamp(0.75, 2.);
+        for screen in self.screens.iter_mut().chain(self.leaving_book.as_mut()) {
+            let desired = if matches!(screen.name.as_str(), "conversation" | "cutscene") { desired * dialogue } else { desired };
         let scale = (width / 1024.0).min(height / 768.0).min(desired);
         let visible = (
             (width / scale).round() as u32,
             (height / scale).round() as u32,
         );
-        for screen in self.screens.iter_mut().chain(self.leaving_book.as_mut()) {
             if screen.player.visible_stage_size() != visible {
                 let vm = screen.player.vm();
                 vm.set_stage_size(visible.0, visible.1);
@@ -1912,7 +1919,7 @@ impl GuiManager {
                 );
                 screen
                     .player
-                    .set_clip_property(clip, ClipProperty::Alpha, HostValue::Number(55.0));
+                    .set_clip_property(clip, ClipProperty::Alpha, HostValue::Number(crate::options_file::value("GameOptions.SubtitleBackground").unwrap_or(if crate::options_file::flag("GameOptions.HighContrast",false){90.}else{55.}).clamp(0.,100.)));
             }
         }
     }

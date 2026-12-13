@@ -1348,10 +1348,14 @@ impl Play {
             .player_command_added(lead, CommandType::Attack as i32);
         for member in self.world.selected_members() {
             let attack = new_command(CommandType::Attack, Body::Attack { target });
-            self.world.clear_commands(member, true);
+            if !self.append_order() {
+                self.world.clear_commands(member, true);
+            }
             self.world.add_command(member, &attack, true, false, None);
         }
-        self.arrival = None;
+        if !self.append_order() {
+            self.arrival = None;
+        }
         self.attacking = Some(target);
         true
     }

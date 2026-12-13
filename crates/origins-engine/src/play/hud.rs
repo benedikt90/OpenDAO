@@ -56,7 +56,10 @@ impl Play {
         match bar.get(slot).cloned().flatten() {
             Some(QuickEntry::Ability(a)) => self.use_ability(a.ability),
             // An item (a potion) is used as the inventory uses one (`World::use_item`), on the leader
-            Some(QuickEntry::Item(_)) => match self.world.use_quick_item(lead, slot as i32) {
+            Some(QuickEntry::Item(_)) => match self
+                .world
+                .with_queue_modifier(self.append_order(), |w| w.use_quick_item(lead, slot as i32))
+            {
                 Ok(target) => {
                     self.accepted_ability_order();
                     self.log(format_args!(
@@ -106,7 +109,9 @@ impl Play {
         self.targeting = None;
         self.script_target = None;
         let lead = self.lead();
-        match self.world.use_ability_command(lead, ability, clicked) {
+        match self.world.with_queue_modifier(self.append_order(), |w| {
+            w.use_ability_command(lead, ability, clicked)
+        }) {
             Ok(target) => {
                 self.accepted_ability_order();
                 self.log(format_args!("{lead:?} uses ability {ability} on {target:?}"));
@@ -127,7 +132,9 @@ impl Play {
     fn accepted_ability_order(&mut self) {
         self.attacking = None;
         self.attack_prefix = None;
-        self.arrival = None;
+        if !self.append_order() {
+            self.arrival = None;
+        }
         self.auto_goal = None;
         self.auto_doors.clear();
         self.steer_heading = None;
@@ -160,7 +167,9 @@ impl Play {
         self.targeting = None;
         self.script_target = None;
         let lead = self.lead();
-        match self.world.use_ability_at(lead, ability, point) {
+        match self.world.with_queue_modifier(self.append_order(), |w| {
+            w.use_ability_at(lead, ability, point)
+        }) {
             Ok(()) => {
                 self.accepted_ability_order();
                 self.log(format_args!(

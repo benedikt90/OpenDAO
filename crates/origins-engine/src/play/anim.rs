@@ -1928,6 +1928,9 @@ impl Play {
             }
         });
 
+        profile::time("motion adjustments", || {
+            self.motion_pass(scene, view.eye, elapsed, frame, driven)
+        });
         profile::time("palette upload", || {
             dirty.sort_unstable();
             let mut i = 0;

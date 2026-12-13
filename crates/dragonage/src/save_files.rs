@@ -182,6 +182,47 @@ fn replace_with_backup(saves: &Path, slot: &Path, stage: &Path, previous: &Path)
     Ok(())
 }
 
+// Retain complete, independently loadable generations while holding the publisher lock.
+// Never replace a numbered retail slot or follow links while collecting backups.
+fn archive(saves: &Path, slot: &Path, count: usize) -> io::Result<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let root = saves.join(".opendao-history");
+    if !root.try_exists()? {
+        fs::create_dir(&root)?;
+    }
+    if !fs::symlink_metadata(&root)?.is_dir() {
+        return Err(io::Error::other("invalid history directory"));
+    }
+    let mut old = Vec::new();
+    for item in fs::read_dir(&root)? {
+        let item = item?;
+        if item.file_type()?.is_dir() {
+            if let Some(i) = item
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("QuickSave_"))
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                old.push(i);
+            }
+        }
+    }
+    old.sort_unstable();
+    let next = old.last().copied().unwrap_or_default().saturating_add(1);
+    let stage = saves.join(format!("{STAGE}archive"));
+    fs::create_dir(&stage)?;
+    copy_sidecars(slot, &stage, false)?;
+    sync_dir(&stage)?;
+    move_dir(&stage, &root.join(format!("QuickSave_{next}")))?;
+    sync_dir(&root)?;
+    for &index in old.iter().take((old.len() + 1).saturating_sub(count)) {
+        fs::remove_dir_all(root.join(format!("QuickSave_{index}")))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn publish(
     saves: &Path,
     name: &str,
@@ -212,6 +253,9 @@ pub(crate) fn publish(
             copy_sidecars(&slot, &stage, true)?;
         }
         prepare(&stage)?;
+        if exists && name == crate::save_snapshot::QUICK_SAVE {
+            archive(saves, &slot, crate::save_snapshot::history_count())?;
+        }
         sync_dir(&stage)?;
         sync_dir(saves)
     })();
@@ -253,6 +297,28 @@ mod tests {
             write_file(&dir.join(file), data)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn rotation_keeps_complete_previous_generations() {
+        let root = test_root("rotation");
+        let slot = root.join("QuickSave_1");
+        fs::create_dir_all(&slot).unwrap();
+        for value in 1..=3u8 {
+            write_generation(&slot, &[value]).unwrap();
+            archive(&root, &slot, 2).unwrap();
+        }
+        let history = root.join(".opendao-history");
+        assert!(!history.join("QuickSave_1").exists());
+        for i in [2, 3] {
+            for file in MEMBERS {
+                assert_eq!(
+                    fs::read(history.join(format!("QuickSave_{i}")).join(file)).unwrap(),
+                    [i]
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -885,7 +885,7 @@ impl World {
 
     /// Whether the line between two points is clear of the area's collision. Clear when the area
     /// has none.
-    pub(crate) fn line_clear(&mut self, from: Vec3, to: Vec3) -> bool {
+    pub fn line_clear(&mut self, from: Vec3, to: Vec3) -> bool {
         let dir = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let len = dist2([0.0; 3], dir).sqrt();
         if len < 1e-4 {

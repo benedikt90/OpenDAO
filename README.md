@@ -40,7 +40,7 @@ You can also run the engine directly without Python:
 ./target/release/origins-engine --help
 ```
 
-Optional effects are enabled in the file passed to `--config`. Set a key to `1` to enable it. Press **F3** in-game to show the performance overlay.
+Optional effects are enabled in the file passed to `--config`. Set a key to `1` to enable it. Press **Ctrl+F3** in-game to show the performance overlay. See [optional features and controls](FEATURES.md).
 
 | Effect | Config key |
 | --- | --- |

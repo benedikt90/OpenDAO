@@ -501,6 +501,7 @@ pub fn command_of(value: &Variable) -> Option<Handle> {
 /// The queues and the state the command code keeps.
 #[derive(Default)]
 pub struct ActionState {
+    append_order: bool,
     /// The speeds of each appearance row read so far ([`World::appearance_speeds`]); None when the row is missing.
     speeds: HashMap<i32, Option<Speeds>>,
     /// Queued commands by owner, the running one first.
@@ -687,9 +688,40 @@ impl World {
         true
     }
 
+    pub fn cancel_approach(&mut self, owner: ObjectId) {
+        if let Some(head) = self.running_command(owner) {
+            let cancel = {
+                let c = head.borrow();
+                c.player_issued
+                    && !c.is_static
+                    && match c.body {
+                        Body::Attack { .. } => !c.run.swung,
+                        Body::Ability(_) => c.run.phase == 0,
+                        _ => false,
+                    }
+            };
+            if cancel {
+                self.cancel_command(owner, &head);
+                self.melee_release(owner);
+            }
+        }
+    }
+
+    /// Scope the queue modifier to this player request. Do not affect subsequent script orders.
+    pub fn with_queue_modifier<T>(&mut self, append: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.actions.append_order, append);
+        let result = f(self);
+        self.actions.append_order = previous;
+        result
+    }
+
     /// A manual ability supersedes an approach and any waiting orders. A swing or cast
     /// that has already started keeps its resolution and the new ability follows it.
     pub(crate) fn add_player_ability_command(&mut self, owner: ObjectId, command: &Handle) {
+        if self.actions.append_order {
+            self.add_command(owner, command, true, false, None);
+            return;
+        }
         let (interrupt, release_melee) = self.running_command(owner).map_or((false, false), |head| {
             let head = head.borrow();
             if head.is_static {
@@ -4332,6 +4364,18 @@ mod tests {
             (f[0] + 0.5).abs() < 1e-4 && (f[1] + 0.866_025).abs() < 1e-4,
             "{f:?}"
         );
+    }
+
+    #[test]
+    fn modifier_appends_then_restores_replacement() {
+        let mut world = crate::world::test_world();
+        let owner = world.create_fake_pc();
+        let order = || new_command(CommandType::Attack, Body::Attack { target: owner });
+        world.add_command(owner, &order(), true, false, None);
+        world.with_queue_modifier(true, |w| w.add_player_ability_command(owner, &order()));
+        assert_eq!(world.command_queue(owner).len(), 2);
+        world.add_player_ability_command(owner, &order());
+        assert_eq!(world.command_queue(owner).len(), 1);
     }
 
     #[test]

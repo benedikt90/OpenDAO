@@ -27,6 +27,7 @@ mod newgame;
 mod options_file;
 mod play;
 mod portrait;
+mod rig_audit;
 mod screen_shake;
 mod screens;
 mod stats_overlay;
@@ -617,6 +618,10 @@ fn run() -> Result<()> {
         println!("no area file for {area_name}: rooms only, no instances");
     }
 
+    if std::env::var("ORIGINS_RIG_AUDIT").as_deref() == Ok("1") {
+        rig_audit::audit(&built.scene);
+        return Ok(());
+    }
     let camera = framing(&opts, area_entered.as_ref(), &built.scene)?;
     let mut face = None;
     if let Some(str_ref) = opts.face {

@@ -2934,13 +2934,30 @@ impl World {
 
     /// Metadata displayed in the save browser, using the live character and followed quest.
     pub fn slot_metadata(&mut self, area_name: &str, hero_name: &str, clock: Clock) -> Record {
+        // The load screen already presents the story text. Keep party context outside
+        // the simulation journal and the save schema, including for vanilla readers.
+        let mut summary = self.story_text();
+        let companions = self
+            .party()
+            .into_iter()
+            .filter_map(|id| self.object(id))
+            .map(|o| o.display_name())
+            .filter(|n| !n.is_empty() && *n != hero_name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !companions.is_empty() {
+            if !summary.is_empty() {
+                summary.push('\n');
+            }
+            summary.push_str(&companions);
+        }
         let mut met = met_record(
             area_name,
             clock.seconds,
             self.hero_level(),
             hero_name,
             self.met_hero(),
-            &self.story_text(),
+            &summary,
         );
         let quest = self.followed_quest_name();
         if !quest.is_empty() {
@@ -4091,6 +4108,32 @@ pub fn write_slot(
 /// `QuickSave_`, `PostCampaign_`) and gives the quick save one number only (0x6d0a50: the kind's limit is 2, so
 /// numbers run from 1 to 1), so each quick save writes over the last.
 pub const QUICK_SAVE: &str = "QuickSave_1";
+static QUICK_HISTORY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn latest_backup(saves: &Path) -> Option<std::path::PathBuf> {
+    let _guard = crate::save_files::read_guard(saves).ok()?;
+    std::fs::read_dir(saves.join(".opendao-history"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let i = e
+                .file_name()
+                .to_str()?
+                .strip_prefix("QuickSave_")?
+                .parse::<u64>()
+                .ok()?;
+            let p = e.path().join("savegame.das");
+            (e.file_type().ok()?.is_dir() && p.is_file()).then_some((i, p))
+        })
+        .max_by_key(|&(i, _)| i)
+        .map(|(_, p)| p)
+}
+
+pub fn set_quick_history(count: usize) {
+    QUICK_HISTORY.store(count.min(20), std::sync::atomic::Ordering::Relaxed);
+}
+pub(crate) fn history_count() -> usize {
+    QUICK_HISTORY.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Write a save into the folder `name` under `saves` (see [`write_slot`]).
 pub fn write_save(

@@ -100,8 +100,11 @@ impl StatsOverlay {
                 "{:.1} FPS  {}X{}\nFRAME {:.1} MS  P95 {:.1}\nCPU   {:.1} MS  P95 {:.1}\nDRAWS {draws}  SKINNED {skinned}",
                 s.fps, size.0, size.1, s.interval[0], s.interval[1], s.cpu[0], s.cpu[1],
             ),
-            None => "F3  PERFORMANCE\nSAMPLING...".into(),
+            None => "CTRL F3  PERFORMANCE\nSAMPLING...".into(),
         };
+        self.set_text(gpu, text);
+    }
+    pub(crate) fn set_text(&mut self, gpu: &Gpu, text: String) {
         if text == self.text {
             return;
         }
@@ -133,6 +136,25 @@ impl StatsOverlay {
     }
 
     pub(crate) fn draw(&self, gpu: &Gpu, target: &wgpu::TextureView, size: (u32, u32), dpi: f64) {
+        self.draw_at(gpu, target, size, dpi, false)
+    }
+    pub(crate) fn draw_orders(
+        &self,
+        gpu: &Gpu,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dpi: f64,
+    ) {
+        self.draw_at(gpu, target, size, dpi, true)
+    }
+    fn draw_at(
+        &self,
+        gpu: &Gpu,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dpi: f64,
+        orders: bool,
+    ) {
         let margin = 8.0;
         let max_scale = ((size.0 as f32 - 2.0 * margin) / WIDTH as f32)
             .min((size.1 as f32 - 2.0 * margin) / HEIGHT as f32);
@@ -162,8 +184,16 @@ impl StatsOverlay {
                 occlusion_query_set: None,
             });
             pass.set_viewport(
-                margin,
-                margin,
+                if orders {
+                    (size.0 as f32 - WIDTH as f32 * scale) * 0.5
+                } else {
+                    margin
+                },
+                if orders {
+                    (size.1 as f32 * 0.78 - HEIGHT as f32 * scale).max(0.)
+                } else {
+                    margin
+                },
                 WIDTH as f32 * scale,
                 HEIGHT as f32 * scale,
                 0.0,
@@ -206,6 +236,9 @@ fn glyph(c: u8) -> [u8; 7] {
         b'S' => [14, 17, 16, 14, 1, 17, 14],
         b'U' => [17, 17, 17, 17, 17, 17, 14],
         b'W' => [17, 17, 17, 21, 21, 27, 17],
+        b'V' => [17, 17, 17, 17, 17, 10, 4],
+        b'T' => [31, 4, 4, 4, 4, 4, 4],
+        b'>' => [0, 16, 8, 4, 8, 16, 0],
         b'X' => [17, 17, 10, 4, 10, 17, 17],
         b'.' => [0, 0, 0, 0, 0, 6, 6],
         _ => [0; 7],

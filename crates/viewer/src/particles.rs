@@ -1307,6 +1307,12 @@ impl Renderer {
         *self.layers.borrow_mut() = layers;
     }
 
+    pub fn add_overlay(&self, batch: ParticleBatch) {
+        if !batch.vertices.is_empty() {
+            self.layers.borrow_mut().batches.push(batch);
+        }
+    }
+
     /// The vertices in the current layers' batches (for tests and sweeps that ask whether a frame draws anything).
     pub fn layer_vertices(&self) -> usize {
         self.layers

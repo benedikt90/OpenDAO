@@ -115,7 +115,11 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
                     | SKIN_SHADING
                     | HAIR_SHADING
             );
-            (engine_setting || gui_options::is_option(key))
+            (engine_setting || gui_options::is_option(key)
+                || viewer::features::ALL.iter().any(|v| v.0==key)
+                || matches!(key, "GameOptions.QuickSaveHistory" | "GameOptions.QueueModifier"
+                | "GameOptions.InterfaceScale" | "GameOptions.SubtitleScale"
+                | "GameOptions.SubtitleBackground" | "GameOptions.CameraShake" | "GameOptions.HighContrast"))
                 .then(|| (key.to_string(), value.trim().to_string()))
         })
         .collect()
@@ -255,6 +259,12 @@ pub fn saved_graphics_detail() -> i32 {
 /// default 1) and the texture filtering (`AnisotropicFilteringLevel` 0 and `UseTrilinearFiltering` 0 by default, so a
 /// fresh profile filters bilinearly and without anisotropy, as the exe does). `ForceLowSettings` also turns the shadows off.
 pub fn apply_render_options() {
+    viewer::features::configure(force_low_settings(), |key| flag(key, false));
+    dragonage::save_snapshot::set_quick_history(
+        value("GameOptions.QuickSaveHistory")
+            .unwrap_or(0.)
+            .clamp(0., 20.) as usize,
+    );
     viewer::wind::set_enabled(flag(AMBIENT_WIND, false));
     viewer::outdoors::set_enabled(
         flag(AMBIENT_DETAIL, false) && !force_low_settings(),
