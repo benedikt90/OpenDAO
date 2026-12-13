@@ -81,10 +81,35 @@ fn fs_blur(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_pyramid(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv=pos.xy/p.step.zw;
+    let d=p.step.xy;
+    let e=vec2<f32>(d.x,-d.y);
+    let c=0.25*(textureSampleLevel(a,linear,uv+d,0.0)+textureSampleLevel(a,linear,uv-d,0.0)
+        +textureSampleLevel(a,linear,uv+e,0.0)+textureSampleLevel(a,linear,uv-e,0.0));
+    return c;
+}
+@fragment
+fn fs_recombine(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv=pos.xy/p.step.zw;
+    return mix(textureSampleLevel(a,linear,uv,0.0),textureSampleLevel(b,linear,uv,0.0),0.36);
+}
+
+@fragment
 fn fs_blend(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let frame = textureLoad(a, vec2<i32>(pos.xy), 0);
     let mask = textureSampleLevel(b, linear, pos.xy / p.step.zw, 0.0);
-    return vec4<f32>(frame.rgb + mask.rgb * (mask.a * p.effect.z), 1.0);
+    var rgb = frame.rgb + mask.rgb * (mask.a * p.effect.z);
+    if (p.effect.w > 0.5) {
+        // The assets are already display-referred. Retain their toe and midtones,
+        // then roll highlights into a hue-preserving shoulder after bloom.
+        rgb = max(vec3<f32>(0.0),rgb);
+        let peak = max(rgb.r, max(rgb.g,rgb.b));
+        let above = max(peak - 0.68,0.0);
+        let roll = 0.68 + above/(1.0 + above/0.32);
+        rgb *= min(1.0,roll/max(peak,1e-5));
+    }
+    return vec4<f32>(rgb, select(1.0,frame.a,p.effect.z==0.0));
 }
 ";
 
@@ -93,17 +118,19 @@ struct Targets {
     size: (u32, u32),
     frame: wgpu::Texture,
     mask: [wgpu::Texture; 2],
+    coarse: Option<[wgpu::Texture; 3]>,
 }
 
 /// The bloom pass, with its targets, made when a frame is first drawn with bloom.
 pub struct Bloom {
     mask: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
+    pyramid: Option<[wgpu::RenderPipeline; 2]>,
     blend: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// One uniform per pass: mask, across, down, blend.
-    uniforms: [wgpu::Buffer; 4],
+    uniforms: [wgpu::Buffer; 8],
     targets: RefCell<Option<Targets>>,
     format: wgpu::TextureFormat,
 }
@@ -140,7 +167,11 @@ fn texture(device: &wgpu::Device, size: (u32, u32), format: wgpu::TextureFormat)
 
 impl Bloom {
     /// The pass, writing frames of `format`.
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Bloom {
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        scene: wgpu::TextureFormat,
+    ) -> Bloom {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("bloom"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -220,9 +251,15 @@ impl Bloom {
             blend: pipeline("fs_blend", format),
             layout,
             sampler,
-            uniforms: [uniform(), uniform(), uniform(), uniform()],
+            uniforms: std::array::from_fn(|_| uniform()),
+            pyramid: crate::features::MULTISCALE_BLOOM.on().then(|| {
+                [
+                    pipeline("fs_pyramid", MASK_FORMAT),
+                    pipeline("fs_recombine", MASK_FORMAT),
+                ]
+            }),
             targets: RefCell::new(None),
-            format,
+            format: scene,
         }
     }
 
@@ -235,6 +272,15 @@ impl Bloom {
             *targets = Some(Targets {
                 size,
                 frame: texture(device, size, self.format),
+                coarse: self.pyramid.is_some().then(|| {
+                    [4, 8, 4].map(|scale| {
+                        texture(
+                            device,
+                            ((size.0 / scale).max(1), (size.1 / scale).max(1)),
+                            MASK_FORMAT,
+                        )
+                    })
+                }),
                 mask: [
                     texture(device, half, MASK_FORMAT),
                     texture(device, half, MASK_FORMAT),
@@ -260,15 +306,34 @@ impl Bloom {
             params.brightness,
             params.contrast,
             params.glow_intensity,
-            0.0,
+            f32::from(self.format == wgpu::TextureFormat::Rgba16Float),
         ];
         let steps = [
             [0.0, 0.0, hw, hh],
             [params.h_blur_width / w, 0.0, hw, hh],
             [0.0, params.v_blur_width / h, hw, hh],
             [0.0, 0.0, w, h],
+            [
+                0.8 / hw,
+                0.8 / hh,
+                (hw / 2.).floor().max(1.),
+                (hh / 2.).floor().max(1.),
+            ],
+            [
+                1.6 / hw,
+                1.6 / hh,
+                (hw / 4.).floor().max(1.),
+                (hh / 4.).floor().max(1.),
+            ],
+            [0., 0., (hw / 2.).floor().max(1.), (hh / 2.).floor().max(1.)],
+            [0., 0., hw, hh],
         ];
-        for (buffer, step) in self.uniforms.iter().zip(steps) {
+        for (buffer, step) in self
+            .uniforms
+            .iter()
+            .take(if self.pyramid.is_some() { 8 } else { 4 })
+            .zip(steps)
+        {
             let data: [f32; 8] = [
                 effect[0], effect[1], effect[2], effect[3], step[0], step[1], step[2], step[3],
             ];
@@ -299,7 +364,8 @@ impl Bloom {
                 ],
             })
         };
-        let passes = [
+        let coarse = t.coarse.as_ref().map(|all| all.each_ref().map(view));
+        let mut passes = vec![
             (&self.mask, bind(&frame, &frame, &self.uniforms[0]), &mask_a),
             (
                 &self.blur,
@@ -311,8 +377,21 @@ impl Bloom {
                 bind(&mask_b, &mask_b, &self.uniforms[2]),
                 &mask_a,
             ),
-            (&self.blend, bind(&frame, &mask_a, &self.uniforms[3]), out),
         ];
+        let mut mask = &mask_a;
+        if params.glow_intensity == 0. {
+            passes.clear();
+            mask = &frame;
+        } else if let (Some([down, up]), Some([q, e, q2])) = (&self.pyramid, &coarse) {
+            passes.extend([
+                (down, bind(&mask_a, &mask_a, &self.uniforms[4]), q),
+                (down, bind(q, q, &self.uniforms[5]), e),
+                (up, bind(q, e, &self.uniforms[6]), q2),
+                (up, bind(&mask_a, q2, &self.uniforms[7]), &mask_b),
+            ]);
+            mask = &mask_b;
+        }
+        passes.push((&self.blend, bind(&frame, mask, &self.uniforms[3]), out));
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {

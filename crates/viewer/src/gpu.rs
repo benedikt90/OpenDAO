@@ -1037,6 +1037,7 @@ struct CameraUniform {
     /// xy: shelter atlas origin, z: inverse cell size, w: current ground wetness.
     ground_wetness: [f32; 4],
     activity: [f32; 4],
+    finish_flags: [f32; 4],
     brushes: [[f32; 4]; 4],
     ripples: [[f32; 4]; 8],
 }
@@ -1252,6 +1253,7 @@ impl CameraUniform {
             water_reflection: [0.0; 4],
             ground_wetness: [0.0; 4],
             activity: [0.; 4],
+            finish_flags: [0.; 4],
             brushes: [[0.; 4]; 4],
             ripples: [[0.; 4]; 8],
         }
@@ -1324,6 +1326,8 @@ pub struct Renderer {
     /// The pipelines at one sample count: the view's, and the depth of field's, which is drawn
     /// unsampled (see `draw_cleared`).
     single: PipelineSet,
+    scene_format: wgpu::TextureFormat,
+    overlay_set: std::sync::OnceLock<PipelineSet>,
     material_reflections: bool,
     mirror_targets: RefCell<Vec<MirrorTarget>>,
     mirror_layout: Option<wgpu::BindGroupLayout>,
@@ -1334,7 +1338,7 @@ pub struct Renderer {
     /// The pipelines of the main view when it is multisampled, and its sample count.
     multi: Option<(u32, PipelineSet)>,
     /// Builds the main view's pipelines at a sample count (see [`Renderer::set_samples`]).
-    build_pipelines: Box<dyn Fn(u32) -> PipelineSet + Send + Sync>,
+    build_pipelines: Box<dyn Fn(u32, wgpu::TextureFormat) -> PipelineSet + Send + Sync>,
     msaa: RefCell<Option<MsaaTargets>>,
     /// The decal group 3 holds for a draw with no remote material (a white texel, never read).
     default_decal: wgpu::BindGroup,
@@ -1527,7 +1531,7 @@ impl PlanarTarget {
         let color = target_view(
             gpu,
             size,
-            renderer.color_format,
+            renderer.scene_format,
             1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         );
@@ -2056,11 +2060,12 @@ impl Renderer {
     /// applied at OK): the pipelines of the new count are built, the multisampled targets made again. Returns the count
     /// the device allowed. The scenes already uploaded keep working: their bind groups do not depend on the count.
     pub fn set_samples(&mut self, gpu: &Gpu, samples: u32) -> u32 {
-        let samples = usable_samples(gpu, self.color_format, samples);
+        let samples = usable_samples(gpu, self.scene_format, samples);
         if samples == self.samples() {
             return samples;
         }
-        self.multi = (samples > 1).then(|| (samples, (self.build_pipelines)(samples)));
+        self.multi =
+            (samples > 1).then(|| (samples, (self.build_pipelines)(samples, self.scene_format)));
         *self.msaa.borrow_mut() = None;
         samples
     }
@@ -2385,7 +2390,7 @@ impl Renderer {
         // The scene's pipelines at one sample count (see `PipelineSet`).
         // The closure owns clones of what it builds from, so the Options screen can ask for another sample count later
         // (`Renderer::set_samples`).
-        let build: Box<dyn Fn(u32) -> PipelineSet + Send + Sync> = {
+        let build: Box<dyn Fn(u32, wgpu::TextureFormat) -> PipelineSet + Send + Sync> = {
             let device = device.clone();
             let shader = shader.clone();
             let static_layout = static_layout.clone();
@@ -2394,7 +2399,7 @@ impl Renderer {
             let particle_texture_layout = particle_texture_layout.clone();
             let static_buffers = static_buffers.clone();
             let skinned_buffers = skinned_buffers.clone();
-            Box::new(move |samples: u32| -> PipelineSet {
+            Box::new(move |samples: u32,color_format:wgpu::TextureFormat| -> PipelineSet {
                 let device = &device;
                 // The opaque draws that are not alpha-tested take a fragment stage with no `discard`: a
                 // stage that can discard loses the GPU's early hidden-surface removal, so every hidden
@@ -2624,8 +2629,14 @@ impl Renderer {
                 }
             })
         };
-        let single = build(1);
-        let multi = (samples > 1).then(|| (samples, build(samples)));
+        let scene_format = if crate::features::HDR_TONE.on() {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            color_format
+        };
+        let samples = usable_samples(gpu, scene_format, samples);
+        let single = build(1, scene_format);
+        let multi = (samples > 1).then(|| (samples, build(samples, scene_format)));
 
         let empty_reflection = target_view(gpu, (1, 1), OFFSCREEN_FORMAT, 1, wgpu::TextureUsages::TEXTURE_BINDING);
         let camera_group = camera_bind_group(device, &camera_layout, &camera_buffer, &shadows, &empty_reflection);
@@ -2656,6 +2667,8 @@ impl Renderer {
         let default_decal = particles::white_texture_group(gpu, &particle_texture_layout, &sampler);
         Renderer {
             single,
+            scene_format,
+            overlay_set: Default::default(),
             material_reflections,
             mirror_targets: RefCell::new(Vec::new()),
             mirror_layout,
@@ -2713,15 +2726,16 @@ impl Renderer {
             interactions: Default::default(),
             refraction_enabled: std::env::var("ORIGINS_REFRACTION").as_deref() != Ok("0"),
             refraction: RefCell::new(None),
-            contact: (std::env::var("ORIGINS_CONTACT_SHADOWS").as_deref() == Ok("1"))
-                .then(|| crate::contact::Contact::new(gpu, color_format)),
-            dof: crate::dof::Dof::new(&gpu.device, color_format),
+            contact: (crate::features::GTAO.on()
+                || std::env::var("ORIGINS_CONTACT_SHADOWS").as_deref() == Ok("1"))
+            .then(|| crate::contact::Contact::new(gpu, scene_format)),
+            dof: crate::dof::Dof::new(&gpu.device, scene_format),
             dof_params: Cell::new(None),
             cinematic_lighting: Cell::new(false),
             nearest_character_probe: Cell::new(
                 std::env::var("ORIGINS_CHARACTER_PROBE_BLEND").as_deref() == Ok("0"),
             ),
-            bloom: crate::bloom::Bloom::new(&gpu.device, color_format),
+            bloom: crate::bloom::Bloom::new(&gpu.device, color_format, scene_format),
             fade_vision: std::cell::OnceCell::new(),
             bloom_enabled: std::env::var("ORIGINS_BLOOM").map_or(true, |v| v != "0"),
             gamma: crate::gamma::Curve::new(&gpu.device, color_format),
@@ -4105,6 +4119,12 @@ impl Renderer {
                 || exposure > 1.0,
         );
         camera.lightmap[3] = exposure;
+        camera.finish_flags = [
+            f32::from(self.scene_format != self.color_format),
+            f32::from(crate::features::SUN_SHAFTS.on()),
+            f32::from(crate::features::HEIGHT_BLEND.on()),
+            f32::from(crate::features::SURFACE_AGE.on()),
+        ];
         camera.lightmap[1] = f32::from(self.directional_lightmaps.get());
         camera.eye[3] = f32::from(u8::from(self.eye_catchlight));
         camera.ambient[3] = f32::from(self.hair_shading);
@@ -4258,7 +4278,12 @@ impl Renderer {
         self.draw_scene(
             gpu,
             scene,
-            &self.single,
+            if self.scene_format == self.color_format {
+                &self.single
+            } else {
+                self.overlay_set
+                    .get_or_init(|| (self.build_pipelines)(1, self.color_format))
+            },
             color,
             None,
             depth,
@@ -4309,7 +4334,13 @@ impl Renderer {
             .bloom_override
             .get()
             .or(scene.lighting.bloom)
-            .filter(|_| self.bloom_enabled && effects);
+            .filter(|_| self.bloom_enabled && effects)
+            .or_else(|| {
+                (self.scene_format != self.color_format).then(|| crate::bloom::BloomParams {
+                    glow_intensity: 0.,
+                    ..Default::default()
+                })
+            });
         // Bloom reads the image after depth of field, or the scene itself when the shot is sharp.
         let bloom_frame = bloom.map(|_| self.bloom.scene_view(&gpu.device, size));
         let target = bloom_frame.as_ref().unwrap_or(out);
@@ -4425,14 +4456,14 @@ impl Renderer {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
         *msaa = Some(MsaaTargets {
             size,
-            color: target_view(gpu, size, self.color_format, *samples, usage),
+            color: target_view(gpu, size, self.scene_format, *samples, usage),
             depth: target_view(
                 gpu,
                 size,
                 DEPTH_FORMAT,
                 *samples,
                 usage
-                    | if self.contact.is_some() {
+                    | if self.contact.is_some() || crate::features::SOFT_PARTICLES.on() {
                         wgpu::TextureUsages::TEXTURE_BINDING
                     } else {
                         wgpu::TextureUsages::empty()
@@ -4627,7 +4658,7 @@ impl Renderer {
                 {
                     *refraction = Some(crate::refraction::Refraction::new(
                         gpu,
-                        self.color_format,
+                        self.scene_format,
                         size,
                         samples,
                         &self.camera_layout,
@@ -4753,6 +4784,21 @@ impl Renderer {
             {
                 let mut lists = self.visible.borrow_mut();
                 visible_draws(&mut lists, scene, &frustum, &view_proj, &posed, ViewKind::Main);
+                let soft = set.particles.soft.as_deref().filter(|_| {
+                    depth
+                        .texture()
+                        .usage()
+                        .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                        && particles.iter().any(|p| {
+                            matches!(
+                                p.blend,
+                                particles::ParticleBlend::Alpha
+                                    | particles::ParticleBlend::Additive
+                            )
+                        })
+                });
+                let final_resolve = resolve;
+                let resolve = if soft.is_some() { None } else { resolve };
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("viewer"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4819,6 +4865,47 @@ impl Renderer {
                 profile::count("main tree LOD triangles", stats.tree_triangles);
                 profile::count("main skinned draws", stats.skinned);
                 profile::count_frame_draws(stats.draws, stats.skinned);
+                // Sampling the depth attachment requires ending the writable pass.
+                // Defer MSAA resolve until after the last translucent particle.
+                let particle_set = soft.unwrap_or(&set.particles);
+                let depth_group = particle_set.depth_layout.as_ref().map(|layout| {
+                    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("soft particle depth"),
+                        layout,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(depth),
+                        }],
+                    })
+                });
+                if let Some(group) = &depth_group {
+                    drop(pass);
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("soft particles"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: color,
+                            depth_slice: None,
+                            resolve_target: final_resolve,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: if final_resolve.is_some() {
+                                    wgpu::StoreOp::Discard
+                                } else {
+                                    wgpu::StoreOp::Store
+                                },
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: depth,
+                            depth_ops: None,
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_bind_group(0, main_camera_group, &[]);
+                    pass.set_bind_group(2, group, &[]);
+                }
                 // The particles last: blended over the scene, depth-read but not written.
                 for batch in &particles {
                     if matches!(batch.blend, particles::ParticleBlend::Distortion(_)) {
@@ -4827,10 +4914,10 @@ impl Renderer {
                     pass.set_bind_group(1, &batch.group, &[]);
                     pass.set_vertex_buffer(0, batch.vertices.slice(batch.range.clone()));
                     if batch.blend == particles::ParticleBlend::ReceiverModulate {
-                        pass.set_pipeline(Renderer::stain_base_pipeline(&set.particles));
+                        pass.set_pipeline(Renderer::stain_base_pipeline(particle_set));
                         pass.draw(0..batch.count, 0..1);
                     }
-                    pass.set_pipeline(Renderer::particle_pipeline(&set.particles, batch.blend));
+                    pass.set_pipeline(Renderer::particle_pipeline(particle_set, batch.blend));
                     pass.draw(0..batch.count, 0..1);
                 }
             }
@@ -4958,14 +5045,26 @@ impl Renderer {
             let bloom = scene
                 .lighting
                 .bloom
-                .filter(|_| self.bloom_enabled && clear.a >= 1.0);
+                .filter(|_| self.bloom_enabled && clear.a >= 1.0)
+                .or_else(|| {
+                    (self.scene_format != self.color_format).then(|| crate::bloom::BloomParams {
+                        glow_intensity: 0.,
+                        ..Default::default()
+                    })
+                });
             let frame = bloom.map(|_| self.bloom.scene_view(&gpu.device, (width, height)));
             let target = frame.as_ref().unwrap_or(color_view);
             match &self.multi {
                 Some((samples, set)) => {
                     let msaa =
-                        target_view(gpu, (width, height), self.color_format, *samples, usage);
-                    let depth = target_view(gpu, (width, height), DEPTH_FORMAT, *samples, usage);
+                        target_view(gpu, (width, height), self.scene_format, *samples, usage);
+                    let depth = target_view(
+                        gpu,
+                        (width, height),
+                        DEPTH_FORMAT,
+                        *samples,
+                        usage | wgpu::TextureUsages::TEXTURE_BINDING,
+                    );
                     self.draw_scene(
                         gpu,
                         scene,
@@ -4978,7 +5077,13 @@ impl Renderer {
                     );
                 }
                 None => {
-                    let depth = target_view(gpu, (width, height), DEPTH_FORMAT, 1, usage);
+                    let depth = target_view(
+                        gpu,
+                        (width, height),
+                        DEPTH_FORMAT,
+                        1,
+                        usage | wgpu::TextureUsages::TEXTURE_BINDING,
+                    );
                     self.draw_scene(
                         gpu,
                         scene,
@@ -6347,6 +6452,75 @@ mod tests {
         let roof = std::sync::Arc::get_mut(scene.wet_roof.as_mut().unwrap()).unwrap();
         roof.cells.fill([2.0, 0.0, 0.0, 1.0]);
         assert_eq!(capture(&scene), dry, "the entire floor is now sheltered");
+    }
+
+    #[test]
+    #[ignore = "run alone with a GPU, changes process-wide renderer options"]
+    fn quality_stack_softens_particles_and_preserves_portrait_alpha() {
+        use crate::particles::{ParticleBatch, ParticleVertex};
+        let gpu = headless().expect("GPU required");
+        crate::features::configure(false, |_| true);
+        let camera = Camera::orbit(Vec3::ZERO, 0., 0., 3., 1.);
+        let mut scene = triangle_scene(true);
+        let projection = camera.view_proj(1.);
+        for samples in [1, 4] {
+            let renderer = Renderer::new_msaa(&gpu, OFFSCREEN_FORMAT, samples);
+            assert_eq!(renderer.scene_format, wgpu::TextureFormat::Rgba16Float);
+            scene.lighting.bloom = None;
+            let clear = renderer.upload(&gpu, &scene);
+            let portrait = renderer
+                .render_offscreen_cleared(
+                    &gpu,
+                    &clear,
+                    projection,
+                    64,
+                    64,
+                    wgpu::Color::TRANSPARENT,
+                    &mut |_| {},
+                )
+                .unwrap();
+            assert_eq!(portrait.get_pixel(0, 0)[3], 0);
+            scene.lighting.bloom = Some(crate::bloom::BloomParams::default());
+            let uploaded = renderer.upload(&gpu, &scene);
+            let texture = renderer.effect_texture(
+                &gpu,
+                &Texture {
+                    name: "particle".into(),
+                    width: 2,
+                    height: 2,
+                    rgba: vec![255; 16],
+                    compressed: None,
+                },
+            );
+            let sample = |x| {
+                let mut layer = Layers::default();
+                layer.batches.push(ParticleBatch {
+                    texture,
+                    vertices: scene.draws[0]
+                        .vertices
+                        .iter()
+                        .map(|v| ParticleVertex {
+                            position: [x, v.position[1], v.position[2]],
+                            uv: v.uv0,
+                            color: [1., 0., 0., 1.],
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+                renderer.set_layers(layer);
+                let img = renderer
+                    .render_main_offscreen_with(&gpu, &uploaded, projection, 127, 127, &mut |_| {})
+                    .unwrap();
+                img.get_pixel(63, 63)[1]
+            };
+            let far = sample(-0.24);
+            let close = sample(-0.008);
+            assert!(
+                close > far.saturating_add(45),
+                "MSAA {samples}, green {close} vs {far}"
+            );
+        }
+        crate::features::configure(false, |_| false);
     }
 
     #[test]

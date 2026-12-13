@@ -26,6 +26,13 @@ switches! {
  ROOM_SOUND=>"AudioOptions.RoomSound",
  OCCLUSION=>"AudioOptions.Occlusion",
  STEP_FOLEY=>"AudioOptions.StepFoley",
+ GTAO=>"VideoOptions.GTAO",
+ SUN_SHAFTS=>"VideoOptions.SunShafts",
+ HDR_TONE=>"VideoOptions.HDRTone",
+ MULTISCALE_BLOOM=>"VideoOptions.MultiscaleBloom",
+ HEIGHT_BLEND=>"VideoOptions.HeightBlend",
+ SURFACE_AGE=>"VideoOptions.SurfaceAge",
+ SOFT_PARTICLES=>"VideoOptions.SoftParticles",
 }
 pub fn configure(low: bool, read: impl Fn(&str) -> bool) {
     for &(name, env, switch) in ALL {

@@ -966,7 +966,7 @@ fn vs_particle(v: VertexIn) -> VertexOut {
 fn fs_additive(f: VertexOut) -> @location(0) vec4<f32> {
     let c = textureSample(particle_tex, particle_sampler, f.uv) * f.color;
     let a = min(c.a, max(c.r, max(c.g, c.b)));
-    return vec4<f32>(c.rgb * a, 1.0);
+    return vec4<f32>(c.rgb * a * fade(f), 1.0);
 }
 
 // Blended over the frame by the texel's alpha times the colour's (`vfx0.psh`, SRCALPHA and
@@ -975,7 +975,7 @@ fn fs_additive(f: VertexOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_alpha(f: VertexOut) -> @location(0) vec4<f32> {
     let t = textureSample(particle_tex, particle_sampler, f.uv);
-    let a = t.a * f.color.a;
+    let a = t.a * f.color.a * fade(f);
     return vec4<f32>(t.rgb * f.color.rgb * a, a);
 }
 @fragment
@@ -1000,6 +1000,8 @@ const PARTICLE_ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array!
 
 /// The particle pipelines and the layout of a particle texture's bind group.
 pub(crate) struct ParticlePipelines {
+    pub(crate) soft: Option<Box<ParticlePipelines>>,
+    pub(crate) depth_layout: Option<wgpu::BindGroupLayout>,
     alpha: wgpu::RenderPipeline,
     additive: wgpu::RenderPipeline,
     receiver_modulate: wgpu::RenderPipeline,
@@ -1040,13 +1042,92 @@ impl ParticlePipelines {
         format: wgpu::TextureFormat,
         samples: u32,
     ) -> ParticlePipelines {
+        let mut set = Self::make(
+            device,
+            camera_layout,
+            texture_layout,
+            format,
+            samples,
+            false,
+        );
+        if crate::features::SOFT_PARTICLES.on() {
+            set.soft = Some(Box::new(Self::make(
+                device,
+                camera_layout,
+                texture_layout,
+                format,
+                samples,
+                true,
+            )));
+        }
+        set
+    }
+    fn make(
+        device: &wgpu::Device,
+        camera_layout: &wgpu::BindGroupLayout,
+        texture_layout: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        soft: bool,
+    ) -> Self {
+        let depth_layout = soft.then(|| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle receiver depth"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: samples > 1,
+                    },
+                    count: None,
+                }],
+            })
+        });
+        let mut groups = vec![camera_layout, texture_layout];
+        if let Some(d) = &depth_layout {
+            groups.push(d);
+        }
+        let fade = if soft {
+            r#"
+@group(2) @binding(0) var opaque_depth: DEPTH_TYPE;
+fn fade(f: VertexOut)->f32 {
+    // A one-pixel texture is a solid marker, e.g. a targeting ring.
+    if (textureDimensions(particle_tex).x<=1u) {return 1.0;}
+    let d=textureLoad(opaque_depth,vec2<i32>(f.clip.xy),0);
+    let m=camera.view_proj;
+    let z=vec3<f32>(m[0].z,m[1].z,m[2].z);
+    let w=vec3<f32>(m[0].w,m[1].w,m[2].w);
+    let ww=dot(w,w);
+    if (ww<1e-6 || d>=1.0) {return 1.0;}
+    let a=dot(z,w)/ww;
+    let b=m[3].z-a*m[3].w;
+    let gap=abs(b)*(d-f.clip.z)/max(abs((d-a)*(f.clip.z-a)),1e-12);
+    return smoothstep(0.0,0.18,gap);
+}
+"#
+        } else {
+            "fn fade(f: VertexOut)->f32 {return 1.0;}"
+        };
+        let code = format!(
+            "{PARTICLE_SHADER}{}",
+            fade.replace(
+                "DEPTH_TYPE",
+                if samples > 1 {
+                    "texture_depth_multisampled_2d"
+                } else {
+                    "texture_depth_2d"
+                }
+            )
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
-            source: wgpu::ShaderSource::Wgsl(PARTICLE_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(code.into()),
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("particles"),
-            bind_group_layouts: &[camera_layout, texture_layout],
+            bind_group_layouts: &groups,
             push_constant_ranges: &[],
         });
         let pipeline = |label, fragment: &str, blend| {
@@ -1103,6 +1184,8 @@ impl ParticlePipelines {
         );
         let receiver_base = pipeline("splat receiver base", "fs_stain_base", ALPHA);
         ParticlePipelines {
+            soft: None,
+            depth_layout,
             alpha,
             additive,
             receiver_modulate,

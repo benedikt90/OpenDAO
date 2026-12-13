@@ -103,6 +103,7 @@ struct Camera {
     water_reflection: vec4<f32>,
     ground_wetness: vec4<f32>,
     activity: vec4<f32>,
+    finish_flags: vec4<f32>,
     brushes: array<vec4<f32>,4>,
     ripples: array<vec4<f32>,8>,
 }
@@ -456,6 +457,34 @@ fn decode(c: vec3<f32>) -> vec3<f32> {
 //
 // `alpha` is the output alpha. The fog keeps `transmittance` of the colour and takes the rest
 // from the fog colour, except that a sky is not fogged and an additive surface fades to black.
+// Integrate only the scattering component of the area's existing fog. A single
+// comparison per sample keeps this cheaper than the full surface shadow filter.
+fn air_light(world: vec3<f32>) -> vec3<f32> {
+    if (camera.finish_flags.y < 0.5 || camera.shadow_params.x != 1.0 ||
+        camera.water_reflection.y < 0.0 || camera.fog.w<=0.0 || camera.fog_params.x<=0.0) {
+        return vec3<f32>(0.0);
+    }
+    let ray=world-camera.eye.xyz;
+    let d=max(length(ray),0.001);
+    let step=ray*(min(1.0,42.0/d)/6.0);
+    let g=max(dot(ray/d,normalize(camera.sun_to.xyz)),0.0);
+    let phase=0.15+0.85*g*g*g*g;
+    var sum=0.0;
+    for (var i=0; i<6; i++) {
+        let p=camera.eye.xyz+step*(f32(i)+0.5);
+        let layer=select(0u,1u,dot(camera.split.xyz,p)+camera.split.w>0.0);
+        let h=camera.shadow_vp[layer]*vec4<f32>(p,1.0);
+        let q=h.xyz/h.w;
+        if (max(abs(q.x),abs(q.y))<=1.0 && q.z>=0.0 && q.z<=1.0) {
+            let uv=vec2<f32>(0.5)+q.xy*vec2<f32>(0.5,-0.5);
+            sum+=textureSampleCompareLevel(shadow_maps,shadow_sampler,uv,layer,q.z);
+        }
+    }
+    let density=camera.fog.w*min(d,42.0);
+    let fog=min(1.0-exp(-density*density),camera.fog_params.x);
+    return camera.sun_color.rgb*(0.055*fog*phase*sum);
+}
+
 fn finish(lit: vec3<f32>, surface: u32, dist: f32, alpha: f32) -> vec4<f32> {
     var color = lit;
     if (camera.fog_params.z > 0.5) {
@@ -467,7 +496,7 @@ fn finish(lit: vec3<f32>, surface: u32, dist: f32, alpha: f32) -> vec4<f32> {
         color *= camera.lightmap.w;
         let peak = max(color.r, max(color.g, color.b));
         let knee = 0.66;
-        if (peak > knee) {
+        if (peak > knee && camera.finish_flags.x < 0.5) {
             let above = peak - knee;
             let mapped = knee + above / (1.0 + above / (1.0 - knee));
             color *= mapped / peak;
@@ -656,7 +685,8 @@ fn water(f: VertexOut) -> vec4<f32> {
         }
     }
     let result = mix(authored, filtered, bed_weight);
-    return finish(result.rgb / max(result.a, 1e-4), SURFACE_WATER, distance(f.world, camera.eye.xyz), result.a);
+    let water=finish(result.rgb / max(result.a, 1e-4), SURFACE_WATER, distance(f.world, camera.eye.xyz), result.a);
+    return vec4<f32>(water.rgb+air_light(f.world),water.a);
 }
 
 // Whether a fading card is dithered out at this fragment. The card is kept where the threshold of
@@ -1158,6 +1188,29 @@ fn terrain_blend(f: VertexOut, dx: vec2<f32>, dy: vec2<f32>, detail: bool) -> Te
     } else {
         weights = vec3<f32>(1.0, 0.0, 0.0);
     }
+    // Reweight only painted overlaps with measured relief. Never invent coverage
+    // in a zero-weight layer. Fade toward the author's weights at distance.
+    var reweighted = false;
+    if (camera.finish_flags.z > 0.5 && object.water[7].x > 0.5 && f.depth < 30.0
+        && max(weights.x,max(weights.y,weights.z)) < 0.998) {
+        var height = vec3<f32>(0.5);
+        for (var i=0; i<3; i++) {
+            let k=tiles[i];
+            let level=vec2<f32>(object.water[2u+k/4u][k%4u],object.water[4u+k/4u][k%4u]);
+            if (weights[i]>0.0 && level.y>0.0 && object.water[k/4u][k%4u]>0.0) {
+                let scale=object.terrain[k/4u][k%4u];
+                let base=vec2<f32>(f32(k/4u),f32(k%4u))*PALETTE_CELL+PALETTE_ORIGIN;
+                let field=HeightField(base,PALETTE_TILE,dx*(scale*PALETTE_TILE),dy*(scale*PALETTE_TILE),level,true);
+                height[i]=relief_height(specular_tex,uv*scale,field);
+                reweighted=true;
+            }
+        }
+        if (reweighted) {
+            let gain=1.0-smoothstep(14.0,30.0,f.depth);
+            let adjusted=weights*exp2((height-vec3<f32>(0.5))*(gain*3.0));
+            weights=adjusted/dot(adjusted,vec3<f32>(1.0));
+        }
+    }
     var albedo = vec4<f32>(0.0);
     var nxy = vec2<f32>(0.0);
     var cavity = 1.0;
@@ -1213,6 +1266,9 @@ fn terrain_blend(f: VertexOut, dx: vec2<f32>, dy: vec2<f32>, detail: bool) -> Te
     var spec = vec4<f32>(0.0);
     for (var k = 0u; k < 8u; k++) {
         spec += terrain_weight(k, wa, wa2) * object.terrain[2u + k];
+    }
+    if (reweighted) {
+        spec=weights.x*object.terrain[2u+tiles[0]]+weights.y*object.terrain[2u+tiles[1]]+weights.z*object.terrain[2u+tiles[2]];
     }
     var out: TerrainTexel;
     out.albedo = albedo;
@@ -1300,7 +1356,7 @@ fn sky_dome(f: VertexOut) -> vec4<f32> {
         body = decode(texel.rgb) * texel.a * camera.sky_c[4].x;
     }
     let sky = body + col;
-    return finish(select(clamp(sky, vec3<f32>(0.0), vec3<f32>(1.0)), sky, camera.lightmap.z > 0.5), SURFACE_SKY, 0.0, 1.0);
+    return finish(select(clamp(sky, vec3<f32>(0.0), vec3<f32>(1.0)), sky, camera.lightmap.z > 0.5 || camera.finish_flags.x > 0.5), SURFACE_SKY, 0.0, 1.0);
 }
 
 // The cloud layer of a dome, as `clouds.psh`: two scrolled cloud textures and a noise, summed and
@@ -1938,6 +1994,19 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         // Irradiance: the atlas RGB is the baked sky and ambient light, and its alpha masks the
         // sun, which is added with the normal's cosine. The diffuse multiplies the sum.
         let lm = textureSample(lightmap_tex, tex_sampler, f.uv1);
+        // Restrict patina to rough, lightmapped ground and relief surfaces.
+        // Baked shelter, slope, local recesses and weather guide accumulation.
+        if (camera.finish_flags.w>0.5 && (is_terrain || authored_relief) && object.flags.z<0.5 && f.depth<34.0) {
+            let up=clamp(f.normal.z,0.0,1.0);
+            let pocket=clamp((1.0-select(cavity,terrain.cavity,is_terrain))*3.0,0.0,1.0);
+            let damp=clamp(ground_rain+0.36*(1.0-lm.a),0.0,1.0);
+            let variation=sin(dot(f.world,vec3<f32>(1.1,2.7,1.8))) * sin(dot(f.world,vec3<f32>(3.1,-1.8,2.3)));
+            let breakup=smoothstep(-0.65,0.43,variation+texel.g-texel.r);
+            let deposit=clamp(up*0.3 + pocket*0.65 + 0.2*(1.0-lm.a),0.0,1.0)
+                *breakup*(1.0-smoothstep(16.0,34.0,f.depth));
+            let moss=damp*smoothstep(0.1,0.6,up)*(1.0-smoothstep(0.55,0.91,texel.a));
+            color *= mix(vec3<f32>(1.0),mix(vec3<f32>(0.88,0.83,0.76),vec3<f32>(0.56,0.81,0.44),moss),deposit);
+        }
         // N.L is clamped at 0, as `static1.psh` and `terrain1.psh` do (`cmp`). Before pass 246 this
         // took abs(): the interiors' sunlit texels (mask 1) sit on faces with a negative cosine because
         // those areas have no sun at all (environment mode 2, see `assets::sun_in_use`).
@@ -2348,7 +2417,11 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         let edge = pow(1.0 - abs(dot(normalize(f.normal), view)), 5.0);
         lit += vec3<f32>(0.12, 0.13, 0.14) * mask * edge * texel.a;
     }
-    return finish(lit, surface, distance(f.world, camera.eye.xyz), alpha);
+    var result = finish(lit, surface, distance(f.world, camera.eye.xyz), alpha);
+    if (surface!=SURFACE_ADDITIVE) {
+        result=vec4<f32>(result.rgb+air_light(f.world),result.a);
+    }
+    return result;
 }
 
 // The remote material of an effect (`ch1.psh`: `texld s11` of `smpRemoteMaterialDecal`, with

@@ -39,6 +39,43 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         vec2<f32>(0.0, 1.0), vec2<f32>(-0.707, 0.707),
         vec2<f32>(-1.0, 0.0), vec2<f32>(-0.707, -0.707),
         vec2<f32>(0.0, -1.0), vec2<f32>(0.707, -0.707));
+    if (p.size.z > 0.5) {
+        // Integrate visibility in four view-aligned slices. Project the normal
+        // onto each slice and bound its visible arc by both depth horizons.
+        let eye = normalize(near-center);
+        var visible = 0.0;
+        var projected = 0.0;
+        for (var i=0; i<4; i++) {
+            let dir=dirs[i];
+            let axis=normalize(dx*dir.x+dy*dir.y);
+            let side=normalize(axis-eye*dot(eye,axis));
+            let pn=vec2<f32>(dot(eye,n),dot(side,n));
+            let norm=length(pn);
+            let angle=atan2(pn.y,max(pn.x,1e-5));
+            var arc=0.0;
+            for (var half=0;half<2;half++) {
+                let sign_x=select(-1.0,1.0,half==1);
+                var horizon=-1.0;
+                for (var j=1;j<=3;j++) {
+                    let r=max(1.0,radius*f32(j*j)/9.0);
+                    let q=px+vec2<i32>(round(sign_x*r*dir));
+                    if (any(q<vec2<i32>(0)) || any(q>=vec2<i32>(p.size.xy))) {continue;}
+                    let sd=textureLoad(depth,q,0);
+                    if (sd>=0.99999) {continue;}
+                    let delta=world(q,sd)-center;
+                    let dist=length(delta);
+                    let cosine=dot(delta,eye)/max(dist,1e-5);
+                    horizon=max(horizon,mix(cosine-0.04,-1.0,smoothstep(0.05,0.38,dist)));
+                }
+                let h=angle+clamp(sign_x*acos(clamp(horizon,-1.0,1.0))-angle,-1.5707963,1.5707963);
+                arc+=0.25*(cos(angle)+2.0*h*sin(angle)-cos(2.0*h-angle));
+            }
+            visible+=norm*arc;
+            projected+=norm*(cos(angle)+angle*sin(angle));
+        }
+        let obscured=1.0-visible/max(projected,1e-5);
+        return vec4<f32>(0.0,0.0,0.0,clamp(obscured*0.63,0.0,0.42));
+    }
     var occ = 0.0;
     for (var i = 0; i < 8; i++) {
         {
@@ -183,6 +220,7 @@ impl Contact {
         data[..16].copy_from_slice(&relative.to_cols_array());
         data[16] = size.0 as f32;
         data[17] = size.1 as f32;
+        data[18] = f32::from(crate::features::GTAO.on());
         gpu.queue
             .write_buffer(&self.uniform, 0, bytemuck::cast_slice(&data));
         let i = usize::from(multi);
