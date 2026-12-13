@@ -23,7 +23,7 @@ pub struct Playing {
     pub clip: Arc<AnimData>,
     pub time: f32,
     pub weight: f32,
-    /// Appear, disappear and rise-from-death clips own their motion relative to the idle.
+    /// Spawn, death and seated activities own their motion relative to the idle.
     pub presentation_root: bool,
 }
 
@@ -49,7 +49,8 @@ impl AmbientAnims {
         animation: &Arc<Animation>,
     ) -> Option<Playing> {
         let (id, elapsed, remaining) = world.playing_animation_window(object)?;
-        let entry = world.animation_entry_of(object, id)?;
+        let (entry, local) =
+            activity_at(id, elapsed, |state| world.animation_entry_of(object, state))?;
         let ani = entry.ani?;
         // Looked up without a copy of the name: this runs for every creature's model every frame
         if !self.clips.contains_key(&ani) {
@@ -61,19 +62,21 @@ impl AmbientAnims {
             return None;
         }
         let time = if entry.looping {
-            elapsed.rem_euclid(clip.duration)
+            local.rem_euclid(clip.duration)
         } else {
-            elapsed.min(clip.duration)
+            local.min(clip.duration)
         };
         // Short commands still reach full weight at their midpoint. Longer commands fade
         // out before the scripts can replace the head of the queue.
-        let fade = BLEND_SECONDS.min((elapsed + remaining) * 0.5).max(f32::EPSILON);
+        let fade = BLEND_SECONDS
+            .min((elapsed + remaining) * 0.5)
+            .max(f32::EPSILON);
         let blend = (elapsed.min(remaining) / fade).clamp(0.0, 1.0);
         Some(Playing {
-            clip,
             time,
             weight: blend * blend * (3.0 - 2.0 * blend),
-            presentation_root: false,
+            presentation_root: grounded_activity(&clip),
+            clip,
         })
     }
 
@@ -98,6 +101,52 @@ impl AmbientAnims {
     pub fn cached_fits(&self) -> usize {
         self.fits.len()
     }
+}
+
+fn activity_at(
+    id: i32,
+    elapsed: f32,
+    mut lookup: impl FnMut(i32) -> Option<dragonage::anim_lookup::AnimEntry>,
+) -> Option<(dragonage::anim_lookup::AnimEntry, f32)> {
+    // The script can request an entry animation for the duration of a
+    // whole activity. Follow its authored transitions on the same clock,
+    // keeping the fade at the edges of the command, not between states.
+    let mut entry = lookup(id)?;
+    let mut local = elapsed;
+    let mut seen = [id; 5];
+    for i in 1..seen.len() {
+        let next = entry.transition;
+        if entry.looping
+            || entry.duration <= 0.
+            || local < entry.duration
+            || next <= 1
+            || seen[..i].contains(&next)
+        {
+            break;
+        }
+        let Some(follow) = lookup(next).filter(|e| e.ani.is_some() && e.duration > 0.) else {
+            break;
+        };
+        local -= entry.duration;
+        entry = follow;
+        seen[i] = next;
+    }
+    Some((entry, local))
+}
+
+/// Seated activities include a vertical transition, often larger than a
+/// stationary idle's allowed drift. Preserve the authored root from entry to
+/// recovery. Walking into a chair is navigation, not a stationary activity.
+pub(super) fn grounded_activity(clip: &AnimData) -> bool {
+    let Some((_, action)) = clip.name.split_once('.') else {
+        return false;
+    };
+    let starts = |prefix: &str| {
+        action
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    };
+    starts("wi_squat_") || starts("wi_kneel_") || (starts("wi_sit_") && !starts("wi_sit_walk_"))
 }
 
 /// Whether most of the clip's tracks name nodes of the skeleton.
@@ -199,5 +248,22 @@ mod tests {
         assert_eq!(ambient.cached_fits(), 0);
         assert!(ambient.fits(&fitting, &head));
         assert_eq!(ambient.cached_fits(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires DAO_PATH"]
+    fn installed_squat_transitions_into_a_grounded_loop() {
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let mut lookup = dragonage::anim_lookup::AnimLookup::default();
+        let (start, _) = activity_at(976, 0., |id| lookup.entry(&rm, id)).unwrap();
+        let (rest, local) =
+            activity_at(976, start.duration + 0.4, |id| lookup.entry(&rm, id)).unwrap();
+        assert!(rest.looping && (local - 0.4).abs() < 1e-5);
+        assert_eq!(rest.state.to_ascii_lowercase(), "wi_squat_lp");
+        for entry in [start, rest] {
+            let clip = assets::load_anim(&rm, &entry.ani.unwrap()).unwrap();
+            assert!(grounded_activity(&clip));
+        }
     }
 }

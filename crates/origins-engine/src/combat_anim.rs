@@ -48,6 +48,8 @@ const EVT_ID: u32 = 4017;
 /// swing, at 0.7 to 1.2 s, where the other events are footfalls, scuffs and weapon sounds. Inferred
 /// from the data (one per clip, mid swing), not from the engine.
 const STRIKE_EVENT: i64 = 1;
+/// Event on the fire state of bow, crossbow and staff attacks.
+const RELEASE_EVENT: i64 = 10;
 /// The fastest a swing's clip is played when its strike comes after the swing's time.
 const MAX_STRIKE_SPEED: f32 = 2.5;
 
@@ -105,6 +107,10 @@ pub fn strike_schedule(duration: f32, strike: f32) -> (f32, f32) {
 /// The strike time of an attack clip: the time of its first strike event, from the clip's `.evt`
 /// file. None if the clip has no such event.
 pub fn strike_time(rm: &ResMan, ani: &str) -> Option<f32> {
+    event_time(rm, ani, STRIKE_EVENT)
+}
+
+fn event_time(rm: &ResMan, ani: &str, event: i64) -> Option<f32> {
     let evt = filetype::from_extension("evt")?;
     let name = ani.strip_suffix(".ani").unwrap_or(ani);
     let bytes = rm.get(name, evt).ok()?;
@@ -113,7 +119,7 @@ pub fn strike_time(rm: &ResMan, ani: &str) -> Option<f32> {
     entries
         .into_iter()
         .flatten()
-        .filter(|e| e.get_sint(EVT_ID).ok().flatten() == Some(STRIKE_EVENT))
+        .filter(|e| e.get_sint(EVT_ID).ok().flatten() == Some(event))
         .filter_map(|e| e.get_f32(EVT_TIME).ok().flatten())
         .reduce(f32::min)
 }
@@ -147,6 +153,11 @@ pub struct DialogueGesture {
     pub looping: Option<Arc<AnimData>>,
 }
 
+pub struct Shot {
+    pub segments: Vec<(Arc<AnimData>, f32)>,
+    pub release: f32,
+}
+
 /// The trees and clips read so far.
 pub struct Library {
     rm: Arc<ResMan>,
@@ -154,6 +165,7 @@ pub struct Library {
     clips: HashMap<String, Option<Arc<AnimData>>>,
     /// The strike time of each attack clip, by ani name (see [`strike_time`]).
     strikes: HashMap<String, Option<f32>>,
+    releases: HashMap<String, Option<f32>>,
     /// `AnimName` of each row of `anim_base` by id (lower case).
     names: HashMap<i32, String>,
     rows: HashMap<i32, AnimationRow>,
@@ -208,6 +220,7 @@ impl Library {
             trees: HashMap::default(),
             clips: HashMap::default(),
             strikes: HashMap::default(),
+            releases: HashMap::default(),
             names,
             rows,
             swings: HashMap::default(),
@@ -386,6 +399,49 @@ impl Library {
         (0..count)
             .map(|i| format!("{prefix}{}", (v + i) % count + 1))
             .collect()
+    }
+
+    /// A ranged tree authors aim and fire separately. A miss uses the same
+    /// release as a hit. Never ask the unarmed fallback for a ranged swing.
+    pub fn ranged_attack(
+        &mut self,
+        trees: &CreatureTrees,
+        duration: f32,
+        flight: f32,
+    ) -> Option<Shot> {
+        let tree = trees.weapon.as_deref()?;
+        let fire = self.in_tree(tree, "fire")?;
+        let aim = self.in_tree(tree, "aim");
+        let withdraw = self.in_tree(tree, "withdraw");
+        if !fire.clip.duration.is_finite() || fire.clip.duration <= 0. {
+            return None;
+        }
+        let marker = *self
+            .releases
+            .entry(fire.ani.clone())
+            .or_insert_with(|| event_time(&self.rm, &fire.ani, RELEASE_EVENT));
+        let aim_time = aim.as_ref().map_or(0., |a| a.clip.duration);
+        let release = aim_time + marker.unwrap_or(0.).clamp(0., fire.clip.duration);
+        let total =
+            aim_time + fire.clip.duration + withdraw.as_ref().map_or(0., |a| a.clip.duration);
+        if !total.is_finite() || total <= 0. || duration <= 0. {
+            return None;
+        }
+        // Fit the clips to the command. Reserve flight time inside its budget,
+        // so a long shot never shortens the command or launches before the pose.
+        let speed = (total / duration)
+            .max(release / (duration - flight.min(duration * 0.45)))
+            .max(0.05);
+        let segments = aim
+            .into_iter()
+            .chain([fire])
+            .chain(withdraw)
+            .map(|f| (f.clip, speed))
+            .collect();
+        Some(Shot {
+            segments,
+            release: release / speed,
+        })
     }
 
     /// The clip for a swing by `who`: the next variant of its wield's set (see
@@ -715,6 +771,42 @@ mod tests {
         ] {
             let at = strike_time(&rm, ani).unwrap_or_else(|| panic!("{ani} has a strike"));
             assert!((0.6..1.3).contains(&at), "{ani} strikes at {at}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires DAO_PATH"]
+    fn installed_shots_play_the_weapon_sequence_and_release_inside_fire() {
+        let game = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&game).unwrap();
+        let mut lib = Library::new(Arc::new(rm));
+        for tree in ["bow", "cbow", "staff", "ow", "ws", "dw", "tw"] {
+            let trees = CreatureTrees {
+                weapon: Some(tree.into()),
+                ..Default::default()
+            };
+            let shot = lib.ranged_attack(&trees, 1.5, 0.25);
+            if !matches!(tree, "bow" | "cbow" | "staff") {
+                assert!(shot.is_none());
+                continue;
+            }
+            let shot = shot.expect(tree);
+            let fire = lib.in_tree(tree, "fire").unwrap();
+            let mut time = 0.;
+            let mut fired = false;
+            for (clip, speed) in &shot.segments {
+                let end = time + clip.duration / speed;
+                if clip.name == fire.clip.name {
+                    assert!((time..=end).contains(&shot.release), "{tree}");
+                    fired = true;
+                }
+                time = end;
+            }
+            assert!(fired && time <= 1.501 && shot.release <= 1.251);
+            if tree != "staff" {
+                assert!(shot.segments[0].0.name.contains("_aim"));
+                assert!(shot.segments.last().unwrap().0.name.contains("_wdrw"));
+            }
         }
     }
 }

@@ -979,18 +979,28 @@ pub enum Motion {
     Travel,
 }
 
+fn is_travel_root(s: &Skeleton, i: usize) -> bool {
+    s.nodes[i].bone.is_none()
+        || s.nodes[i].parent.is_some_and(|p| s.nodes[p].name.eq_ignore_ascii_case("GOD"))
+}
+
 /// The [`Motion`] of each node. The root-motion nodes (see [`root_motion_nodes`]) that are `Root` or one
 /// of its ancestors travel; the other root-motion nodes are controllers. A skeleton with no `Root`
 /// node travels all of its root-motion nodes.
 fn node_motion(skeleton: &Skeleton) -> Vec<Motion> {
-    let root_motion = root_motion_nodes(skeleton);
+    let mut root_motion = root_motion_nodes(skeleton);
     let root = skeleton
         .nodes
         .iter()
         .position(|n| n.name.eq_ignore_ascii_case("root"));
+    // Some creature rigs skin directly to Root under GOD. The track is still
+    // authored in the travel frame. Treating it as a joint applies the exporter's
+    // half-turn and absolute origin a second time (reversing e.g. deer and spiders).
+    let travel_chain = root.is_some_and(|i| is_travel_root(skeleton, i));
     let mut travel = vec![root.is_none(); skeleton.nodes.len()];
     let mut at = root;
     while let Some(i) = at {
+        root_motion[i] |= travel_chain;
         travel[i] = true;
         at = skeleton.nodes[i].parent;
     }
@@ -1077,7 +1087,7 @@ pub fn locomotion_root_pose(
 ) -> Option<RootPose> {
     let node = skeleton.nodes.iter().position(|node| node.name.eq_ignore_ascii_case("root"))?;
     let track = clip.track("root")?;
-    if skeleton.nodes[node].bone.is_some() || root_stays_put(track) || clip.duration <= 0.0 {
+    if !is_travel_root(skeleton, node) || root_stays_put(track) || clip.duration <= 0.0 {
         return None;
     }
     let scale = clip.translation_scale(skeleton);

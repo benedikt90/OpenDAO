@@ -26,9 +26,24 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(pos.xy);
     let d = textureLoad(depth, px, 0);
     let center = world(px, d);
-    let dx = dpdx(center);
-    let dy = dpdy(center);
+    var dx = dpdx(center);
+    var dy = dpdy(center);
     if (d >= 0.99999) { return vec4<f32>(0.0); }
+    // Derivatives across a silhouette alternate with the 2x2 quad alignment.
+    // Choose the neighbour on the same surface for each axis instead.
+    if (p.size.z > 0.5) {
+        let edge = vec2<i32>(p.size.xy)-1;
+        let x = vec2<i32>(1,0);
+        let y = vec2<i32>(0,1);
+        let l = textureLoad(depth,max(px-x,vec2<i32>(0)),0);
+        let r = textureLoad(depth,min(px+x,edge),0);
+        let u = textureLoad(depth,max(px-y,vec2<i32>(0)),0);
+        let b = textureLoad(depth,min(px+y,edge),0);
+        let left = abs(l-d) < abs(r-d);
+        let up = abs(u-d) < abs(b-d);
+        dx = select(1.0,-1.0,left)*(world(select(px+x,px-x,left),select(r,l,left))-center);
+        dy = select(1.0,-1.0,up)*(world(select(px+y,px-y,up),select(b,u,up))-center);
+    }
     var n = normalize(cross(dx, dy));
     let near = world(px, 0.0);
     if (dot(n, near - center) < 0.0) { n = -n; }
@@ -43,6 +58,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // Integrate visibility in four view-aligned slices. Project the normal
         // onto each slice and bound its visible arc by both depth horizons.
         let eye = normalize(near-center);
+        let span=radius*max(length(dx),length(dy));
+        let peak_weight=smoothstep(0.02,0.14,span);
         var visible = 0.0;
         var projected = 0.0;
         for (var i=0; i<4; i++) {
@@ -56,6 +73,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             for (var half=0;half<2;half++) {
                 let sign_x=select(-1.0,1.0,half==1);
                 var horizon=-1.0;
+                // An isolated high sample (a strand of hair, a leaf or a fence)
+                // must not cast a solid copy of its silhouette at each tap.
+                var runner_up=-1.0;
                 for (var j=1;j<=3;j++) {
                     let r=max(1.0,radius*f32(j*j)/9.0);
                     let q=px+vec2<i32>(round(sign_x*r*dir));
@@ -65,8 +85,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                     let delta=world(q,sd)-center;
                     let dist=length(delta);
                     let cosine=dot(delta,eye)/max(dist,1e-5);
-                    horizon=max(horizon,mix(cosine-0.04,-1.0,smoothstep(0.05,0.38,dist)));
+                    let tap=mix(cosine-0.04,-1.0,smoothstep(0.05,0.38,dist));
+                    runner_up=max(runner_up,min(horizon,tap));
+                    horizon=max(horizon,tap);
                 }
+                // Limit the influence of a lone peak when the whole kernel
+                // spans just a few centimetres, as on a face in close-up.
+                let support=max(runner_up, -sign_x*sin(angle));
+                horizon=mix(min(horizon,support+0.06),horizon,peak_weight);
                 let h=angle+clamp(sign_x*acos(clamp(horizon,-1.0,1.0))-angle,-1.5707963,1.5707963);
                 arc+=0.25*(cos(angle)+2.0*h*sin(angle)-cos(2.0*h-angle));
             }

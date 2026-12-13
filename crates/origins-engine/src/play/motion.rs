@@ -15,14 +15,95 @@ struct History {
     time: f32,
     key: (u32, bool, bool),
     prev: Vec<Bone>,
-    velocity: Vec<Vec3>,
+    joints: Vec<Joint>,
     from: Vec<Bone>,
-    outgoing: Vec<Vec3>,
+    target: Vec<Bone>,
     age: f32,
     rig: Option<[Leg; 2]>,
     anchors: [Option<Vec3>; 2],
     offset: f32,
 }
+// Skin matrices act on bind-space vertices. Their translation columns are not joint
+// positions. Blend each joint about its own pivot in the nearest skinned parent's
+// frame, then apply the already blended parent, including for out-of-order bone IDs.
+struct Joint {
+    index: usize,
+    parent: Option<usize>,
+    pivot: Vec3,
+    velocity: Vec3,
+    outgoing: Vec3,
+}
+fn joints(s: &Skeleton) -> Vec<Joint> {
+    let mut ancestors = vec![None; s.nodes.len()];
+    let mut joints = Vec::with_capacity(s.bone_count());
+    for (node, n) in s.nodes.iter().enumerate() {
+        let parent = n.parent.and_then(|p| ancestors[p]);
+        ancestors[node] = parent;
+        let Some(index) = n.bone else { continue };
+        if s.bone_nodes.get(index) != Some(&node) {
+            continue;
+        }
+        let pivot = Mat4::from_cols_array(&s.inverse_bind[index])
+            .inverse()
+            .w_axis
+            .truncate();
+        if !pivot.is_finite() {
+            continue;
+        }
+        ancestors[node] = Some(index);
+        joints.push(Joint {
+            index,
+            parent,
+            pivot,
+            velocity: Vec3::ZERO,
+            outgoing: Vec3::ZERO,
+        });
+    }
+    joints
+}
+
+fn transition_pose(
+    joints: &[Joint],
+    from: &[Bone],
+    target: &[Bone],
+    out: &mut [Bone],
+    age: f32,
+    weight: f32,
+) {
+    for j in joints {
+        let i = j.index;
+        let local = |palette: &[Bone]| {
+            let m = Mat4::from_cols_array(&palette[i]);
+            match j.parent {
+                Some(p) => Mat4::from_cols_array(&palette[p]).inverse() * m,
+                None => m,
+            }
+        };
+        let a = local(from);
+        let b = local(target);
+        if !(a.determinant() > 0.001 && b.determinant() > 0.001) {
+            continue;
+        }
+        let (sa, qa, _) = a.to_scale_rotation_translation();
+        let (sb, qb, _) = b.to_scale_rotation_translation();
+        let pivot = b
+            .transform_point3(j.pivot)
+            .lerp(a.transform_point3(j.pivot) + j.outgoing * age, weight);
+        let mut m = Mat4::from_scale_rotation_translation(
+            sb.lerp(sa, weight),
+            qb.normalize().slerp(qa.normalize(), weight),
+            Vec3::ZERO,
+        );
+        m.w_axis = (pivot - m.transform_vector3(j.pivot)).extend(1.);
+        if let Some(p) = j.parent {
+            m = Mat4::from_cols_array(&out[p]) * m;
+        }
+        if m.is_finite() {
+            out[i] = m.to_cols_array();
+        }
+    }
+}
+
 struct Leg {
     joints: [usize; 3],
     parts: Vec<(usize, usize)>,
@@ -102,7 +183,11 @@ impl History {
         let dt = time - self.time;
         if self.prev.len() != out.len() || dt > 0.12 || dt < 0. {
             self.prev = out.to_vec();
-            self.velocity = vec![Vec3::ZERO; out.len()];
+            self.joints = if INERTIALIZATION.on() {
+                joints(s)
+            } else {
+                Vec::new()
+            };
             self.from.clear();
             self.anchors = [None; 2];
             self.offset = 0.;
@@ -110,35 +195,36 @@ impl History {
         } else if INERTIALIZATION.on() {
             if self.key != key {
                 self.from.clone_from(&self.prev);
-                self.outgoing.clone_from(&self.velocity);
+                for j in &mut self.joints {
+                    j.outgoing = j.velocity;
+                }
                 self.age = 0.;
             }
             self.age += dt;
             let t = (self.age / 0.14).min(1.);
             let weight = 1. - t * t * (3. - 2. * t);
-            for (i, b) in out.iter_mut().enumerate() {
-                let p = Mat4::from_cols_array(&self.prev[i]).w_axis.truncate();
-                if weight > 0. && !self.from.is_empty() {
-                    let m = Mat4::from_cols_array(b);
-                    let start = Mat4::from_cols_array(&self.from[i]);
-                    if m.determinant() > 0.001 && start.determinant() > 0.001 {
-                        let (scale, rot, pos) = m.to_scale_rotation_translation();
-                        let (_, q, v) = start.to_scale_rotation_translation();
-                        let target = v + self.outgoing[i] * self.age;
-                        *b = Mat4::from_scale_rotation_translation(
-                            scale,
-                            rot.normalize().slerp(q.normalize(), weight),
-                            pos.lerp(target, weight),
-                        )
-                        .to_cols_array();
-                    }
-                }
-                if dt > 1e-5 {
-                    self.velocity[i] = ((Mat4::from_cols_array(b).w_axis.truncate() - p) / dt)
-                        .clamp_length_max(2.);
-                }
-                self.prev[i] = *b;
+            if weight > 0. && !self.from.is_empty() {
+                self.target.clear();
+                self.target.extend_from_slice(out);
+                transition_pose(
+                    &self.joints,
+                    &self.from,
+                    &self.target,
+                    out,
+                    self.age,
+                    weight,
+                );
             }
+            // Only independent roots carry linear momentum. Children inherit it
+            // from their parent, otherwise short finger links grow on every stop.
+            if dt > 1e-5 {
+                for j in self.joints.iter_mut().filter(|j| j.parent.is_none()) {
+                    let pos = |bone: &Bone| Mat4::from_cols_array(bone).transform_point3(j.pivot);
+                    j.velocity =
+                        ((pos(&out[j.index]) - pos(&self.prev[j.index])) / dt).clamp_length_max(2.);
+                }
+            }
+            self.prev.copy_from_slice(out);
         }
         self.time = time;
         self.key = key;
@@ -298,5 +384,153 @@ mod tests {
                 assert!(f.distance(g) < 0.0001);
             }
         }
+    }
+
+    #[test]
+    fn stopping_preserves_finger_pivots_through_parent_rotation() {
+        let wrist = Vec3::new(0.52, 0.04, 1.3);
+        let finger = wrist + Vec3::X * 0.07;
+        let joint = |index, parent, pivot| Joint {
+            index,
+            parent,
+            pivot,
+            velocity: Vec3::ZERO,
+            outgoing: Vec3::ZERO,
+        };
+        // Parent index follows the child in the palette.
+        let chain = [joint(1, None, wrist), joint(0, Some(1), finger)];
+        let rotate = |p: Vec3, r| Mat4::from_translation(p) * r * Mat4::from_translation(-p);
+        let arm = rotate(wrist, Mat4::from_rotation_y(2.2));
+        let hand = arm * rotate(finger, Mat4::from_rotation_x(1.6));
+        let from = [hand.to_cols_array(), arm.to_cols_array()];
+        let target = [Mat4::IDENTITY.to_cols_array(); 2];
+        for step in 0..=16 {
+            let mut out = target;
+            transition_pose(&chain, &from, &target, &mut out, 0.07, step as f32 / 16.);
+            let parent = Mat4::from_cols_array(&out[1]);
+            let tip = Mat4::from_cols_array(&out[0]).transform_point3(finger);
+            assert!(parent.transform_point3(wrist).distance(wrist) < 1e-5);
+            assert!(parent.transform_point3(finger).distance(tip) < 1e-5);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires DAO_PATH"]
+    fn installed_forward_gaits_keep_the_head_ahead_of_the_pelvis() {
+        use aurora::filetype::from_extension;
+        use render::anim_dragonage::{locomotion_root_pose, skin_palette_layers_posed, AnimData};
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, _) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let read = |name: &str, ext| rm.get(name, from_extension(ext).unwrap()).unwrap();
+        let table = aurora::gda::Table::from_gda(&read("apr_base", "gda")).unwrap();
+        let mut tested = 0;
+        let mut quadrupeds = 0;
+        for row in (0..table.row_count()).filter_map(|i| table.row(i)) {
+            let model = row.string("ModelName");
+            let tree = row.string("MovementTree").to_lowercase();
+            if model.is_empty() || tree.is_empty() || tree == "****" {
+                continue; // Modular bodies do not have a single appearance skeleton.
+            }
+            let s = Skeleton::from_mmh(&read(&format!("{model}_0"), "mmh")).unwrap();
+            let bone = |name: &str| {
+                s.nodes
+                    .iter()
+                    .find(|n| n.name.eq_ignore_ascii_case(name))?
+                    .bone
+            };
+            let head = bone("head01")
+                .or_else(|| bone("head"))
+                .or_else(|| bone("neck01"));
+            let hips = bone("pelvis").or_else(|| bone("tail"));
+            let bind = |b: usize| {
+                Mat4::from_cols_array(&s.inverse_bind[b])
+                    .inverse()
+                    .w_axis
+                    .truncate()
+            };
+            let states = dragonage::anim_lookup::tree_states(&rm, tree.trim_end_matches(".anb"));
+            for state in ["walkf", "runf"] {
+                let Some(file) = states.get(state) else {
+                    continue;
+                };
+                let clip = AnimData::parse(&read(file.trim_end_matches(".ani"), "ani")).unwrap();
+                tested += 1;
+                for phase in 0..=8 {
+                    let t = clip.duration * phase as f32 / 8.;
+                    let root = locomotion_root_pose(&s, &clip, t, 1.);
+                    let pose = skin_palette_layers_posed(&s, &[(&clip, t, 1.)], root.as_ref());
+                    assert!(
+                        pose.iter().flatten().all(|v| v.is_finite()),
+                        "{model} {file}"
+                    );
+                    if let (Some(h), Some(p)) = (head, hips) {
+                        // Upright bipeds have no reliable forward baseline here.
+                        if bind(h).y - bind(p).y > 0.4 {
+                            let y = |b: usize| {
+                                Mat4::from_cols_array(&pose[b]).transform_point3(bind(b)).y
+                            };
+                            assert!(y(h) > y(p), "{model} {file} phase {phase} faces backwards");
+                            quadrupeds += 1;
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{tested} movement clips, {quadrupeds} directional samples");
+        assert!(tested > 100 && quadrupeds > 90);
+    }
+
+    #[test]
+    #[ignore = "requires DAO_PATH"]
+    fn installed_modular_bodies_keep_joints_attached_when_stopping() {
+        use aurora::filetype::from_extension;
+        use render::anim_dragonage::{skin_palette, AnimData};
+        let dir = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let (rm, names) = aurora::dao::index_dao_with_names(&dir).unwrap();
+        let mmh = from_extension("mmh").unwrap();
+        let ani = from_extension("ani").unwrap();
+        let clip = |file: &str| {
+            AnimData::parse(&rm.get(file.trim_end_matches(".ani"), ani).unwrap()).unwrap()
+        };
+        let run = |tree| clip(&dragonage::anim_lookup::tree_states(&rm, tree)["runf"]);
+        let runs = [run("movement"), run("movement_fem")];
+        let idle = clip("mh_m.p");
+        let mut models = 0;
+        for (name, typ) in names {
+            if typ != mmh
+                || !name.ends_with("_0")
+                || !matches!(name.get(2..7), Some("_arm_" | "_glv_"))
+            {
+                continue;
+            }
+            let s = Skeleton::from_mmh(&rm.get(&name, mmh).unwrap()).unwrap();
+            let chain = joints(&s);
+            let run = &runs[usize::from(name.as_bytes()[1] == b'f')];
+            let target = skin_palette(&s, &idle, 0.);
+            for phase in 0..8 {
+                let from = skin_palette(&s, run, run.duration * phase as f32 / 8.);
+                let mut out = target.clone();
+                transition_pose(&chain, &from, &target, &mut out, 0.07, 0.5);
+                for j in &chain {
+                    let Some(parent) = j.parent else { continue };
+                    // A pivot in its parent's frame may only travel between
+                    // the two authored positions, even under a large rotation.
+                    let pivot = |palette: &[Bone]| {
+                        let parent = Mat4::from_cols_array(&palette[parent]);
+                        let bone = Mat4::from_cols_array(&palette[j.index]);
+                        (parent.inverse() * bone).transform_point3(j.pivot)
+                    };
+                    let expected = pivot(&from).lerp(pivot(&target), 0.5);
+                    assert!(
+                        expected.distance(pivot(&out)) < 0.0001,
+                        "{name} joint {}",
+                        j.index
+                    );
+                }
+            }
+            models += 1;
+        }
+        eprintln!("Checked {models} armour and glove models");
+        assert!(models > 200);
     }
 }

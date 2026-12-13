@@ -513,7 +513,7 @@ struct Tracked {
 struct Acting {
     /// This state is a weapon swing, rather than an idle, hit reaction or cast.
     weapon_swing: bool,
-    /// The authored bow strike's time in the current swing clip.
+    /// Seconds from the start of the full action to the bow release, after playback scaling.
     bow_string_release: Option<f32>,
     /// A restored ambient loop yields to subsequent movement or animation commands.
     saved_loop: bool,

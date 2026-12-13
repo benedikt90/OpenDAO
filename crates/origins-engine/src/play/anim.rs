@@ -731,8 +731,7 @@ impl Play {
                     } else {
                         let acting = self.acting.get(&tracked.object)?;
                         let release = acting.bow_string_release?;
-                        let (_, time, _) = acting.at(self.elapsed)?;
-                        if time >= release {
+                        if self.elapsed - acting.start >= release {
                             return None;
                         }
                         hook_world(&self.tracked, &self.mirror, scene, tracked.object, &draw_hand)
@@ -1369,11 +1368,12 @@ impl Play {
         for (ti, tracked) in self.tracked.iter().enumerate() {
             let body_layers = tracked.loco.blend > 1e-3
                 || tracked.ready.is_some()
-                || self.acting.contains_key(&tracked.object)
-                || (tracked.blink && self.blink.is_some() && blink_near[ti]);
+                || self.acting.contains_key(&tracked.object);
+            // An eyelid overlay must not replace a scripted body activity.
+            let blinking = tracked.blink && self.blink.is_some() && blink_near[ti];
             let looks = self.ambient_look.active(tracked.object)
                 || self.dialogue_look.participates(tracked.object);
-            if body_layers || looks {
+            if body_layers || looks || blinking {
                 for &p in &tracked.poses {
                     special_of.insert(p, (ti, body_layers, looks));
                 }
@@ -2021,7 +2021,8 @@ impl Play {
         let mut layers: Vec<(Option<Arc<AnimData>>, f32, f32)> = vec![(None, idle_t, 1.0)];
         let mut root = None;
         if let Some(playing) = ambient {
-            root = stationary_root_pose(
+            let root_pose = if playing.presentation_root { death_root_pose } else { stationary_root_pose };
+            root = root_pose(
                 &anim.skeleton,
                 &anim.clip,
                 &playing.clip,
@@ -2030,10 +2031,14 @@ impl Play {
             );
             layers.push((Some(playing.clip), playing.time, playing.weight));
         }
+        let ranged = matches!(tracked.trees.weapon.as_deref(), Some("bow" | "cbow" | "staff"));
         // The combat stance over the idle, by how far it has blended in (see `update_locomotion`)
         if let Some(ready) = tracked.ready.as_ref() {
             if tracked.stance > 1e-3 {
                 let t = wrap(elapsed, ready.duration);
+                if ranged {
+                    root = death_root_pose(&anim.skeleton, &anim.clip, ready, t, tracked.stance);
+                }
                 layers.push((Some(Arc::clone(ready)), t, tracked.stance));
             }
         }
@@ -2072,8 +2077,10 @@ impl Play {
         if let Some((clip, t, weight)) = acting.filter(|(clip, _, _)| {
             !is_dialogue || layer_plan(&mut self.layer_plans, anim, clip).rig_compatible()
         }) {
-            // A death lies the body down through its root, from the standing pose the idle has
-            if acting_state.is_some_and(|a| a.dying) {
+            // These actions author their height or facing relative to the idle.
+            if acting_state.is_some_and(|a| a.dying || (ranged && a.weapon_swing))
+                || crate::ambient_play::grounded_activity(&clip)
+            {
                 root = death_root_pose(&anim.skeleton, &anim.clip, &clip, t, weight);
             } else if acting_state.is_some_and(|a| a.saved_loop) {
                 root = stationary_root_pose(&anim.skeleton, &anim.clip, &clip, t, weight);

@@ -1122,25 +1122,14 @@ impl VfxPlay {
         }
     }
 
-    /// A basic ranged attack: `model` flies from `from` to `to` at `speed` metres a second and lands with the hit,
-    /// `swing` seconds after the swing began (GUESSED: the arrow leaves in the last stretch of the swing; the exe's
-    /// release moment is the clip's event, not read).
-    pub fn shot(
-        &mut self,
-        model: String,
-        speed: f32,
-        from: ObjectId,
-        to: ObjectId,
-        distance: f32,
-        swing: f32,
-    ) {
-        let length = (distance / speed.max(1.0)).clamp(0.05, swing.max(0.05));
+    /// Schedule a projectile from the authored release through its flight.
+    pub fn shot(&mut self, model: String, from: ObjectId, to: ObjectId, wait: f32, length: f32) {
         self.requests.push(Request::Shot {
             from,
             to,
             model,
-            wait: (swing - length).max(0.0),
-            length,
+            wait,
+            length: length.max(0.05),
         });
     }
 

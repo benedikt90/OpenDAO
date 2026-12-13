@@ -47,7 +47,8 @@ pub struct AnimEntry {
     pub ani: Option<String>,
     /// Length of the ani in seconds, 0 when it could not be read.
     pub duration: f32,
-    transition: i32,
+    /// Next state after a one-shot, when the command is still active.
+    pub transition: i32,
     /// Whether the authored state repeats when the command outlasts its clip.
     pub looping: bool,
 }

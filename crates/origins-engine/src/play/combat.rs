@@ -1666,6 +1666,35 @@ impl Play {
                     ..
                 } => {
                     self.sounds.swing(who, target);
+                    let projectile = self.world.attack_projectile(who);
+                    let flight = projectile.as_ref().map_or(0., |(_, speed)| {
+                        let distance = match (self.world.object(who), self.world.object(target)) {
+                            (Some(a), Some(t)) => {
+                                (t.position[0] - a.position[0]).hypot(t.position[1] - a.position[1])
+                            }
+                            _ => 10.0,
+                        };
+                        distance / speed.max(1.0)
+                    });
+                    if let Some(shot) = self.anim.ranged_attack(&trees, duration, flight) {
+                        // Scripted practice need not enter combat. The attack owns
+                        // the hand attachment through release, including a pending swap.
+                        self.tracked[ti].swap = None;
+                        self.tracked[ti].drawn = true;
+                        if let Some((model, _)) = projectile {
+                            let length = flight.max(0.05).min(duration - shot.release);
+                            self.world
+                                .set_swing_blow(who, duration, shot.release + length);
+                            self.vfx.shot(model, who, target, shot.release, length);
+                        }
+                        let mut acting = Acting::new(now, shot.segments);
+                        acting.weapon_swing = true;
+                        if trees.weapon.as_deref() == Some("bow") {
+                            acting.bow_string_release = Some(shot.release);
+                        }
+                        self.act(who, acting);
+                        continue;
+                    }
                     self.draw_weapons(ti, true);
                     // The blow lands on the clip's strike event (audit-combat 2): the clip starts at once, at its own speed
                     // (faster when the strike is later than the swing's time), and the rules are told when the strike falls
@@ -1676,15 +1705,10 @@ impl Play {
                     if strike.is_some() {
                         self.world.set_swing_blow(who, duration, lands);
                     }
-                    // A bow, crossbow or staff shot flies its ammunition's projectile to the target
-                    if let Some((model, pspeed)) = self.world.attack_projectile(who) {
-                        let distance = match (self.world.object(who), self.world.object(target)) {
-                            (Some(a), Some(t)) => {
-                                (t.position[0] - a.position[0]).hypot(t.position[1] - a.position[1])
-                            }
-                            _ => 10.0,
-                        };
-                        self.vfx.shot(model, pspeed, who, target, distance, lands);
+                    // A modded projectile with no fire state still uses the swing timing.
+                    if let Some((model, _)) = projectile {
+                        let length = flight.clamp(0.05, lands.max(0.05));
+                        self.vfx.shot(model, who, target, (lands - length).max(0.), length);
                     }
                     if let Some(found) = found {
                         self.say(who, &found);
@@ -1703,7 +1727,7 @@ impl Play {
                         let mut acting = Acting::new(now, vec![segment]);
                         acting.weapon_swing = true;
                         if trees.weapon.as_deref() == Some("bow") {
-                            acting.bow_string_release = strike;
+                            acting.bow_string_release = strike.map(|time| time / speed);
                         }
                         self.act(who, acting);
                     }
@@ -1890,8 +1914,13 @@ impl Play {
             if self.world.cutscene_weapons(object).is_some() {
                 continue;
             }
-            let drawn =
-                fighting || (self.world.weapons_unsheathed(object) && !self.world.is_dead(object));
+            let attacking = self
+                .acting
+                .get(&object)
+                .is_some_and(|a| a.weapon_swing && !a.over(now));
+            let drawn = fighting
+                || attacking
+                || (self.world.weapons_unsheathed(object) && !self.world.is_dead(object));
             self.draw_weapons(ti, drawn);
             if let Some((at, state)) = self.tracked[ti].swap {
                 if now >= at {
