@@ -19,6 +19,13 @@ switches! {
  INERTIALIZATION=>"VideoOptions.Inertialization",
  AIM_PREVIEW=>"GameOptions.AimPreview",
  COMMAND_QUEUE=>"GameOptions.CommandQueue",
+ PLANT_TRANSMISSION=>"VideoOptions.PlantTransmission",
+ BRUSH_PLANTS=>"VideoOptions.BrushPlants",
+ STEP_RIPPLES=>"VideoOptions.StepRipples",
+ FOOTPRINTS=>"VideoOptions.Footprints",
+ ROOM_SOUND=>"AudioOptions.RoomSound",
+ OCCLUSION=>"AudioOptions.Occlusion",
+ STEP_FOLEY=>"AudioOptions.StepFoley",
 }
 pub fn configure(low: bool, read: impl Fn(&str) -> bool) {
     for &(name, env, switch) in ALL {

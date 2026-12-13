@@ -845,6 +845,41 @@ impl Play {
                     // One sound per `FOOTSTEP_INTERVAL` and gait, whatever the strides in the frame (the exe's rate
                     // limit, `0x6b6290`); a move far past a stride is a placement and sounds once.
                     let gait = usize::from(tracked.loco.running);
+                    if crate::ground::enabled() && moved < TELEPORT_MOVE {
+                        if let Some(p) = feet.map(Vec3::from) {
+                            let heading = tracked
+                                .last
+                                .map_or(Vec3::Y, |m| m.y_axis.truncate())
+                                .normalize_or_zero();
+                            let wet = self.vfx.dampness(p);
+                            // Outdoor NAVI often reports Unknown for soil. Do not treat
+                            // a missing material on a room floor as earth.
+                            let soft = self.sounds.soft_ground(material)
+                                || (material == 0 && self.world.loaded_area_collision()
+                                    .and_then(|c| c.floor_source(p.x,p.y,p.z+STEP_UP))
+                                    .is_some_and(|(_,_,source,_)|source.starts_with("terrain")));
+                            tracked.loco.left_step = !tracked.loco.left_step;
+                            let contact = self.vfx.ground.step(
+                                p,
+                                heading,
+                                tracked.loco.left_step,
+                                now,
+                                material,
+                                soft,
+                                wet,
+                            );
+                            if viewer::features::STEP_FOLEY.on() {
+                                if let Some(audio) = self.audio.as_mut() {
+                                    audio.foot_contact(
+                                        p,
+                                        contact,
+                                        self.world.equipped_of(tracked.object).len(),
+                                        tracked.loco.running,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if anim_events::footstep_due(tracked.loco.last_step[gait], now) {
                         if let Some(step) = self.sounds.footstep(tracked.object, &column, material)
                         {

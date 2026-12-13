@@ -905,6 +905,7 @@ pub type TrailEdge = (ObjectId, usize, u32, [Vec3; 2], f32);
 /// The visual effects of a play view. See the module docs.
 #[derive(Default)]
 pub struct VfxPlay {
+    pub(crate) ground: crate::ground::Ground,
     requests: Vec<Request>,
     /// Mode-5 appearance crusts requested by scripts: appearance, row, running effect ID.
     appearance_requests: HashMap<ObjectId, (i32, i32, Option<u32>)>,
@@ -988,6 +989,17 @@ fn emitter_air(
 }
 
 impl VfxPlay {
+    pub fn dampness(&self, p: Vec3) -> f32 {
+        if self
+            .rain_shelter
+            .as_ref()
+            .is_some_and(|roof| roof.covers(p))
+        {
+            0.
+        } else {
+            self.ground_wetness
+        }
+    }
     /// Visible particle bounds from this actor's appearance effect. Ordinary attack,
     /// status and environment effects are excluded from creature picking.
     pub fn appearance_particles(&self, actor: ObjectId) -> impl Iterator<Item = (Vec3, f32)> + '_ {
@@ -1011,6 +1023,7 @@ impl VfxPlay {
     }
 
     fn replace_area_scene(&mut self, scene: &Scene, same_area: bool) {
+        self.ground.load(scene, same_area);
         self.ambient_rain = scene.ambient_rain;
         self.rain_shelter = scene.rain_shelter();
         if same_area {

@@ -18,6 +18,7 @@ mod cursor;
 mod cutscene_play;
 mod face;
 mod frontend;
+mod ground;
 mod gui_manager;
 mod hud;
 mod keymap;

@@ -17,3 +17,17 @@ Use GameOptions.QueueModifier = 1 for Alt or 2 for Shift. Ctrl+F3 toggles timing
 GameOptions.QuickSaveHistory = 5 keeps five prior quicksaves under `.opendao-history` (0–20, default 0). Ctrl+Quick Load (normally Ctrl+F9) loads the newest backup. Normal Quick Load still uses the current slot. New saves include companion names with the story summary.
 
 Run `ORIGINS_RIG_AUDIT=1 origins-engine "$DAO_PATH" --area lot100ar_lothering --play --skip-videos --screenshot check.png` to sample the area's loaded scene animations before rendering. Reports unmatched clips, extreme transforms and discontinuities. This checks the loaded palettes, not every scripted combination. No screenshot is written in audit mode.
+
+## Environment and sound
+
+| Config key | Environment suffix | Scope |
+| --- | --- | --- |
+| VideoOptions.PlantTransmission | PLANT_TRANSMISSION | Backlight green authored plants with directional shadow visibility. Uses the existing wind classification. |
+| VideoOptions.BrushPlants | BRUSH_PLANTS | Bend low authored plants and ground cover near the active party. |
+| VideoOptions.StepRipples | STEP_RIPPLES | Perturb water normals with up to eight recent expanding rings. |
+| VideoOptions.Footprints | FOOTPRINTS | Up to 64 temporary marks on soft or damp ground, fading within six seconds. |
+| AudioOptions.RoomSound | ROOM_SOUND | Follow room connections. A closed door costs more than a short open detour. |
+| AudioOptions.Occlusion | OCCLUSION | Attenuate and low-pass obstructed 3D voices and effects. |
+| AudioOptions.StepFoley | STEP_FOLEY | Add cached synthesized water and equipment textures to the material sounds. |
+
+Contact effects share animation contacts, the ground material, placed water and the existing rain, shelter and drying data. Enable WeatherWetness for dampness and AmbientWind for authored foliage. Spatial paths refresh every 75 ms for up to 128 emitters. Missing room geometry leaves room gain unchanged. UI and music bypass spatial filtering.

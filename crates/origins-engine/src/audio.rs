@@ -1232,6 +1232,7 @@ const MAX_VOICES_PER_NAME: usize = 8;
 
 /// Sound, music and ambience on the mixer. Owns the output device when there is one.
 pub struct AppAudio {
+    path_clock: f32,
     rm: Arc<ResMan>,
     names: Arc<Vec<(String, u16)>>,
     /// Whether the player character is female (picks the `_f` voice samples).
@@ -1395,6 +1396,9 @@ impl AppAudio {
         gains: BusGains,
     ) -> AppAudio {
         gains.apply(&commands);
+        if viewer::features::ROOM_SOUND.on() || viewer::features::OCCLUSION.on() {
+            commands.track_emitters();
+        }
         let settings = filetype::from_extension("gda")
             .and_then(|ty| rm.get("sound_settings", ty).ok())
             .and_then(|bytes| aurora::gda::Table::from_gda(&bytes).ok());
@@ -1410,6 +1414,7 @@ impl AppAudio {
         let cutscene_radius = setting("14", 1.0);
         AppAudio {
             rm,
+            path_clock: 0.,
             names,
             index: None,
             sounds: SoundBank::new(commands.clone()),
@@ -1529,6 +1534,14 @@ impl AppAudio {
     /// 0x5b6390 interpolates toward the eye by sound_settings row 17. Dialogue, cinematics,
     /// free camera and party selection use the camera position alone.
     pub fn set_listener(&self, camera: &Camera, world: &World) {
+        let position = self.listener_position(camera, world);
+        self.commands.set_listener(Listener {
+            position: position.to_array(),
+            forward: camera.forward().to_array(),
+            up: Vec3::Z.to_array(),
+        });
+    }
+    fn listener_position(&self, camera: &Camera, world: &World) -> Vec3 {
         let position = match world.game_mode() {
             -1 | 4 | 5 | 6 | 8 | 9 | 12 => camera.eye,
             _ => world
@@ -1539,11 +1552,7 @@ impl AppAudio {
                     head.lerp(camera.eye, self.listener_balance)
                 }),
         };
-        self.commands.set_listener(Listener {
-            position: position.to_array(),
-            forward: camera.forward().to_array(),
-            up: Vec3::Z.to_array(),
-        });
+        position
     }
 
     /// Mute the buses a movie mutes (music, sound effects, voice), or unmute them.
@@ -1595,6 +1604,41 @@ impl AppAudio {
             self.apply(requests, world);
         }
         self.set_listener(camera, world);
+        use viewer::features::{ROOM_SOUND, OCCLUSION};
+        if ROOM_SOUND.on() || OCCLUSION.on() {
+            self.path_clock -= dt;
+            if self.path_clock <= 0. {
+                self.path_clock = 0.075;
+                let ear = self.listener_position(camera, world);
+                viewer::profile::time("sound paths", || {
+                    self.commands.update_paths(|e| {
+                        let mut p = Vec3::from(e.position);
+                        let d = p.distance(ear);
+                        if d < 0.6 || d > e.max_distance.max(1.) {
+                            return (1., 0.);
+                        }
+                        p.z += 0.14;
+                        let (gain, loss) = if ROOM_SOUND.on() {
+                            world.sound_path(ear.to_array(), p.to_array())
+                        } else {
+                            (1., 0.)
+                        };
+                        let blocked = OCCLUSION.on()
+                            && world.loaded_area_collision().is_some_and(|c| {
+                                c.ray_cast(ear.to_array(), (p - ear).to_array())
+                                    .is_some_and(|h| {
+                                        h.distance > 0.08 && h.distance + 0.3 < ear.distance(p)
+                                    })
+                            });
+                        if blocked {
+                            (gain * 0.64, loss.max(0.81))
+                        } else {
+                            (gain, loss)
+                        }
+                    })
+                });
+            }
+        }
         self.mix_capture(dt);
     }
 
@@ -6491,5 +6535,74 @@ mod tests {
             assert!(range("/amb_ext_adayair_lp").iter().all(Option::is_none));
             assert!(range("/amb_ext_adaybirds_lp").iter().all(Option::is_none));
         }
+    }
+}
+
+// Low-level layers under the authored material event. The water entries in the
+// original footstep table have no wave. Generate short, band-limited splashes and
+// a quieter equipment rustle once, reusing the buffers across actors.
+fn contact_layer(water: bool) -> Arc<media::fsb::PcmBuffer> {
+    static CLIPS: [std::sync::OnceLock<Arc<media::fsb::PcmBuffer>>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    CLIPS[usize::from(water)]
+        .get_or_init(|| {
+            let mut seed = 73235u32;
+            let mut low = 0f32;
+            let mut mid = 0f32;
+            let samples = (0..if water { 6100 } else { 3100 })
+                .map(|i| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let t = i as f32 / 24000.;
+                    let noise = seed as f32 / 2147483648. - 1.;
+                    low += 0.05 * (noise - low);
+                    mid += 0.43 * (noise - mid);
+                    let wave = if water {
+                        (mid * 0.41 + low * 1.4) * (1. + 0.35 * (127. * t).sin()) * (-16. * t).exp()
+                    } else {
+                        (noise - mid) * (0.6 + 0.4 * (203. * t).cos()) * (-31. * t).exp()
+                    };
+                    (wave * (400. * t).min(1.) * 26000.) as i16
+                })
+                .collect();
+            Arc::new(media::fsb::PcmBuffer {
+                channels: 1,
+                sample_rate: 24000,
+                samples,
+            })
+        })
+        .clone()
+}
+impl AppAudio {
+    pub fn foot_contact(&self, p: Vec3, wet: f32, gear: usize, running: bool) {
+        let weight = (gear as f32 / 6.).min(1.);
+        for (water, amount) in [(true, wet * 0.64), (false, weight * 0.13)] {
+            if amount < 0.015 {
+                continue;
+            }
+            self.commands.play(
+                Source::Buffer(contact_layer(water)),
+                PlayParams {
+                    bus: Bus::Sfx,
+                    gain: amount * if running { 1. } else { 0.72 },
+                    pitch: 0.94 + 0.08 * (p.x * 4.1 + p.y).sin(),
+                    emitter: Some(Emitter {
+                        position: p.to_array(),
+                        min_distance: 1.,
+                        max_distance: 14.,
+                        cone: None,
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+}
+#[test]
+fn contact_layers_are_reused_and_decay() {
+    for water in [false, true] {
+        let a = contact_layer(water);
+        assert!(Arc::ptr_eq(&a, &contact_layer(water)));
+        let peak = |s: &[i16]| s.iter().map(|x| x.unsigned_abs()).max().unwrap();
+        assert!(peak(&a.samples[..800]) > 5 * peak(&a.samples[a.samples.len() - 800..]));
     }
 }

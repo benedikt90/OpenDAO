@@ -102,6 +102,9 @@ struct Camera {
     water_reflection_vp: mat4x4<f32>,
     water_reflection: vec4<f32>,
     ground_wetness: vec4<f32>,
+    activity: vec4<f32>,
+    brushes: array<vec4<f32>,4>,
+    ripples: array<vec4<f32>,8>,
 }
 
 // The point lights' light on a directional-lit surface is scaled by this (a guess: the game's
@@ -315,6 +318,17 @@ fn static_vertex(v: VertexIn) -> VertexOut {
             sway = gust * vec2<f32>(0.9, 0.44) + flutter * vec2<f32>(-0.44, 0.9);
         }
         world = vec4<f32>(world.xy + weight * sway, world.z, 1.0);
+        if (camera.activity.x > 0.0 && (plant || object.flags.z > 4.5)) {
+            var push = vec2<f32>(0.0);
+            for (var i=0u; i<u32(camera.activity.x); i++) {
+                let d = world.xyz - camera.brushes[i].xyz;
+                let dist = length(d.xy);
+                let falloff = (1.0-smoothstep(0.1,0.65,dist)) * smoothstep(0.01,0.16,d.z) * (1.0-smoothstep(0.7,1.3,d.z));
+                push += d.xy / max(0.065, dist) * falloff;
+            }
+            let rooted = select(clamp(weight*14.0,0.0,1.0), clamp((world.z-object.model[3].z-object.plant_wind.x)*object.plant_wind.y,0.0,1.0),plant);
+            world = vec4<f32>(world.xy + push * (0.18*rooted/max(1.0,length(push))), world.z, 1.0);
+        }
     }
     out.clip = camera.view_proj * world;
     out.normal = (object.normal_matrix * vec4<f32>(v.normal, 0.0)).xyz;
@@ -542,6 +556,17 @@ fn water(f: VertexOut) -> vec4<f32> {
         let exposure = mix(camera.water_wind.z, bed.g, coverage * sample.a);
         let breeze = exposure * speed * gust_at(f.world.xy);
         tilt += vec3<f32>(breeze * (wave1 * sin(phase1) * 0.078 * aa.x + wave2 * sin(phase2) * 0.052 * aa.y), 0.0);
+    }
+    for (var i=0u; i<u32(camera.activity.y); i++) {
+        let ring = camera.ripples[i];
+        let offset = f.world.xy-ring.xy;
+        let r = length(offset);
+        let age = ring.w;
+        let crest = r - age*1.32;
+        if (abs(f.world.z-ring.z)<0.12 && abs(crest)<0.36) {
+            let wave = sin(crest*31.0) * (1.0-smoothstep(0.0,0.36,abs(crest)));
+            tilt += vec3<f32>(offset/max(0.05,r)*wave*0.52*(1.0-age),0.0);
+        }
     }
     // The game's sum is the up vector, counted three times, plus the tilt, normalised. It scales the
     // tilt by the square root of the validated vertex alpha (one when unavailable).
@@ -2240,6 +2265,12 @@ fn fs_main(f: VertexOut) -> @location(0) vec4<f32> {
         lit += spec_light;
     }
 
+    if (camera.activity.z>0.5 && object.plant_wind.z>0.0 && dot(camera.sun_to.xyz,camera.sun_to.xyz)>1e-6) {
+        let sun = normalize(camera.sun_to.xyz);
+        let back = max(0.0,dot(sun,normalize(f.world-camera.eye.xyz)));
+        let thin = clamp(2.0*color.g-color.r-color.b,0.0,1.0);
+        lit += color * camera.sun_color.rgb * (0.35*thin*back*back*material_sun_visibility(f.world));
+    }
     // Optional artistic transmission for generated tree foliage only.
     // Sun behind the card and view angle control the glow; coverage is unchanged.
     if (camera.sky_up.w > 0.5 && object.flags.z > 2.5 && dot(camera.sun_to.xyz, camera.sun_to.xyz) > 1e-8) {

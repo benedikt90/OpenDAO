@@ -55,6 +55,19 @@ pub struct Sounds {
 const AXE_ON_STONE: &str = "glo_fly_wep/weapon_impacts/axe/impact_armor/stone_arm";
 
 impl Sounds {
+    pub fn soft_ground(&self, id: u32) -> bool {
+        self.footsteps
+            .as_ref()
+            .and_then(|t| t.find_row("ID", &id.to_string()))
+            .is_some_and(|row| {
+                let label = row.string("Label").to_ascii_lowercase();
+                [
+                    "sand", "mud", "dirt", "snow", "grass", "soil", "earth", "gravel",
+                ]
+                .iter()
+                .any(|s| label.contains(s))
+            })
+    }
     pub fn new(rm: &ResMan) -> Sounds {
         Sounds {
             footsteps: load(rm, "sound_movement_footsteps"),

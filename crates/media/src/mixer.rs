@@ -279,6 +279,7 @@ pub enum Command {
     Pause(VoiceId, bool),
     SetGain(VoiceId, f32),
     SetPan(VoiceId, f32),
+    Path(VoiceId, f32, f32),
     SetPitch(VoiceId, f32),
     SetEmitter(VoiceId, Option<Emitter>),
     SetBusGain(Bus, f32),
@@ -293,6 +294,9 @@ pub enum Command {
 pub struct Commands {
     tx: Sender<Command>,
     next_id: Arc<AtomicU64>,
+    // Producer-side only. The real-time mixer never locks or queries geometry.
+    spatial: Arc<std::sync::Mutex<Vec<(VoiceId, Emitter, std::sync::Weak<()>)>>>,
+    track: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Create a command channel. The receiver goes to [`Mixer::drain`] on the audio thread.
@@ -302,6 +306,8 @@ pub fn command_channel() -> (Commands, Receiver<Command>) {
         Commands {
             tx,
             next_id: Arc::new(AtomicU64::new(1)),
+            spatial: Default::default(),
+            track: Default::default(),
         },
         rx,
     )
@@ -320,8 +326,30 @@ impl Commands {
         VoicePlayback { id, lifetime }
     }
 
+    pub fn track_emitters(&self) {
+        self.track.store(true, Ordering::Relaxed);
+    }
+    pub fn update_paths(&self, mut sample: impl FnMut(Emitter) -> (f32, f32)) {
+        let mut sources = self.spatial.lock().unwrap();
+        sources.retain(|(_, _, l)| l.strong_count() != 0);
+        for &(id, e, _) in sources.iter() {
+            let (gain, loss) = sample(e);
+            self.send(Command::Path(id, gain.clamp(0., 1.), loss.clamp(0., 1.)));
+        }
+    }
     fn submit(&self, source: Source, params: PlayParams, lifetime: Option<Arc<()>>) -> VoiceId {
         let id = VoiceId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let mut lifetime = lifetime;
+        if self.track.load(Ordering::Relaxed) && matches!(params.bus, Bus::Sfx | Bus::Voice) {
+            if let Some(e) = params.emitter {
+                let mut entries = self.spatial.lock().unwrap();
+                entries.retain(|(_, _, l)| l.strong_count() != 0);
+                if entries.len() < 128 {
+                    let life = lifetime.get_or_insert_with(|| Arc::new(()));
+                    entries.push((id, e, Arc::downgrade(life)));
+                }
+            }
+        }
         self.send(Command::Play {
             id,
             source,
@@ -365,6 +393,17 @@ impl Commands {
     }
 
     pub fn set_emitter(&self, id: VoiceId, emitter: Option<Emitter>) {
+        if self.track.load(Ordering::Relaxed) {
+            let mut entries = self.spatial.lock().unwrap();
+            if let Some(i) = entries.iter().position(|(v, _, _)| *v == id) {
+                if let Some(e) = emitter {
+                    entries[i].1 = e;
+                } else {
+                    entries.swap_remove(i);
+                    self.send(Command::Path(id, 1., 0.));
+                }
+            }
+        }
         self.send(Command::SetEmitter(id, emitter));
     }
 
@@ -539,6 +578,10 @@ fn stereo(frame: &[i16]) -> [f32; 2] {
 }
 
 struct Voice {
+    path_gain: f32,
+    loss: f32,
+    filter: f32,
+    low: [f32; 2],
     id: VoiceId,
     _lifetime: Option<Arc<()>>,
     reader: Reader,
@@ -703,6 +746,10 @@ impl Mixer {
             }
             Command::Pause(id, paused) => self.with_voice(id, |v| v.paused = paused),
             Command::SetGain(id, gain) => self.with_voice(id, |v| v.gain = gain.max(0.0)),
+            Command::Path(id, gain, loss) => self.with_voice(id, |v| {
+                v.path_gain = gain;
+                v.loss = loss;
+            }),
             Command::SetPan(id, pan) => self.with_voice(id, |v| v.pan = pan.clamp(-1.0, 1.0)),
             Command::SetPitch(id, pitch) => {
                 self.with_voice(id, |v| v.pitch = pitch.clamp(1.0 / MAX_PITCH, MAX_PITCH))
@@ -734,6 +781,10 @@ impl Mixer {
             source_rate: source_rate.max(1),
             bus: params.bus,
             gain: params.gain.max(0.0),
+            path_gain: 1.,
+            loss: 0.,
+            filter: 0.,
+            low: [0.; 2],
             source_gain: params.source_gain.max(0.0),
             reverb_send: params.reverb_send.clamp(0.0, 1.0),
             front_mix: params.front_mix,
@@ -777,7 +828,8 @@ impl Mixer {
 
     /// Left and right gain a voice should have now, from its gain, bus, pan and emitter.
     fn target_gains(&self, v: &Voice) -> [f32; 2] {
-        let mut gain = v.source_gain * v.gain * self.buses[Bus::Master as usize].effective();
+        let mut gain =
+            v.path_gain * v.source_gain * v.gain * self.buses[Bus::Master as usize].effective();
         if v.bus != Bus::Master {
             gain *= self.buses[v.bus as usize].effective();
         }
@@ -844,7 +896,17 @@ impl Mixer {
                 let t = i as f32 / mix_frames as f32;
                 let gl = start[0] + (end[0] - start[0]) * t;
                 let gr = start[1] + (end[1] - start[1]) * t;
-                let [l, r] = v.current();
+                let mut sample = v.current();
+                if v.loss > 0. || v.filter > 0.0001 {
+                    v.filter += (v.loss - v.filter) * 0.004;
+                    for (s, low) in sample.iter_mut().zip(&mut v.low) {
+                        *low += (*s - *low) * (1. - 0.92 * v.filter);
+                        *s = *low;
+                    }
+                } else {
+                    v.low = sample;
+                }
+                let [l, r] = sample;
                 let (l, r) = (l * gl, r * gr);
                 if send_reverb {
                     send[i][0] += l * v.reverb_send;
@@ -926,6 +988,25 @@ mod tests {
 
     fn play_buffer(cmds: &Commands, buf: Arc<PcmBuffer>, params: PlayParams) -> VoiceId {
         cmds.play(Source::Buffer(buf), params)
+    }
+
+    #[test]
+    fn obstruction_filters_high_frequencies_and_releases_finished_sources() {
+        let (mut mixer, commands, rx)=setup(1);
+        commands.track_emitters();
+        let samples=(0..8192).map(|i|if i%2==0{12000}else{-12000}).collect::<Vec<_>>();
+        let emitter=Emitter{position:[0.;3], min_distance:1.,max_distance:12.,cone:None};
+        let params=PlayParams{bus:Bus::Sfx,emitter:Some(emitter),..Default::default()};
+        play_buffer(&commands,mono(DEV_RATE,&samples),params);
+        mixer.drain(&rx);
+        let open=render_frames(&mut mixer,1024);
+        commands.update_paths(|_|(1.,0.86));
+        mixer.drain(&rx);
+        let muffled=render_frames(&mut mixer,4096);
+        assert!(open[900].abs()>0.2);
+        assert!(muffled[4000].abs()<open[900].abs()*0.25);
+        render_frames(&mut mixer,4096);
+        commands.update_paths(|_|panic!("finished source retained"));
     }
 
     /// The room reverb takes the sound-effect bus and leaves a tail after the voice ended; the music bus is not sent.

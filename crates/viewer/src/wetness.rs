@@ -63,7 +63,7 @@ pub struct RoofMap {
 }
 
 impl RoofMap {
-    pub(crate) fn covers(&self, p: Vec3) -> bool {
+    pub fn covers(&self, p: Vec3) -> bool {
         let sample = (p.truncate() - self.origin) * self.inverse_cell;
         let cell = sample.floor();
         if !cell.cmpge(Vec2::ZERO).all()

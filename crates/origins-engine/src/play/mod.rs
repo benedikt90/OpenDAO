@@ -651,6 +651,7 @@ impl MovementSample {
 
 #[derive(Default, Clone, Copy)]
 struct Loco {
+    left_step: bool,
     last: Option<Vec3>,
     /// The last simulation interval, for presenting motion at the display frame rate.
     step: Option<(MovementSample, MovementSample)>,
@@ -1892,6 +1893,18 @@ impl Host for Play {
                     })
                     .collect(),
             );
+            if crate::ground::enabled() {
+                let mut data = viewer::gpu::Interactions::default();
+                if viewer::features::BRUSH_PLANTS.on() {
+                    for (slot, id) in data.actors.iter_mut().zip(self.world.party()) {
+                        if let Some(o) = self.world.object(id).filter(|o| o.active) {
+                            let [x, y, z] = o.position;
+                            *slot = [x, y, z, 1.];
+                        }
+                    }
+                }
+                self.vfx.ground.present(live, self.elapsed, data);
+            }
             if let Some(batch) = self.preview.take() {
                 live.renderer.add_overlay(batch);
             }

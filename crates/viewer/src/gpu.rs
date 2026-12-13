@@ -1036,6 +1036,20 @@ struct CameraUniform {
     water_reflection: [f32; 4],
     /// xy: shelter atlas origin, z: inverse cell size, w: current ground wetness.
     ground_wetness: [f32; 4],
+    activity: [f32; 4],
+    brushes: [[f32; 4]; 4],
+    ripples: [[f32; 4]; 8],
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Interactions {
+    pub actors: [[f32; 4]; 4],
+    pub rings: [[f32; 4]; 8],
+}
+impl Renderer {
+    pub fn interactions(&self, data: Interactions) {
+        self.interactions.set(data)
+    }
 }
 
 /// `ORIGINS_NO_TERRAIN_LIGHT=1`: terrain takes no point lights (the state before pass 296), for comparing.
@@ -1237,6 +1251,9 @@ impl CameraUniform {
             water_reflection_vp: Mat4::IDENTITY.to_cols_array_2d(),
             water_reflection: [0.0; 4],
             ground_wetness: [0.0; 4],
+            activity: [0.; 4],
+            brushes: [[0.; 4]; 4],
+            ripples: [[0.; 4]; 8],
         }
     }
 }
@@ -1362,6 +1379,7 @@ pub struct Renderer {
     /// The textures particles are drawn with, and the layers the next frames draw.
     pub(crate) effect_textures: particles::EffectTextures,
     pub(crate) layers: RefCell<Layers>,
+    interactions: std::cell::Cell<Interactions>,
     /// The depth of field pass (see `dof.rs`) and the parameters of the frames it blurs, if any (set
     /// by [`Renderer::set_dof`]).
     contact: Option<crate::contact::Contact>,
@@ -2692,6 +2710,7 @@ impl Renderer {
             color_format,
             effect_textures: Default::default(),
             layers: RefCell::new(Layers::default()),
+            interactions: Default::default(),
             refraction_enabled: std::env::var("ORIGINS_REFRACTION").as_deref() != Ok("0"),
             refraction: RefCell::new(None),
             contact: (std::env::var("ORIGINS_CONTACT_SHADOWS").as_deref() == Ok("1"))
@@ -4066,6 +4085,15 @@ impl Renderer {
             camera.ground_wetness = rain;
         }
         camera.sky_up[3] = f32::from(self.foliage_backlight.get());
+        let data = self.interactions.get();
+        camera.brushes = data.actors;
+        camera.ripples = data.rings;
+        camera.activity = [
+            data.actors.iter().take_while(|v| v[3] > 0.).count() as f32,
+            data.rings.iter().take_while(|v| v[3] > 0.).count() as f32,
+            f32::from(crate::features::PLANT_TRANSMISSION.on()),
+            0.,
+        ];
         camera.fog_params[3] = f32::from(self.cinematic_lighting.get());
         let exposure = if self.interior_exposure {
             indoor_display_gain(&lighting)

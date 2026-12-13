@@ -64,6 +64,41 @@ impl Room {
 }
 
 impl RoomVisibility {
+    // Prefer open routes, even when the direct doorway is closed. An acoustic
+    // path may go around a corner outside the visual portal's sight set.
+    fn path(&self, x: i32, y: i32) -> (f32, f32) {
+        if x == y || !self.rooms.contains_key(&x) || !self.rooms.contains_key(&y) {
+            return (1., 0.);
+        }
+        let mut queue = std::collections::BinaryHeap::from([(0i32, x)]);
+        let mut seen = BTreeSet::new();
+        while let Some((score, id)) = queue.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if id == y {
+                let cost = -score as f32;
+                return (0.91f32.powf(cost), (0.095 * cost).min(0.94));
+            }
+            if score <= -25 {
+                continue;
+            }
+            if let Some(room) = self.rooms.get(&id) {
+                for &next in &room.links {
+                    if !seen.contains(&next) {
+                        let cost = if self.blocked.contains(&pair(id, next)) {
+                            9
+                        } else {
+                            1
+                        };
+                        queue.push((score - cost, next));
+                    }
+                }
+            }
+        }
+        (0.18, 0.95)
+    }
+
     fn restored(record: Option<&Record>) -> Vec<i32> {
         match record.and_then(|r| r.get(ROOMS_VIEWED)) {
             Some(Value::List(FieldType::Sint32, entries)) => entries
@@ -260,6 +295,17 @@ impl World {
         self.room_visibility.update(occupied, blocked);
     }
 
+    /// Gain and high-frequency loss along the least obstructed room path.
+    pub fn sound_path(&self, a: [f32; 3], b: [f32; 3]) -> (f32, f32) {
+        let Some(c) = self.loaded_area_collision() else {
+            return (1., 0.);
+        };
+        let (Some(x), Some(y)) = (c.room_below(a), c.room_below(b)) else {
+            return (1., 0.);
+        };
+        self.room_visibility.path(x, y)
+    }
+
     /// Current and historically viewed room IDs in their original discovery order.
     pub fn area_rooms(&self) -> (&[i32], &[i32]) {
         let state = &self.room_visibility;
@@ -274,6 +320,26 @@ impl World {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sound_follows_open_detours_and_muffles_closed_doors() {
+        let mut r = RoomVisibility::default();
+        for (id, links) in [(1, vec![2, 3]), (2, vec![]), (3, vec![2])] {
+            r.rooms.insert(
+                id,
+                Room {
+                    links,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(r.path(1, 1), (1., 0.));
+        let open = r.path(1, 2);
+        r.blocked.insert((1, 2));
+        let detour = r.path(1, 2);
+        r.blocked.insert((1, 3));
+        let shut = r.path(1, 2);
+        assert!(shut.0 < detour.0 && detour.0 < open.0 && shut.1 > detour.1);
+    }
     #[test]
     fn a_closed_connection_hides_the_far_room_without_forgetting_it() {
         let mut layout = RoomVisibility::default();
