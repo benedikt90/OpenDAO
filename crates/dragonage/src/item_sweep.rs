@@ -347,6 +347,11 @@ fn every_base_item_goes_through_the_engines_paths() {
             w.rules.set_current(foe, HEALTH, 10_000.0);
             // An earlier item's blast (the rng decides) may have killed the foe: a dead foe is no current enemy
             w.script.state.mark_dead(foe, false);
+            // Scripts can change groups during the sweep. Establish hostility
+            // for this user and the current target before asking auto-targeting.
+            let group = w.debug_group_of(who);
+            let other = w.debug_group_of(foe);
+            w.debug_set_group_hostility(group, other, true);
             let used_on = w.use_item(who, item);
             w.debug_set_object_active(foe, false);
             match used_on {

@@ -1811,10 +1811,10 @@ mod tests {
 
     /// Pass 732 (checklist item 22): a blueprint archer that lists no slot-2 item (56 of the 70 longbow wearers, 60 of the 63
     /// shortbow ones, 49 of the 57 crossbow ones) spawns with arrows or bolts, as the equip handler (0x797d10) makes them,
-    /// and a mage's staff gets no projectile item (a save's staff wears none). Needs DAO_PATH.
+    /// and a staff gets its single generated projectile, omitted from saves. Needs DAO_PATH.
     #[test]
     #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
-    fn a_spawned_archer_has_arrows_and_a_staff_mage_none() {
+    fn a_spawned_archer_has_arrows_and_a_staff_mage_has_a_generated_projectile() {
         use std::path::PathBuf;
         use std::sync::Arc;
 
@@ -1848,10 +1848,10 @@ mod tests {
         let mage = world
             .spawn(object_type::CREATURE, "bhm100cr_mentor1", "", at)
             .expect("spawn");
-        assert!(
-            world.ammunition_of(mage).is_none(),
-            "a staff gets no slot-2 item"
-        );
+        let (item, count) = world.ammunition_of(mage).expect("staff projectile");
+        assert_eq!(count, 1);
+        assert!(world.is_default_ammunition(item));
+        assert_eq!(world.rules.items[&item].base_item, 101);
     }
 
     /// Pass 732 (checklist item 12): the Ostagar darkspawn's blood vial. `pre200cr_darkspawn` makes `pre200im_darkspawn_blood`

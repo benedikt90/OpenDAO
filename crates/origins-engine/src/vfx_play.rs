@@ -139,6 +139,7 @@ enum Request {
         model: String,
         wait: f32,
         length: f32,
+        arrow: Option<Arrow>,
     },
 }
 
@@ -513,6 +514,59 @@ struct Flight {
     to: ObjectId,
     length: f32,
     elapsed: f32,
+    arrow: Option<Arrow>,
+}
+
+/// The animation clock drives a single mesh from pickup through release.
+/// An arrow in flight keeps its launch point even as the shooter recovers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Arrow {
+    start: f32,
+    pickup: f32,
+    release: f32,
+    last_nock: Option<(f32, Vec3)>,
+    launch: Option<Vec3>,
+}
+
+impl Arrow {
+    pub fn new(start: f32, pickup: f32, release: f32) -> Self {
+        Self { start, pickup, release, last_nock: None, launch: None }
+    }
+
+    fn transform(
+        &mut self,
+        age: f32,
+        duration: f32,
+        hands: Option<(Vec3, Vec3)>,
+        fallback: Vec3,
+        target: Vec3,
+    ) -> Option<Mat4> {
+        let elapsed = age - self.release;
+        let (origin, direction) = if elapsed < 0. {
+            if age < self.pickup {
+                return None;
+            }
+            let (nock, grip) = hands?;
+            self.last_nock = Some((age, nock));
+            // Prop02 is at the centre of the fist. Keep the shaft above the fingers.
+            (nock, grip + Vec3::Z * 0.07 - nock)
+        } else {
+            // Sample the release between animation frames, then detach completely.
+            let launch = *self.launch.get_or_insert_with(|| match (self.last_nock, hands) {
+                (Some((prev, p)), Some((q, _))) if age > prev => {
+                    p.lerp(q, ((self.release - prev) / (age - prev)).clamp(0., 1.))
+                }
+                (Some((_, p)), _) => p,
+                (_, Some((q, _))) => q,
+                _ => fallback,
+            });
+            let t = (elapsed / duration).clamp(0., 1.);
+            (launch.lerp(target, t), target - launch)
+        };
+        // Stock arrow meshes start at the nock and extend along +Y.
+        let rotation = glam::Quat::from_rotation_arc(Vec3::Y, direction.try_normalize().unwrap_or(Vec3::Y));
+        Some(Mat4::from_rotation_translation(rotation, origin))
+    }
 }
 
 /// An effect in play: a visual attached to a creature, running through its phases.
@@ -1123,13 +1177,22 @@ impl VfxPlay {
     }
 
     /// Schedule a projectile from the authored release through its flight.
-    pub fn shot(&mut self, model: String, from: ObjectId, to: ObjectId, wait: f32, length: f32) {
+    pub(crate) fn shot(
+        &mut self,
+        model: String,
+        from: ObjectId,
+        to: ObjectId,
+        wait: f32,
+        length: f32,
+        arrow: Option<Arrow>,
+    ) {
         self.requests.push(Request::Shot {
             from,
             to,
             model,
             wait,
             length: length.max(0.05),
+            arrow,
         });
     }
 
@@ -1379,6 +1442,8 @@ impl VfxPlay {
         draws_of: &dyn Fn(ObjectId, Option<u32>) -> Vec<usize>,
         reticles: &[(Vec3, bool)],
         trail_edges: Vec<TrailEdge>,
+        now: f32,
+        drawing: &dyn Fn(ObjectId, f32) -> bool,
     ) {
         self.elapsed += f64::from(dt.max(0.0));
         self.upload_area(rm, live);
@@ -1417,6 +1482,7 @@ impl VfxPlay {
                 model: flight.model,
                 wait: 0.0,
                 length: flight.length,
+                arrow: None,
             });
         }
         self.take_requests(world, rm);
@@ -1439,8 +1505,32 @@ impl VfxPlay {
 
         // Each effect's attach point, from its creature. An effect whose creature is gone ends.
         let mut attach: HashMap<u32, Mat4> = HashMap::default();
-        for effect in &self.effects {
+        for effect in &mut self.effects {
             if let Some(object) = world.object(effect.attach) {
+                if let Some(Flight { arrow: Some(arrow), to, length, .. }) = &mut effect.flight {
+                    let age = now - arrow.start;
+                    let Some(goal) = world.object(*to) else { continue };
+                    if age >= arrow.release + *length
+                        || (arrow.launch.is_none() && !drawing(effect.attach, arrow.start))
+                    {
+                        continue;
+                    }
+                    let hands = if age >= arrow.pickup && arrow.launch.is_none() {
+                        let position = |name: &str| hook(effect.attach, &HookRef {
+                            name: name.into(), part: None, slot: None
+                        }).map(|m| m.w_axis.truncate());
+                        position("Prop01").zip(position("Prop02"))
+                    } else {
+                        None
+                    };
+                    let origin = Vec3::from(object.position) + Vec3::Z * ATTACH_HEIGHT;
+                    let target = Vec3::from(goal.position) + Vec3::Z * ATTACH_HEIGHT;
+                    let pose = arrow.transform(age, *length, hands, origin, target);
+                    // Keep the request pending until the first usable draw pose.
+                    effect.wait = if pose.is_some() { 0. } else { arrow.release - age };
+                    attach.insert(effect.id, pose.unwrap_or(Mat4::from_translation(origin)));
+                    continue;
+                }
                 let mut at = Vec3::from(object.position);
                 if let Some(flight) = &effect.flight {
                     if let Some(goal) = world.object(flight.to) {
@@ -1465,7 +1555,9 @@ impl VfxPlay {
                     self.effects[i].attach
                 );
             }
-            if gone || !self.step_effect(i, dt, rm, live) {
+            // Bow shots already advance on the actor clock, including paused frames.
+            let step = if self.effects[i].flight.as_ref().is_some_and(|f| f.arrow.is_some()) { 0. } else { dt };
+            if gone || !self.step_effect(i, step, rm, live) {
                 vlog!("effect {id} ends");
                 self.stop(id);
                 self.effects.swap_remove(i);
@@ -1622,7 +1714,7 @@ impl VfxPlay {
         let mut batches = particles::batch(self.sims.iter().map(|s| &s.emitter), camera);
         batches.extend(self.area_meshes.iter().cloned());
         self.add_wind_leaves(camera, &mut batches);
-        self.mesh_batches(&attach, hook, world.area_collision(), &mut batches);
+        self.mesh_batches(&attach, hook, world, &mut batches);
         self.trail_batches(dt, rm, live, trail_edges, &mut batches);
         self.reticle_batches(rm, live, reticles, &mut batches);
         if log_on() {
@@ -1888,7 +1980,7 @@ impl VfxPlay {
         &self,
         attach: &HashMap<u32, Mat4>,
         hook: &dyn Fn(ObjectId, &HookRef) -> Option<Mat4>,
-        collision: Option<&dragonage::physics::Collision>,
+        world: &mut World,
         batches: &mut Vec<particles::ParticleBatch>,
     ) {
         for effect in &self.effects {
@@ -1915,6 +2007,15 @@ impl VfxPlay {
                 continue;
             }
             let user = effect.tint;
+            // Undo only the emitter offset we added to a creature. A projectile
+            // or absolute world anchor already supplies its exact model origin.
+            let origin = if effect.flight.is_none() && world.object(effect.attach)
+                .is_some_and(|o| o.object_type & dragonage::world::object_type::PROJECTILE == 0)
+            {
+                *at * Mat4::from_translation(-Vec3::Z * ATTACH_HEIGHT)
+            } else {
+                *at
+            };
             for splat in &effect.splats {
                 let colour = phase
                     .curves
@@ -1930,7 +2031,7 @@ impl VfxPlay {
                 if colour[3] <= 0.0 {
                     continue;
                 }
-                let ground = *at * Mat4::from_translation(Vec3::new(0.0, 0.0, -ATTACH_HEIGHT));
+                let ground = origin;
                 // The installed blood pools use non-emissive, dark red splat colours.
                 // Leave other splat effects on their authored alpha blend.
                 let blood_stain = is_dark_red_stain(splat.colour);
@@ -1960,6 +2061,7 @@ impl VfxPlay {
                 // gaps or projecting onto a floor far below the effect.
                 let cell = 1.0 / SPLAT_CELLS;
                 let column = (effect.id % SPLAT_CELLS as u32) as f32;
+                let collision = world.area_collision();
                 let vertices = projected_splat(
                     ground,
                     splat.size,
@@ -1976,9 +2078,6 @@ impl VfxPlay {
                 batches[at_batch].vertices.extend(vertices);
             }
             for m in &effect.meshes {
-                // A mesh with no hook is placed at the creature's origin (the aura's rings lie on
-                // the ground), not at the chest height the emitters are placed from
-                let origin = *at * Mat4::from_translation(Vec3::new(0.0, 0.0, -ATTACH_HEIGHT));
                 let base = m
                     .hook
                     .as_ref()
@@ -2194,7 +2293,8 @@ impl VfxPlay {
                     model,
                     wait,
                     length,
-                } => self.start_flight(rm, &model, from, to, length, wait),
+                    arrow,
+                } => self.start_flight(rm, &model, from, to, length, wait, arrow),
                 Request::Visual {
                     target,
                     vfx,
@@ -2360,6 +2460,7 @@ impl VfxPlay {
         to: ObjectId,
         length: f32,
         wait: f32,
+        arrow: Option<Arrow>,
     ) {
         if self.effects.len() >= MAX_EFFECTS {
             return;
@@ -2414,6 +2515,7 @@ impl VfxPlay {
                 to,
                 length,
                 elapsed: 0.0,
+                arrow,
             }),
             landing_anchor: None,
             landing_phase,
@@ -3651,6 +3753,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn arrow_follows_the_draw_then_detaches_at_the_interpolated_release() {
+        use super::{Arrow, Vec3};
+        let mut arrow = Arrow::new(3., 0.5, 1.);
+        let nock = Vec3::Z * 1.5;
+        let target = nock + Vec3::Y * 10.;
+        let grip = nock + Vec3::Y * 0.6 - Vec3::Z * 0.07;
+        let hands = Some((nock, grip));
+        assert!(arrow.transform(0.4, 1., hands, Vec3::ZERO, target).is_none());
+        let draw = arrow.transform(0.9, 1., hands, Vec3::ZERO, target).unwrap();
+        assert_eq!(draw.w_axis.truncate(), nock);
+        assert!(draw.y_axis.truncate().abs_diff_eq(Vec3::Y, 1e-5));
+        let next = Some((nock + Vec3::Y * 0.2, grip));
+        arrow.transform(1.1, 1., next, Vec3::ZERO, target).unwrap();
+        let flying = arrow.transform(1.5, 1., None, Vec3::ZERO, target).unwrap();
+        assert!(flying.w_axis.truncate().abs_diff_eq(nock + Vec3::Y * 5.05, 1e-5));
+    }
+
     /// Pass 739: the arrow a bow shot flies (`W_ARR_LA01a_0`, the `PRJ_base` Arrow row) is an arrow-sized mesh. Needs DAO_PATH.
     #[test]
     #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
@@ -4172,6 +4292,7 @@ mod tests {
             nwscript::ObjectId(10),
             10.0,
             0.0,
+            None,
         );
         let effect = visual.effects.first().expect("installed projectile model");
         let landing = effect.landing_phase.as_ref().expect("authored cessation");

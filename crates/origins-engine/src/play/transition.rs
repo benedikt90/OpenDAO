@@ -22,7 +22,7 @@ use crate::screens::{loading, worldmap, Floaties};
 use crate::Sky;
 
 use super::{
-    Acting, Play, TripPins, WornOfParty, CAMP_AREA, CAMP_ENTRANCE, CAMP_STORED_AREA, ENDGAME_CAMP,
+    Acting, Play, TripPins, SceneEquipment, CAMP_AREA, CAMP_ENTRANCE, CAMP_STORED_AREA, ENDGAME_CAMP,
     ENDGAME_CAMP_ENTRANCE,
 };
 
@@ -863,7 +863,7 @@ impl Play {
         let appearances = self.appearances_of(&followers);
         self.followers = followers;
         self.shown_appearances = appearances.clone();
-        self.shown_worn = Some(self.worn_of_party());
+        self.shown_worn = Some(self.scene_equipment());
         let built = match area_scene::build_instances_as(
             &self.rm,
             &area,
@@ -985,7 +985,7 @@ impl Play {
             Ok(built) => {
                 self.followers = followers;
                 self.shown_appearances = appearances;
-                self.shown_worn = Some(self.worn_of_party());
+                self.shown_worn = Some(self.scene_equipment());
                 self.adopt(built, None, true);
                 // The models of the creatures made at run time are drawn with the followers' but are no party members
                 let runtime = self.world.spawned_creatures_in_area();
@@ -1005,19 +1005,21 @@ impl Play {
                 // Do not retry every frame
                 self.followers = followers;
                 self.shown_appearances = appearances;
-                self.shown_worn = Some(self.worn_of_party());
+                self.shown_worn = Some(self.scene_equipment());
             }
         }
     }
 
-    /// Watch every party member, including companions already represented by an area or runtime actor.
-    pub(super) fn worn_of_party(&self) -> WornOfParty {
+    /// Include placed creatures. Scripts can change their equipment while
+    /// they remain in the area, without altering the party or its followers.
+    pub(super) fn scene_equipment(&self) -> SceneEquipment {
         let mut owners = self.world.party();
-        for &id in &self.followers {
-            if !owners.contains(&id) {
-                owners.push(id);
-            }
-        }
+        owners.extend_from_slice(&self.followers);
+        owners.extend(self.world.area_instances().into_iter().filter(|&id| {
+            self.world.object(id).is_some_and(|o| o.are_index.is_some())
+        }));
+        owners.sort_unstable_by_key(|id| id.0);
+        owners.dedup();
         owners.into_iter().map(|id| (id, self.world.equipment_of(id))).collect()
     }
 

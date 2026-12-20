@@ -50,6 +50,8 @@ const EVT_ID: u32 = 4017;
 const STRIKE_EVENT: i64 = 1;
 /// Event on the fire state of bow, crossbow and staff attacks.
 const RELEASE_EVENT: i64 = 10;
+/// The draw hand takes the projectile during the aim clip.
+const PICKUP_EVENT: i64 = 9;
 /// The fastest a swing's clip is played when its strike comes after the swing's time.
 const MAX_STRIKE_SPEED: f32 = 2.5;
 
@@ -155,6 +157,7 @@ pub struct DialogueGesture {
 
 pub struct Shot {
     pub segments: Vec<(Arc<AnimData>, f32)>,
+    pub pickup: f32,
     pub release: f32,
 }
 
@@ -166,6 +169,7 @@ pub struct Library {
     /// The strike time of each attack clip, by ani name (see [`strike_time`]).
     strikes: HashMap<String, Option<f32>>,
     releases: HashMap<String, Option<f32>>,
+    pickups: HashMap<String, Option<f32>>,
     /// `AnimName` of each row of `anim_base` by id (lower case).
     names: HashMap<i32, String>,
     rows: HashMap<i32, AnimationRow>,
@@ -221,6 +225,7 @@ impl Library {
             clips: HashMap::default(),
             strikes: HashMap::default(),
             releases: HashMap::default(),
+            pickups: HashMap::default(),
             names,
             rows,
             swings: HashMap::default(),
@@ -411,7 +416,8 @@ impl Library {
     ) -> Option<Shot> {
         let tree = trees.weapon.as_deref()?;
         let fire = self.in_tree(tree, "fire")?;
-        let aim = self.in_tree(tree, "aim");
+        let aim = self.in_tree(tree, "aim")
+            .filter(|a| a.clip.duration.is_finite() && a.clip.duration > 0.);
         let withdraw = self.in_tree(tree, "withdraw");
         if !fire.clip.duration.is_finite() || fire.clip.duration <= 0. {
             return None;
@@ -421,6 +427,10 @@ impl Library {
             .entry(fire.ani.clone())
             .or_insert_with(|| event_time(&self.rm, &fire.ani, RELEASE_EVENT));
         let aim_time = aim.as_ref().map_or(0., |a| a.clip.duration);
+        let pickup = aim.as_ref().and_then(|clip| {
+            *self.pickups.entry(clip.ani.clone())
+                .or_insert_with(|| event_time(&self.rm, &clip.ani, PICKUP_EVENT))
+        }).unwrap_or(0.).clamp(0., aim_time);
         let release = aim_time + marker.unwrap_or(0.).clamp(0., fire.clip.duration);
         let total =
             aim_time + fire.clip.duration + withdraw.as_ref().map_or(0., |a| a.clip.duration);
@@ -440,6 +450,7 @@ impl Library {
             .collect();
         Some(Shot {
             segments,
+            pickup: pickup / speed,
             release: release / speed,
         })
     }
@@ -804,6 +815,7 @@ mod tests {
             }
             assert!(fired && time <= 1.501 && shot.release <= 1.251);
             if tree != "staff" {
+                assert!(shot.pickup > 0. && shot.pickup < shot.release);
                 assert!(shot.segments[0].0.name.contains("_aim"));
                 assert!(shot.segments.last().unwrap().0.name.contains("_wdrw"));
             }

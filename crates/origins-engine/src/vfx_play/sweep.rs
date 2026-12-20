@@ -287,6 +287,8 @@ fn every_base_visual_effect_loads_and_draws_on_real_data() {
                     &draws_of,
                     &[],
                     Vec::new(),
+                    0.,
+                    &|_, _| false,
                 );
                 let vertices = renderer.layer_vertices();
                 f.vertices = f.vertices.max(vertices);

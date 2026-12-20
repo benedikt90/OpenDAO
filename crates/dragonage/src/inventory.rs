@@ -697,25 +697,36 @@ impl World {
     /// an appearance follows the inventory when it is built from this list. Empty for an owner
     /// with no creature record.
     pub fn equipment_of(&self, owner: ObjectId) -> Vec<EquippedItem> {
-        let Some(creature) = self.rules.creatures.get(&owner) else {
-            return Vec::new();
-        };
-        creature
-            .inventory
-            .equipped
-            .iter()
-            .map(|(&slot, &item)| {
-                let record = self.rules.items.get(&item);
-                EquippedItem {
-                    slot,
-                    template_resref: record.map(|r| r.resref.clone()).unwrap_or_default(),
-                    stealable: false,
-                    droppable: false,
-                    material: record.and_then(|r| u32::try_from(r.material).ok()),
-                    set_number: -1,
-                }
+        self.visible_gear(owner)
+            .map(|(slot, template, material)| EquippedItem {
+                slot,
+                template_resref: template.to_owned(),
+                stealable: false,
+                droppable: false,
+                material,
+                set_number: -1,
             })
             .collect()
+    }
+
+    /// Compare only fields that affect the model. A stack change (including a
+    /// freshly generated stack with a new item ID) needs no scene rebuild.
+    pub fn equipment_matches(&self, owner: ObjectId, shown: &[EquippedItem]) -> bool {
+        self.visible_gear(owner).eq(shown.iter().map(|i| {
+            (i.slot, i.template_resref.as_str(), i.material)
+        }))
+    }
+
+    fn visible_gear(&self, owner: ObjectId) -> impl Iterator<Item = (u32, &str, Option<u32>)> {
+        self.rules.creatures.get(&owner)
+            .into_iter()
+            .flat_map(|creature| &creature.inventory.equipped)
+            .map(|(&slot, item)| {
+                let record = self.rules.items.get(item);
+                let template = record.map_or("", |r| r.resref.as_str());
+                let material = record.and_then(|r| u32::try_from(r.material).ok());
+                (slot, template, material)
+            })
     }
 
     /// The worn items of `owner` by slot, with their object ids (the save writes each one's id, label 23).

@@ -103,10 +103,10 @@ use crate::Sky;
 
 use anim::wrap;
 
-/// The conversation's screen: the game's dialogue movie, with the messages it has sent.
-/// The worn items of the party's members (see `Play::worn_of_party`).
-type WornOfParty = Vec<(ObjectId, Vec<dragonage::creature::EquippedItem>)>;
+/// The worn items of all modelled creatures (see `Play::scene_equipment`).
+type SceneEquipment = Vec<(ObjectId, Vec<dragonage::creature::EquippedItem>)>;
 
+/// The conversation's screen: the game's dialogue movie, with the messages it has sent.
 const DIALOGUE_SCREEN: &str = "Conversation";
 /// The epilogue's slideshow screen (`BeginSlideshow`), which takes the same lines.
 const SLIDESHOW_SCREEN: &str = "slideshow";
@@ -762,9 +762,9 @@ pub struct Play {
     followers: Vec<ObjectId>,
     /// The appearance rows the scene's creatures were built with (a shape change gives the hero one, `SetAppearanceType`).
     shown_appearances: Appearances,
-    /// What the party's models wear when the scene was built (see `worn_of_party`); None before a scene is built. A change
+    /// What the scene's models wear when the scene was built (see `scene_equipment`); None before a scene is built. A change
     /// of gear (an equip, a switch of the weapon set) builds the party's models again.
-    shown_worn: Option<WornOfParty>,
+    shown_worn: Option<SceneEquipment>,
     /// The animation states of the trees, and the ones playing over the idles.
     anim: Library,
     /// The footstep and weapon impact sounds of the animations (see [`crate::anim_events`]).
@@ -1284,7 +1284,7 @@ impl Play {
             updates: 0,
             update_time: 0.0,
         };
-        play.shown_worn = Some(play.worn_of_party());
+        play.shown_worn = Some(play.scene_equipment());
         play.adopt(scene, waypoint.as_deref(), false);
         let first = play.pending_scene.take().context("the area has no scene")?;
         Ok((play, first))
@@ -1514,7 +1514,9 @@ impl Host for Play {
                 || self
                     .shown_worn
                     .as_ref()
-                    .is_some_and(|shown| *shown != self.worn_of_party()))
+                    .is_some_and(|shown| shown.iter().any(|(id, gear)| {
+                        !self.world.equipment_matches(*id, gear)
+                    })))
         {
             self.rebuild_party();
             return;
@@ -1892,6 +1894,10 @@ impl Host for Play {
                             })
                     })
                     .collect(),
+                self.elapsed,
+                &|id, start| self.acting.get(&id).is_some_and(|a| {
+                    a.start == start && a.bow_string_release.is_some()
+                }),
             );
             if crate::ground::enabled() {
                 let mut data = viewer::gpu::Interactions::default();

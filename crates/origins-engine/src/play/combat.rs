@@ -1685,7 +1685,9 @@ impl Play {
                             let length = flight.max(0.05).min(duration - shot.release);
                             self.world
                                 .set_swing_blow(who, duration, shot.release + length);
-                            self.vfx.shot(model, who, target, shot.release, length);
+                            let arrow = (trees.weapon.as_deref() == Some("bow"))
+                                .then(|| crate::vfx_play::Arrow::new(now, shot.pickup, shot.release));
+                            self.vfx.shot(model, who, target, shot.release, length, arrow);
                         }
                         let mut acting = Acting::new(now, shot.segments);
                         acting.weapon_swing = true;
@@ -1708,7 +1710,7 @@ impl Play {
                     // A modded projectile with no fire state still uses the swing timing.
                     if let Some((model, _)) = projectile {
                         let length = flight.clamp(0.05, lands.max(0.05));
-                        self.vfx.shot(model, who, target, (lands - length).max(0.), length);
+                        self.vfx.shot(model, who, target, (lands - length).max(0.), length, None);
                     }
                     if let Some(found) = found {
                         self.say(who, &found);

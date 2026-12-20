@@ -3288,7 +3288,7 @@ impl World {
         for &(stat, modifier) in &restore.hero.modifiers {
             self.rules.restore_modifier(pc, stat, modifier);
         }
-        for (id, companion) in characters {
+        for &(id, companion) in &characters {
             self.restore_effects(id, &companion.effects, companion.appearance);
             self.restore_visuals(id, &companion.effects);
             self.restore_item_visuals(id, &companion.worn_visuals);
@@ -3404,7 +3404,8 @@ impl World {
         }
         // Default projectiles are absent from the save but present in the original
         // equipment repository on load, even on the inactive bow in Denerim.
-        for owner in self.party() {
+        // Include reserves and summons whose gear was restored above.
+        for owner in std::iter::once(pc).chain(characters.iter().map(|&(id, _)| id)) {
             self.restore_default_ammunition(owner);
         }
         // Early writers saved the full outfit without its set bonus. The original
@@ -3523,6 +3524,7 @@ impl World {
             {
                 Some(i) => {
                     let (_, kept) = spawned_other.remove(i);
+                    self.set_item_stack(kept, *stack);
                     self.game.set_int(kept, "ItemDroppable", *droppable);
                 }
                 None => stowed_to_make.push((*slot, template.clone(), *stack, *droppable)),
@@ -3570,6 +3572,9 @@ impl World {
                 self.saved_ids.insert(saved_id, *item);
             }
         }
+        // The writer omits generated projectiles from both sets. Recreate them
+        // after matching saved items, on first load and on area revisits.
+        self.restore_default_ammunition(owner);
     }
 
     /// Match the saved objects that scripts and effects can refer to, even when
@@ -4575,6 +4580,7 @@ impl World {
         }
         self.worn_visual_changes.truncate(queued);
         self.restore_other_set(pc, &hero.other_set, &mut warnings);
+        self.restore_default_ammunition(pc);
         self.restore_carried_items(pc, hero, &mut warnings);
         // The original keeps the learned recipe list before adding Awakening's grants.
         self.game.learned_recipes.clear();
@@ -4861,6 +4867,103 @@ mod tests {
         assert_eq!(slot, slot::MAIN_HAND);
         assert_eq!(world.resref_of(sword), "missing_sword");
         assert!(world.inventory_of(hero).unwrap().carried.is_empty());
+    }
+
+    #[test]
+    fn matching_stowed_gear_restores_the_saved_count_without_replacing_the_item() {
+        use crate::rules::items::{slot, BaseItemDef};
+        let mut world = crate::world::test_world();
+        let owner = world.create_fake_pc();
+        world.enter_module(owner);
+        world.rules.tables.base_items.insert(0, BaseItemDef::default());
+        let mut record = saved("npc", [0.; 3]);
+        record.other_set.push((slot::MAIN_HAND, "backup".into(), 3, 0));
+        let mut warnings = Vec::new();
+        world.restore_area_gear(owner, &record, None, &mut warnings);
+        let item = world.other_set_of(owner)[0].1;
+        record.other_set[0].2 = 1;
+        world.restore_area_gear(owner, &record, None, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(world.other_set_of(owner)[0].1, item);
+        assert_eq!(world.item_stack_of(item), Some(1));
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn area_gear_regenerates_omitted_projectiles_for_both_sets_on_each_visit() {
+        use crate::rules::items::slot;
+        let install = std::path::PathBuf::from(std::env::var_os("DAO_PATH").unwrap());
+        let campaigns = crate::campaigns::Campaigns::discover(&install);
+        let campaign = campaigns.campaign(crate::chargen::MODULE_ORIGINS).unwrap();
+        let (rm, names) = campaigns.mount(&install, campaign).unwrap();
+        let mut world = World::new(std::sync::Arc::new(rm));
+        world.set_resource_names(&names);
+        world.load_module(campaign).unwrap();
+        let pc = world.create_fake_pc();
+        world.enter_module(pc);
+        let mut record = saved("archer", [0.; 3]);
+        record.equipped.push((slot::MAIN_HAND, "gen_im_wep_rng_lbw_dal".into(), 0));
+        record.other_set.push((slot::MAIN_HAND, "gen_im_wep_rng_sbw_sct".into(), 1, 0));
+        let mut warnings = Vec::new();
+        for _ in 0..2 {
+            world.restore_area_gear(pc, &record, None, &mut warnings);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            for set in [world.equipped_of(pc), world.other_set_of(pc)] {
+                let ammo = set.iter().find(|(s, _)| *s == slot::RANGED_AMMO).unwrap().1;
+                assert!(world.is_default_ammunition(ammo));
+                assert_eq!(world.resref_of(ammo), "gen_im_arrow");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs DAO_PATH pointing at a Dragon Age: Origins install"]
+    fn installed_creature_gear_survives_an_area_restore() {
+        use crate::world::object_type;
+        let (rm, names) = aurora::dao::index_dao_with_names(&crate::ai_sweep::game_dir()).unwrap();
+        let mut world = World::new(std::sync::Arc::new(rm));
+        world.set_resource_names(&names);
+        world.ensure_module();
+        let utc = aurora::filetype::from_extension("utc").unwrap();
+        let area = world.insert(crate::world::Object::new(object_type::AREA, "gear_sweep"));
+        world.current_area = Some(area);
+        let mut at = crate::ai_sweep::place(0.);
+        at.area = Some(area);
+        let mut skipped = 0;
+        for (name, _) in names.iter().filter(|(_, t)| *t == utc) {
+            if world.spawn(object_type::CREATURE, name, "", at).is_err() {
+                skipped += 1;
+            }
+        }
+        let mut checked = 0;
+        let mut generated = std::collections::BTreeMap::new();
+        let mut warnings = Vec::new();
+        let (_, records) = world.area_save_objects();
+        for record in records {
+            if record.equipped.is_empty() && record.other_set.is_empty() {
+                continue;
+            }
+            let id = ObjectId(record.id);
+            let shown = world.equipment_of(id);
+            let slots = |w: &World| {
+                [w.equipped_of(id), w.other_set_of(id)].map(|set| {
+                    set.into_iter().map(|(slot, item)| {
+                        (slot, w.resref_of(item).to_owned(), w.is_default_ammunition(item))
+                    }).collect::<Vec<_>>()
+                })
+            };
+            let before = slots(&world);
+            for (_, template, _) in before.iter().flatten().filter(|(_, _, free)| *free) {
+                *generated.entry(template.clone()).or_insert(0) += 1;
+            }
+            world.restore_area_gear(id, &record, None, &mut warnings);
+            checked += 1;
+            assert_eq!(before, slots(&world), "{}", record.template);
+            assert!(world.equipment_matches(id, &shown), "{}", record.template);
+        }
+        eprintln!("{checked} equipped creatures, {skipped} unspawnable, generated {generated:?}");
+        assert!(checked > 0 && !generated.is_empty());
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
